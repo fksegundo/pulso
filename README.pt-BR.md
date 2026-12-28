@@ -49,6 +49,8 @@
   - Mídia rica: imagens, vídeos, documentos, figurinhas, GIFs, áudios com forma de onda inline e captura por microfone/câmera
   - Visualização e publicação de Status (Stories)
 - **Interface Multilíngue**: Troca instantânea entre **Português**, **English** e **Español** nas Configurações.
+- **Bandeja do Sistema e Segundo Plano**: Fecha para o system tray mantendo sincronização e notificações desktop ativas.
+- **Busca e Compartilhamento de Contatos**: Busca global de mensagens, busca dentro da conversa, busca de contatos do WhatsApp por nome ou número e cartões de contato vCard clicáveis.
 - **Atualizador Integrado com Permissão**: Verifica novas versões no [GitHub Releases](https://github.com/fksegundo/pulso/releases) e **sempre pede sua permissão** antes de baixar e atualizar o AppImage ou o binário.
 
 ## Instalação
@@ -96,7 +98,6 @@ Recursos planejados para versões futuras (sem prazos definidos):
 
 - **Chamadas de Áudio e Vídeo**: Integração nativa de chamadas de voz e vídeo.
 - **Suporte Multiconta**: Conectar e alternar entre várias contas do WhatsApp diretamente em Configurações → Contas.
-- **Ícone na Bandeja (System Tray)**: Minimizar para a bandeja mantendo sincronização em segundo plano.
 
 ## Licença
 

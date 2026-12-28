@@ -49,6 +49,8 @@
   - Rich media: images, videos, documents, stickers, GIFs, inline voice notes with waveform playback, and microphone/camera capture
   - WhatsApp Status (Stories) viewer and publisher
 - **Multilingual Interface**: Instant live switching between **English**, **Português**, and **Español** in Settings.
+- **System Tray & Background Sync**: Close to the Linux system tray while keeping sync and desktop notifications running in the background.
+- **Search & Contact Sharing**: Global message search, in-chat search, WhatsApp contact lookup by name or number, and clickable vCard contact sharing.
 - **Safe Built-in Updater**: Checks [GitHub Releases](https://github.com/fksegundo/pulso/releases) for new versions and **always asks for your permission** before downloading and updating your AppImage or standalone binary.
 
 ## Installation
@@ -96,7 +98,6 @@ Planned features for future releases (no fixed timelines):
 
 - **Audio & Video Calls**: Native peer-to-peer voice and video calling integration.
 - **Multi-Account Support**: Connect and switch between multiple WhatsApp accounts directly from Settings → Accounts.
-- **System Tray & Background Mode**: Minimize to tray with persistent background sync.
 
 ## License
 
