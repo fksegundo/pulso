@@ -3,9 +3,9 @@
 //! notificações ativas, com menu para reabrir ou sair completamente.
 
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::Sender,
+    Arc,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

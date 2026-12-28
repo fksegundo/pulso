@@ -253,17 +253,7 @@ pub fn probe_audio_meta(path: &str) -> AudioMeta {
 fn extract_waveform(path: &str) -> Option<Vec<f32>> {
     let out = Command::new("ffmpeg")
         .args([
-            "-v",
-            "quiet",
-            "-i",
-            path,
-            "-ac",
-            "1",
-            "-ar",
-            "2000",
-            "-f",
-            "s16le",
-            "-",
+            "-v", "quiet", "-i", path, "-ac", "1", "-ar", "2000", "-f", "s16le", "-",
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -462,7 +452,11 @@ impl MediaPlayer {
             let p = (elapsed / self.duration_secs).clamp(0.0, 1.0) as f32;
             (
                 p,
-                format!("{} / {}", fmt_mmss(elapsed.min(self.duration_secs)), fmt_mmss(self.duration_secs)),
+                format!(
+                    "{} / {}",
+                    fmt_mmss(elapsed.min(self.duration_secs)),
+                    fmt_mmss(self.duration_secs)
+                ),
             )
         } else {
             (((elapsed % 4.0) / 4.0) as f32, fmt_mmss(elapsed))
@@ -609,10 +603,7 @@ pub fn list_local_stickers(media_dir: &Path) -> Vec<PathBuf> {
             if name.ends_with(".thumb.jpg") {
                 return false;
             }
-            matches!(
-                p.extension().and_then(|e| e.to_str()),
-                Some("png" | "webp")
-            )
+            matches!(p.extension().and_then(|e| e.to_str()), Some("png" | "webp"))
         })
         .filter_map(|p| {
             let mtime = std::fs::metadata(&p)

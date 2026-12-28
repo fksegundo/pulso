@@ -163,10 +163,12 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
 
     let tmp_dir = std::env::temp_dir().join(format!("pulso-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("erro criando diretório temporário: {e}"))?;
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("erro criando diretório temporário: {e}"))?;
 
     let downloaded = tmp_dir.join(asset_name);
-    std::fs::write(&downloaded, &bytes).map_err(|e| format!("erro gravando arquivo baixado: {e}"))?;
+    std::fs::write(&downloaded, &bytes)
+        .map_err(|e| format!("erro gravando arquivo baixado: {e}"))?;
 
     let new_binary = if asset_name.ends_with(".tar.gz") || asset_name.ends_with(".tgz") {
         extract_binary_from_tar_gz(&downloaded, &tmp_dir)?
@@ -276,9 +278,9 @@ pub fn select_asset(
                     && matches_arch(n)
             })
             .or_else(|| {
-                assets
-                    .iter()
-                    .find(|(n, _)| !n.ends_with(".AppImage") && !n.ends_with(".sha256") && matches_arch(n))
+                assets.iter().find(|(n, _)| {
+                    !n.ends_with(".AppImage") && !n.ends_with(".sha256") && matches_arch(n)
+                })
             })
             .cloned(),
     }

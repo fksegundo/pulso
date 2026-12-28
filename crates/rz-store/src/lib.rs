@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -384,7 +384,12 @@ impl Store {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT OR REPLACE INTO prekeys (id, pub, priv, uploaded) VALUES (?1, ?2, ?3, ?4)",
-            params![id, key.public.as_slice(), key.private.as_slice(), uploaded as i64],
+            params![
+                id,
+                key.public.as_slice(),
+                key.private.as_slice(),
+                uploaded as i64
+            ],
         )?;
         Ok(())
     }
@@ -397,10 +402,18 @@ impl Store {
             |row| {
                 Ok(rz_signal::KeyPair {
                     public: arr32(&row.get::<_, Vec<u8>>(0)?).map_err(|_| {
-                        rusqlite::Error::InvalidColumnType(0, "pub".into(), rusqlite::types::Type::Blob)
+                        rusqlite::Error::InvalidColumnType(
+                            0,
+                            "pub".into(),
+                            rusqlite::types::Type::Blob,
+                        )
                     })?,
                     private: arr32(&row.get::<_, Vec<u8>>(1)?).map_err(|_| {
-                        rusqlite::Error::InvalidColumnType(1, "priv".into(), rusqlite::types::Type::Blob)
+                        rusqlite::Error::InvalidColumnType(
+                            1,
+                            "priv".into(),
+                            rusqlite::types::Type::Blob,
+                        )
                     })?,
                 })
             },
@@ -418,7 +431,9 @@ impl Store {
     pub fn last_prekey_id(&self) -> Result<u32> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn
-            .query_row("SELECT MAX(id) FROM prekeys", [], |row| row.get::<_, Option<u32>>(0))?
+            .query_row("SELECT MAX(id) FROM prekeys", [], |row| {
+                row.get::<_, Option<u32>>(0)
+            })?
             .unwrap_or(0))
     }
 
@@ -501,13 +516,20 @@ impl Store {
 
     pub fn delete_identity(&self, address: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("DELETE FROM identities WHERE address = ?1", params![address])?;
+        conn.execute(
+            "DELETE FROM identities WHERE address = ?1",
+            params![address],
+        )?;
         Ok(())
     }
 
     // ---------- sender keys ----------
 
-    pub fn sender_key(&self, group: &str, sender: &str) -> Result<Option<rz_signal::SenderKeyRecord>> {
+    pub fn sender_key(
+        &self,
+        group: &str,
+        sender: &str,
+    ) -> Result<Option<rz_signal::SenderKeyRecord>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let bytes: Option<Vec<u8>> = conn
             .query_row(
@@ -545,18 +567,22 @@ impl Store {
     pub fn lid_for_pn(&self, pn: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn
-            .query_row("SELECT lid FROM lid_map WHERE pn = ?1", params![pn], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT lid FROM lid_map WHERE pn = ?1",
+                params![pn],
+                |row| row.get(0),
+            )
             .optional()?)
     }
 
     pub fn pn_for_lid(&self, lid: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn
-            .query_row("SELECT pn FROM lid_map WHERE lid = ?1", params![lid], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT pn FROM lid_map WHERE lid = ?1",
+                params![lid],
+                |row| row.get(0),
+            )
             .optional()?)
     }
 
@@ -568,7 +594,6 @@ impl Store {
         )?;
         Ok(())
     }
-
 
     // ---------- conversas e mensagens ----------
 
@@ -586,9 +611,8 @@ impl Store {
 
     pub fn chats(&self) -> Result<Vec<(String, Option<String>, i64, u32)>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
-            "SELECT jid, name, last_ts, unread FROM chats ORDER BY last_ts DESC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT jid, name, last_ts, unread FROM chats ORDER BY last_ts DESC")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -607,15 +631,20 @@ impl Store {
     pub fn chat_name(&self, jid: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn
-            .query_row("SELECT name FROM chats WHERE jid = ?1", params![jid], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT name FROM chats WHERE jid = ?1",
+                params![jid],
+                |row| row.get(0),
+            )
             .optional()?)
     }
 
     pub fn chat_set_unread(&self, jid: &str, unread: u32) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute("UPDATE chats SET unread = ?2 WHERE jid = ?1", params![jid, unread])?;
+        conn.execute(
+            "UPDATE chats SET unread = ?2 WHERE jid = ?1",
+            params![jid, unread],
+        )?;
         Ok(())
     }
 
@@ -872,7 +901,12 @@ impl Store {
             .optional()?)
     }
 
-    pub fn messages_for_chat(&self, chat_jid: &str, limit: u32, before_ts: Option<i64>) -> Result<Vec<StoredMessage>> {
+    pub fn messages_for_chat(
+        &self,
+        chat_jid: &str,
+        limit: u32,
+        before_ts: Option<i64>,
+    ) -> Result<Vec<StoredMessage>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
@@ -984,7 +1018,9 @@ impl Store {
         let mut lid_to_pn: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         if let Ok(mut stmt) = conn.prepare("SELECT lid, pn FROM lid_map") {
-            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
                 for (lid, pn) in rows.flatten() {
                     lid_to_pn.insert(lid, pn);
                 }
@@ -1020,7 +1056,8 @@ impl Store {
         }
 
         // 2. Pushnames sincronizados do WhatsApp em kv (pushname:<user>)
-        if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'pushname:%'") {
+        if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM kv WHERE key LIKE 'pushname:%'")
+        {
             if let Ok(rows) = stmt.query_map([], |r| {
                 let k: String = r.get(0)?;
                 let v = match r.get_ref(1)? {
@@ -1209,7 +1246,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("t.db");
         let first = Store::open_locked(&db).unwrap();
-        assert!(matches!(Store::open_locked(&db), Err(StoreError::Locked(_))));
+        assert!(matches!(
+            Store::open_locked(&db),
+            Err(StoreError::Locked(_))
+        ));
         drop(first);
         assert!(Store::open_locked(&db).is_ok());
         let _ = std::fs::remove_dir_all(&dir);

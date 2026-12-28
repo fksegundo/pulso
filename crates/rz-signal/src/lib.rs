@@ -16,8 +16,8 @@ mod wire;
 
 pub use error::{Result, SignalError};
 pub use keys::{
-    KeyPair, agreement, decode_public, is_canonical_public_key, public_key, tagged_key,
-    xeddsa_sign, xeddsa_verify,
+    agreement, decode_public, is_canonical_public_key, public_key, tagged_key, xeddsa_sign,
+    xeddsa_verify, KeyPair,
 };
 pub use sender::{SenderKeyRecord, SenderKeyState};
 pub use session::{

@@ -34,9 +34,9 @@ fn md5_compute(data: &[u8]) -> [u8; 16] {
     }
     msg.extend_from_slice(&bitlen.to_le_bytes());
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
-        14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
-        21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -191,7 +191,9 @@ pub fn registration_payload(device: &Device, os_name: &str) -> wa::ClientPayload
 pub fn login_payload(device: &Device) -> Result<wa::ClientPayload> {
     let mut payload = base_payload();
     let jid = device.jid.as_ref().ok_or(ClientError::NotPaired)?;
-    let parsed: rz_binary::Jid = jid.parse().map_err(|_| ClientError::Internal("jid inválido".into()))?;
+    let parsed: rz_binary::Jid = jid
+        .parse()
+        .map_err(|_| ClientError::Internal("jid inválido".into()))?;
     payload.username = Some(parsed.user_int());
     payload.device = Some(u32::from(parsed.device));
     payload.passive = Some(true);
@@ -328,8 +330,9 @@ pub fn verify_server_cert(cert_bytes: &[u8], server_static: &[u8; 32]) -> Result
         .and_then(|s| <[u8; 64]>::try_from(s).ok())
         .ok_or_else(|| ClientError::CertVerification("assinatura da folha".into()))?;
 
-    rz_signal::xeddsa_verify(&WA_CERT_PUB_KEY, int_details_raw, &int_sig)
-        .map_err(|e| ClientError::CertVerification(format!("raiz não assina intermediário: {e}")))?;
+    rz_signal::xeddsa_verify(&WA_CERT_PUB_KEY, int_details_raw, &int_sig).map_err(|e| {
+        ClientError::CertVerification(format!("raiz não assina intermediário: {e}"))
+    })?;
 
     let int_details = wa::cert_chain::noise_certificate::Details::decode(int_details_raw)
         .map_err(|_| ClientError::ProtoDecode)?;
@@ -342,8 +345,9 @@ pub fn verify_server_cert(cert_bytes: &[u8], server_static: &[u8; 32]) -> Result
         .and_then(|k| <[u8; 32]>::try_from(k).ok())
         .ok_or_else(|| ClientError::CertVerification("chave do intermediário".into()))?;
 
-    rz_signal::xeddsa_verify(&int_key, leaf_details_raw, &leaf_sig)
-        .map_err(|e| ClientError::CertVerification(format!("intermediário não assina folha: {e}")))?;
+    rz_signal::xeddsa_verify(&int_key, leaf_details_raw, &leaf_sig).map_err(|e| {
+        ClientError::CertVerification(format!("intermediário não assina folha: {e}"))
+    })?;
 
     let leaf_details = wa::cert_chain::noise_certificate::Details::decode(leaf_details_raw)
         .map_err(|_| ClientError::ProtoDecode)?;
@@ -383,17 +387,13 @@ pub fn verify_server_cert(cert_bytes: &[u8], server_static: &[u8; 32]) -> Result
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn md5_conhecido() {
-        assert_eq!(
-            hex(&md5_compute(b"")),
-            "d41d8cd98f00b204e9800998ecf8427e"
-        );
+        assert_eq!(hex(&md5_compute(b"")), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(
             hex(&md5_compute(b"abc")),
             "900150983cd24fb0d6963f7d28e17f72"

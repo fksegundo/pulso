@@ -15,9 +15,8 @@ pub use encoder::Encoder;
 pub use error::{BinaryError, Result};
 pub use jid::Jid;
 pub use jid::{
-    SERVER_BOT, SERVER_BROADCAST, SERVER_GROUP, SERVER_HOSTED, SERVER_HOSTED_LID,
-    SERVER_INTEROP, SERVER_LEGACY_USER, SERVER_LID, SERVER_MESSENGER, SERVER_NEWSLETTER,
-    SERVER_USER,
+    SERVER_BOT, SERVER_BROADCAST, SERVER_GROUP, SERVER_HOSTED, SERVER_HOSTED_LID, SERVER_INTEROP,
+    SERVER_LEGACY_USER, SERVER_LID, SERVER_MESSENGER, SERVER_NEWSLETTER, SERVER_USER,
 };
 pub use node::{Node, NodeContent, NodeValue};
 
@@ -98,10 +97,7 @@ mod tests {
         let bytes = marshal(&node).unwrap();
         assert!(bytes.contains(&token::JID_PAIR));
         let out = unmarshal(&bytes[1..]).unwrap();
-        assert_eq!(
-            out.attr_jid("to").unwrap().server,
-            crate::jid::SERVER_USER
-        );
+        assert_eq!(out.attr_jid("to").unwrap().server, crate::jid::SERVER_USER);
     }
 
     #[test]
@@ -135,10 +131,7 @@ mod tests {
         let bytes = marshal(&node).unwrap();
         assert!(bytes.contains(&token::HEX_8));
         let out = unmarshal(&bytes[1..]).unwrap();
-        assert_eq!(
-            out.attr_string("hash").as_deref(),
-            Some("ABCDEF0123456789")
-        );
+        assert_eq!(out.attr_string("hash").as_deref(), Some("ABCDEF0123456789"));
     }
 
     #[test]
@@ -159,10 +152,7 @@ mod tests {
         let bytes = marshal(&node).unwrap();
         assert!(bytes.contains(&token::DICTIONARY_0));
         let out = unmarshal(&bytes[1..]).unwrap();
-        assert_eq!(
-            out.attr_string("mediatype").as_deref(),
-            Some("reaction")
-        );
+        assert_eq!(out.attr_string("mediatype").as_deref(), Some("reaction"));
     }
 
     #[test]
@@ -184,11 +174,16 @@ mod tests {
 
     #[test]
     fn lista_grande() {
-        let children: Vec<Node> = (0..300).map(|i| Node::new("item").attr("n", i as u64)).collect();
+        let children: Vec<Node> = (0..300)
+            .map(|i| Node::new("item").attr("n", i as u64))
+            .collect();
         let node = Node::new("list").children(children);
         let out = roundtrip(&node);
         assert_eq!(out.child_nodes().len(), 300);
-        assert_eq!(out.child_nodes()[299].attr_string("n").as_deref(), Some("299"));
+        assert_eq!(
+            out.child_nodes()[299].attr_string("n").as_deref(),
+            Some("299")
+        );
     }
 
     #[test]

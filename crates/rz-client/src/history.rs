@@ -6,7 +6,7 @@ use rz_proto::whatsapp as wa;
 use rz_store::StoredMessage;
 
 use crate::error::{ClientError, Result};
-use crate::media::{MediaType, download_media};
+use crate::media::{download_media, MediaType};
 use crate::{Client, Event};
 
 /// Processa uma notificação de history sync vinda numa protocol message.
@@ -86,10 +86,17 @@ async fn import_history(client: &Client, history: &wa::HistorySync) {
             let lid_user = if chat_jid.ends_with("@lid") {
                 user.to_string()
             } else {
-                store.lid_for_pn(user).ok().flatten().unwrap_or_else(|| user.to_string())
+                store
+                    .lid_for_pn(user)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| user.to_string())
             };
             let ts = conv.tc_token_timestamp.unwrap_or(0) as i64;
-            tracing::info!("tctoken de {lid_user} via history sync ({} bytes)", token.len());
+            tracing::info!(
+                "tctoken de {lid_user} via history sync ({} bytes)",
+                token.len()
+            );
             let _ = store.kv_set(&format!("tctoken:{lid_user}"), token);
             let _ = store.kv_set(&format!("tctoken_ts:{lid_user}"), ts.to_string().as_bytes());
         }
@@ -112,17 +119,10 @@ async fn import_history(client: &Client, history: &wa::HistorySync) {
             if msg_id.is_empty() {
                 continue;
             }
-            let remote_jid = key
-                .remote_jid
-                .clone()
-                .unwrap_or_else(|| chat_jid.clone());
+            let remote_jid = key.remote_jid.clone().unwrap_or_else(|| chat_jid.clone());
             let from_me = key.from_me.unwrap_or(false);
             let sender = if from_me {
-                client
-                    .device()
-                    .jid
-                    .clone()
-                    .unwrap_or_else(|| "me".into())
+                client.device().jid.clone().unwrap_or_else(|| "me".into())
             } else {
                 key.participant
                     .clone()
@@ -149,7 +149,11 @@ async fn import_history(client: &Client, history: &wa::HistorySync) {
                 body,
                 raw,
                 media_path: None,
-                status: if from_me { "sent".into() } else { String::new() },
+                status: if from_me {
+                    "sent".into()
+                } else {
+                    String::new()
+                },
                 quoted_id: None,
                 quoted_body: None,
                 reactions: None,
@@ -180,8 +184,8 @@ pub async fn request_history_on_demand(
     oldest_ts_seconds: i64,
     count: i32,
 ) -> Result<()> {
-    use rz_proto::whatsapp::message::PeerDataOperationRequestMessage as Pdo;
     use rz_proto::whatsapp::message::peer_data_operation_request_message as pdo;
+    use rz_proto::whatsapp::message::PeerDataOperationRequestMessage as Pdo;
     let message = wa::Message {
         protocol_message: Some(Box::new(wa::message::ProtocolMessage {
             r#type: Some(16), // PEER_DATA_OPERATION_REQUEST_MESSAGE
@@ -219,7 +223,9 @@ pub fn maybe_request_backfill(client: &Client, chat_jid: &str) {
     if store.kv_get(&marker).ok().flatten().is_some() {
         return;
     }
-    let Ok(msgs) = store.messages_for_chat(chat_jid, 40, None) else { return };
+    let Ok(msgs) = store.messages_for_chat(chat_jid, 40, None) else {
+        return;
+    };
     if msgs.len() >= 30 || msgs.is_empty() {
         return; // já temos massa suficiente, ou nem âncora existe ainda
     }

@@ -185,9 +185,7 @@ impl SignalMessage {
                 counter: counter.ok_or(SignalError::Encoding("counter"))?,
                 previous_counter: previous,
                 ciphertext: ciphertext.ok_or(SignalError::Encoding("ciphertext"))?,
-                mac: mac
-                    .try_into()
-                    .map_err(|_| SignalError::Encoding("mac"))?,
+                mac: mac.try_into().map_err(|_| SignalError::Encoding("mac"))?,
             },
             unsigned,
         ))

@@ -245,8 +245,10 @@ mod tests {
         let mut b = NoiseHandshake::new();
         let priv_a = rz_signal::KeyPair::generate();
         let priv_b = rz_signal::KeyPair::generate();
-        a.mix_shared_secret(&priv_a.private, &priv_b.public).unwrap();
-        b.mix_shared_secret(&priv_b.private, &priv_a.public).unwrap();
+        a.mix_shared_secret(&priv_a.private, &priv_b.public)
+            .unwrap();
+        b.mix_shared_secret(&priv_b.private, &priv_a.public)
+            .unwrap();
 
         let ct = a.encrypt(b"depois do mix").unwrap();
         let pt = b.decrypt(&ct).unwrap();

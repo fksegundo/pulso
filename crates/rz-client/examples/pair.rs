@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rz_client::{Client, Event, send_text};
+use rz_client::{send_text, Client, Event};
 
 #[tokio::main]
 async fn main() {
@@ -21,7 +21,9 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let db_path = args.get(1).map_or_else(|| "rustzap-test.db".into(), Clone::clone);
+    let db_path = args
+        .get(1)
+        .map_or_else(|| "rustzap-test.db".into(), Clone::clone);
     let store = Arc::new(rz_store::Store::open(&PathBuf::from(&db_path)).expect("abrir sqlite"));
     let client = Client::new(store).expect("cliente");
 
@@ -50,25 +52,51 @@ async fn main() {
                     );
                 }
                 Event::Undecryptable(info) => {
-                    println!(">>> NÃO DESCRIPTOGRÁVEL de {}: {}", info.sender, info.reason);
+                    println!(
+                        ">>> NÃO DESCRIPTOGRÁVEL de {}: {}",
+                        info.sender, info.reason
+                    );
                 }
-                Event::Receipt { chat, id, receipt_type } => {
+                Event::Receipt {
+                    chat,
+                    id,
+                    receipt_type,
+                } => {
                     println!(">>> recibo {receipt_type} {id} em {chat}");
                 }
-                Event::Presence { chat, sender, state } => {
+                Event::Presence {
+                    chat,
+                    sender,
+                    state,
+                } => {
                     println!(">>> presença {state} de {sender} em {chat}");
                 }
                 Event::StreamError(e) => println!(">>> STREAM ERROR: {e}"),
-                Event::OfflineSyncPreview { total, messages, .. } => {
+                Event::OfflineSyncPreview {
+                    total, messages, ..
+                } => {
                     println!(">>> sync offline: {messages}/{total} mensagens chegando")
                 }
                 Event::OfflineSyncCompleted { count } => {
                     println!(">>> sync offline concluída ({count})")
                 }
-                Event::MessageRevoked { chat, msg_id } => println!(">>> REVOGADA em {chat}: {msg_id}"),
-                Event::MessageEdited { chat, msg_id, new_body } => println!(">>> EDITADA em {chat}: {msg_id} → {new_body}"),
-                Event::Reaction { chat, target_msg_id, sender, emoji } => println!(">>> REAÇÃO {emoji} de {sender} em {target_msg_id} ({chat})"),
-                Event::RetryRequest { chat, id, count, .. } => {
+                Event::MessageRevoked { chat, msg_id } => {
+                    println!(">>> REVOGADA em {chat}: {msg_id}")
+                }
+                Event::MessageEdited {
+                    chat,
+                    msg_id,
+                    new_body,
+                } => println!(">>> EDITADA em {chat}: {msg_id} → {new_body}"),
+                Event::Reaction {
+                    chat,
+                    target_msg_id,
+                    sender,
+                    emoji,
+                } => println!(">>> REAÇÃO {emoji} de {sender} em {target_msg_id} ({chat})"),
+                Event::RetryRequest {
+                    chat, id, count, ..
+                } => {
                     println!(">>> retry pedido por {chat} para {id} (x{count})")
                 }
                 Event::MediaReady { id, path, .. } => {

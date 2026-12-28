@@ -4,8 +4,8 @@
 //! iv[0:16], cipher[16:48], mac[48:80], ref[80:112]. O arquivo cifrado traz
 //! um trailer HMAC-SHA256(iv+ciphertext) truncado em 10 bytes.
 
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use aes::Aes256;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rz_binary::{Jid, Node};
@@ -117,7 +117,11 @@ fn http_client() -> reqwest::Client {
 /// Busca (ou reusa) a configuração de hosts de mídia do servidor.
 pub async fn media_conn(client: &Client) -> Result<MediaConn> {
     {
-        let cache = client.shared.media_conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = client
+            .shared
+            .media_conn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(mc) = &*cache {
             if !mc.expired() {
                 return Ok(mc.clone());
@@ -145,7 +149,11 @@ pub async fn media_conn(client: &Client) -> Result<MediaConn> {
             .filter_map(|c| c.attr_string("hostname"))
             .collect(),
     };
-    *client.shared.media_conn.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
+    *client
+        .shared
+        .media_conn
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
     Ok(conn)
 }
 
@@ -227,7 +235,9 @@ async fn try_download(
         if !file_sha256.is_empty() {
             let hash = Sha256::digest(&data);
             if hash.as_slice() != file_sha256 {
-                return Err(ClientError::Internal("sha256 de mídia plana inválido".into()));
+                return Err(ClientError::Internal(
+                    "sha256 de mídia plana inválido".into(),
+                ));
             }
         }
         return Ok(data);
@@ -273,7 +283,11 @@ pub struct UploadResult {
 }
 
 /// Criptografa e envia mídia para o servidor de upload.
-pub async fn upload_media(client: &Client, plaintext: &[u8], media_type: MediaType) -> Result<UploadResult> {
+pub async fn upload_media(
+    client: &Client,
+    plaintext: &[u8],
+    media_type: MediaType,
+) -> Result<UploadResult> {
     let mut media_key = vec![0u8; 32];
     getrandom::fill(&mut media_key).expect("rng");
     let file_sha256 = Sha256::digest(plaintext).to_vec();
@@ -361,7 +375,10 @@ mod tests {
 
         // lado do download: separa mac, verifica, decifra
         let (body, mac_part) = wire.split_at(wire.len() - MEDIA_HMAC_LEN);
-        assert_eq!(media_mac(&keys.mac, &keys.iv, body)[..MEDIA_HMAC_LEN], *mac_part);
+        assert_eq!(
+            media_mac(&keys.mac, &keys.iv, body)[..MEDIA_HMAC_LEN],
+            *mac_part
+        );
         let mut buf = body.to_vec();
         let decrypted = cbc::Decryptor::<Aes256>::new((&keys.cipher).into(), (&keys.iv).into())
             .decrypt_padded_mut::<Pkcs7>(&mut buf)

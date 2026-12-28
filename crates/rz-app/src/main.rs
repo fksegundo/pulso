@@ -6,12 +6,12 @@ mod tray;
 mod updater;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
 
-use i_slint_backend_winit::WinitWindowAccessor;
 use i_slint_backend_winit::winit::window::ResizeDirection;
-use rz_client::{Client, Event, send_read_receipt, send_text};
+use i_slint_backend_winit::WinitWindowAccessor;
+use rz_client::{send_read_receipt, send_text, Client, Event};
 use rz_store::Store;
 use settings::AppSettings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -133,7 +133,12 @@ fn day_label(ts: i64) -> String {
         "Ontem".into()
     } else {
         let tm = local_tm(ts);
-        format!("{:02}/{:02}/{:04}", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900)
+        format!(
+            "{:02}/{:02}/{:04}",
+            tm.tm_mday,
+            tm.tm_mon + 1,
+            tm.tm_year + 1900
+        )
     }
 }
 
@@ -264,9 +269,7 @@ fn load_chats(store: &Store, filter: &str, chat_filter: i32) -> (Vec<UiChat>, i3
                 ),
                 None => (String::new(), false, String::new()),
             };
-            let display = name.unwrap_or_else(|| {
-                jid.split('@').next().unwrap_or(&jid).to_string()
-            });
+            let display = name.unwrap_or_else(|| jid.split('@').next().unwrap_or(&jid).to_string());
             out.push(UiChat {
                 jid,
                 name: display,
@@ -289,7 +292,11 @@ fn qr_image(data: &str) -> Option<slint::Image> {
     let mut pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width as u32, width as u32);
     let buf = pixels.make_mut_bytes();
     for (i, c) in data_vec.iter().enumerate() {
-        let v = if *c == qrcode::Color::Dark { 0u8 } else { 255u8 };
+        let v = if *c == qrcode::Color::Dark {
+            0u8
+        } else {
+            255u8
+        };
         buf[i * 4] = v;
         buf[i * 4 + 1] = v;
         buf[i * 4 + 2] = v;
@@ -306,7 +313,10 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(db_path);
+    let path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(db_path);
     // trava de instância única: flock sobrevive a kill -9 (o kernel solta
     // quando o processo morre) — duas instâncias no mesmo banco corrompem
     // o ratchet das sessões signal e nada mais descriptografa
@@ -396,10 +406,11 @@ fn main() -> anyhow::Result<()> {
             app.window().with_winit_window(|w| {
                 let _ = w.drag_window();
             });
-            app.window().dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                position: slint::LogicalPosition::new(0.0, 0.0),
-                button: slint::platform::PointerEventButton::Left,
-            });
+            app.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                    position: slint::LogicalPosition::new(0.0, 0.0),
+                    button: slint::platform::PointerEventButton::Left,
+                });
         }
     });
     let weak_min = weak.clone();
@@ -451,10 +462,11 @@ fn main() -> anyhow::Result<()> {
             app.window().with_winit_window(|w| {
                 let _ = w.drag_resize_window(ResizeDirection::SouthEast);
             });
-            app.window().dispatch_event(slint::platform::WindowEvent::PointerReleased {
-                position: slint::LogicalPosition::new(0.0, 0.0),
-                button: slint::platform::PointerEventButton::Left,
-            });
+            app.window()
+                .dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                    position: slint::LogicalPosition::new(0.0, 0.0),
+                    button: slint::platform::PointerEventButton::Left,
+                });
         }
     });
 
@@ -465,14 +477,17 @@ fn main() -> anyhow::Result<()> {
     let (notice_tx, notice_rx) = std::sync::mpsc::channel::<String>();
 
     // worker de envio dedicado: recebe (jid, texto, resposta-a?) e manda no runtime
-    let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<(String, String, Option<(String, String)>)>(32);
+    let (send_tx, mut send_rx) =
+        tokio::sync::mpsc::channel::<(String, String, Option<(String, String)>)>(32);
     let client_send = client.clone();
     let notice_send = notice_tx.clone();
     rt_handle.spawn(async move {
         while let Some((jid, text, reply)) = send_rx.recv().await {
             if let Ok(jid) = jid.parse() {
                 let fut = match &reply {
-                    Some((qid, qsender)) => rz_client::send_text_reply(&client_send, &jid, &text, qid, qsender).await,
+                    Some((qid, qsender)) => {
+                        rz_client::send_text_reply(&client_send, &jid, &text, qid, qsender).await
+                    }
                     None => send_text(&client_send, &jid, &text).await,
                 };
                 match fut {
@@ -567,7 +582,9 @@ fn main() -> anyhow::Result<()> {
         let notice_bg = notice_sel.clone();
         rt_read.spawn(async move {
             if send_receipts {
-                let ids = store2.unread_message_ids(&jid_string, 50).unwrap_or_default();
+                let ids = store2
+                    .unread_message_ids(&jid_string, 50)
+                    .unwrap_or_default();
                 if let (Ok(chat_jid), false) = (jid_string.parse(), ids.is_empty()) {
                     let _ = send_read_receipt(&client, &chat_jid, &ids, None).await;
                 }
@@ -644,7 +661,9 @@ fn main() -> anyhow::Result<()> {
     let notice_act = notice_tx.clone();
     app.on_message_action(move |msg_id, action, arg| {
         let chat = cc_bc.lock().unwrap().clone();
-        let Ok(Some(m)) = store_bc.message_by_id(msg_id.as_str()) else { return };
+        let Ok(Some(m)) = store_bc.message_by_id(msg_id.as_str()) else {
+            return;
+        };
         match action.as_str() {
             "reply" => {
                 *et_bc.lock().unwrap() = None;
@@ -707,15 +726,15 @@ fn main() -> anyhow::Result<()> {
                 // participant do alvo: remetente da original; mensagens
                 // nossas em 1:1 não precisam de participant, mas o campo
                 // é ignorado fora de grupo
-                let sender = m
-                    .sender
-                    .parse()
-                    .ok()
-                    .or_else(|| chat.parse().ok());
+                let sender = m.sender.parse().ok().or_else(|| chat.parse().ok());
                 let from_me = m.from_me;
                 rt_act.spawn(async move {
                     if let (Ok(chat_jid), Some(target)) = (chat.parse(), sender) {
-                        match rz_client::send_reaction(&client, &chat_jid, &mid, &target, &emoji, from_me).await {
+                        match rz_client::send_reaction(
+                            &client, &chat_jid, &mid, &target, &emoji, from_me,
+                        )
+                        .await
+                        {
                             Ok(id) => {
                                 tracing::info!("reação enviada {id}");
                                 let _ = notice.send("reload-chat".to_string());
@@ -783,7 +802,9 @@ fn main() -> anyhow::Result<()> {
     let client_ty = client.clone();
     let rt_ty = rt_handle.clone();
     let cfg_ty = Arc::clone(&settings);
-    let last_typing = Arc::new(std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(10)));
+    let last_typing = Arc::new(std::sync::Mutex::new(
+        std::time::Instant::now() - std::time::Duration::from_secs(10),
+    ));
     app.on_composing(move || {
         if !cfg_ty.lock().unwrap().send_typing_indicator {
             return;
@@ -964,7 +985,9 @@ fn main() -> anyhow::Result<()> {
         let notice = notice_rs.clone();
         std::thread::spawn(move || match r.stop() {
             Ok(path) => {
-                let Ok(data) = std::fs::read(&path) else { return };
+                let Ok(data) = std::fs::read(&path) else {
+                    return;
+                };
                 rt.spawn(async move {
                     let Ok(jid) = jid.parse() else { return };
                     match rz_client::send_audio(
@@ -1129,7 +1152,11 @@ fn main() -> anyhow::Result<()> {
                 return;
             }
             let next = if delta < 0 {
-                if guard.1 == 0 { len - 1 } else { guard.1 - 1 }
+                if guard.1 == 0 {
+                    len - 1
+                } else {
+                    guard.1 - 1
+                }
             } else {
                 (guard.1 + 1) % len
             };
@@ -1332,7 +1359,12 @@ fn main() -> anyhow::Result<()> {
             .unwrap()
             .as_ref()
             .map(|r| r.html_url.clone())
-            .unwrap_or_else(|| format!("https://github.com/{}/releases/latest", updater::GITHUB_REPO));
+            .unwrap_or_else(|| {
+                format!(
+                    "https://github.com/{}/releases/latest",
+                    updater::GITHUB_REPO
+                )
+            });
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     });
 
@@ -1429,8 +1461,9 @@ fn main() -> anyhow::Result<()> {
                     rt.spawn(async move {
                         match rz_client::avatar::set_profile_picture(&client, &jpeg).await {
                             Ok(_) => {
-                                let _ = notice
-                                    .send("profile-feedback:Foto de perfil atualizada!".to_string());
+                                let _ = notice.send(
+                                    "profile-feedback:Foto de perfil atualizada!".to_string(),
+                                );
                             }
                             Err(e) => {
                                 let _ = notice
@@ -1499,7 +1532,9 @@ fn main() -> anyhow::Result<()> {
             else {
                 return;
             };
-            let Ok(data) = std::fs::read(&path) else { return };
+            let Ok(data) = std::fs::read(&path) else {
+                return;
+            };
             let ext = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
@@ -1586,21 +1621,52 @@ fn main() -> anyhow::Result<()> {
                     if let Ok(data) = std::fs::read(path) {
                         match m.kind.as_str() {
                             "image" => {
-                                let mime = if path.ends_with(".png") { "image/png" } else { "image/jpeg" };
-                                rz_client::send_image(&client, &jid, &data, mime, m.body.as_deref()).await
+                                let mime = if path.ends_with(".png") {
+                                    "image/png"
+                                } else {
+                                    "image/jpeg"
+                                };
+                                rz_client::send_image(&client, &jid, &data, mime, m.body.as_deref())
+                                    .await
                             }
                             "audio" | "ptt" => {
-                                rz_client::send_audio(&client, &jid, &data, "audio/ogg; codecs=opus", m.kind == "ptt").await
+                                rz_client::send_audio(
+                                    &client,
+                                    &jid,
+                                    &data,
+                                    "audio/ogg; codecs=opus",
+                                    m.kind == "ptt",
+                                )
+                                .await
                             }
-                            "video" => rz_client::send_video(&client, &jid, &data, "video/mp4", m.body.as_deref()).await,
-                            "gif" => rz_client::send_gif(&client, &jid, &data, m.body.as_deref()).await,
+                            "video" => {
+                                rz_client::send_video(
+                                    &client,
+                                    &jid,
+                                    &data,
+                                    "video/mp4",
+                                    m.body.as_deref(),
+                                )
+                                .await
+                            }
+                            "gif" => {
+                                rz_client::send_gif(&client, &jid, &data, m.body.as_deref()).await
+                            }
                             "sticker" => rz_client::send_sticker(&client, &jid, &data).await,
                             _ => {
                                 let fname = std::path::Path::new(path)
                                     .file_name()
                                     .map(|f| f.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| "arquivo".into());
-                                rz_client::send_document(&client, &jid, &data, "application/octet-stream", &fname, None).await
+                                rz_client::send_document(
+                                    &client,
+                                    &jid,
+                                    &data,
+                                    "application/octet-stream",
+                                    &fname,
+                                    None,
+                                )
+                                .await
                             }
                         }
                     } else {
@@ -1719,7 +1785,9 @@ fn main() -> anyhow::Result<()> {
             let Some(path) = dialog.pick_file() else {
                 return;
             };
-            let Ok(data) = std::fs::read(&path) else { return };
+            let Ok(data) = std::fs::read(&path) else {
+                return;
+            };
             let filename = path
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
@@ -1914,7 +1982,9 @@ fn main() -> anyhow::Result<()> {
         let client = client_cam.clone();
         let notice = notice_cam.clone();
         rt_cam.spawn(async move {
-            let Ok(data) = std::fs::read(&path) else { return };
+            let Ok(data) = std::fs::read(&path) else {
+                return;
+            };
             let Ok(jid) = jid.parse() else { return };
             match rz_client::send_image(&client, &jid, &data, "image/jpeg", None).await {
                 Ok(id) => {
@@ -2122,7 +2192,9 @@ fn main() -> anyhow::Result<()> {
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(66),
         move || {
-            let Some(app) = weak_fast.upgrade() else { return };
+            let Some(app) = weak_fast.upgrade() else {
+                return;
+            };
             if let Ok(guard) = cam_timer.lock() {
                 if let Some(stream) = guard.as_ref() {
                     if let Some(img) = stream.latest_image() {
@@ -2210,7 +2282,8 @@ fn main() -> anyhow::Result<()> {
                                 let items: Vec<GifItem> = list
                                     .into_iter()
                                     .filter_map(|g| {
-                                        let thumb = slint::Image::load_from_path(&g.thumb_path).ok()?;
+                                        let thumb =
+                                            slint::Image::load_from_path(&g.thumb_path).ok()?;
                                         Some(GifItem {
                                             mp4_url: SharedString::from(g.mp4_url),
                                             thumb,
@@ -2225,7 +2298,9 @@ fn main() -> anyhow::Result<()> {
                             }
                             Err(e) => {
                                 app.set_gif_status(SharedString::from(e));
-                                app.set_gif_results(ModelRc::new(VecModel::from(Vec::<GifItem>::new())));
+                                app.set_gif_results(ModelRc::new(VecModel::from(
+                                    Vec::<GifItem>::new(),
+                                )));
                             }
                         }
                     }
@@ -2268,14 +2343,18 @@ fn main() -> anyhow::Result<()> {
                     app.set_update_busy(false);
                     app.set_update_available(false);
                     app.set_update_status(SharedString::from(msg));
-                    app.set_toast_text(SharedString::from("Atualização instalada — reinicie o Pulso"));
-                    toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                    app.set_toast_text(SharedString::from(
+                        "Atualização instalada — reinicie o Pulso",
+                    ));
+                    toast_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                 } else if let Some(msg) = note.strip_prefix("update-err:") {
                     app.set_update_busy(false);
                     app.set_update_status(SharedString::from(msg));
                 } else if let Some(msg) = note.strip_prefix("toast:") {
                     app.set_toast_text(SharedString::from(msg));
-                    toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                    toast_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                 } else {
                     app.set_status_text(SharedString::from(note));
                 }
@@ -2337,7 +2416,8 @@ fn main() -> anyhow::Result<()> {
                                     let mid = msg.id.clone();
                                     rt_timer.spawn(async move {
                                         if let Ok(j) = chat.parse() {
-                                            let _ = send_read_receipt(&client, &j, &[mid], None).await;
+                                            let _ =
+                                                send_read_receipt(&client, &j, &[mid], None).await;
                                         }
                                     });
                                 }
@@ -2674,7 +2754,10 @@ fn promote_quick_reaction(store: &Store, emoji: &str) -> Vec<String> {
 }
 
 fn apply_quick_reactions(app: &AppWindow, list: &[String]) {
-    let model: Vec<SharedString> = list.iter().map(|s| SharedString::from(s.as_str())).collect();
+    let model: Vec<SharedString> = list
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
     app.set_quick_reactions(ModelRc::new(VecModel::from(model)));
 }
 
@@ -2745,18 +2828,16 @@ fn apply_group_members_to_ui(
     } else {
         format!("{}, +{}", list[..4].join(", "), list.len() - 4)
     };
-    let model: Vec<SharedString> = list.iter().map(|s| SharedString::from(s.as_str())).collect();
+    let model: Vec<SharedString> = list
+        .iter()
+        .map(|s| SharedString::from(s.as_str()))
+        .collect();
     app.set_group_members(ModelRc::new(VecModel::from(model)));
     app.set_group_members_preview(SharedString::from(preview));
 }
 
 /// carrega Status / Stories recebidos (`status@broadcast`) agrupados por autor
-fn reload_stories(
-    app: &AppWindow,
-    client: &Client,
-    store: &Store,
-    selected_author: Option<&str>,
-) {
+fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_author: Option<&str>) {
     let own_jid = client
         .device()
         .jid
@@ -2936,16 +3017,14 @@ fn reload_chats(app: &AppWindow, store: &Store, filter: &str) {
 /// Linhas antigas guardavam o emoji cru — tratadas como reação única.
 fn aggregate_reactions(raw: Option<&str>) -> String {
     let Some(raw) = raw else { return String::new() };
-    let map: Option<std::collections::BTreeMap<String, String>> =
-        serde_json::from_str(raw).ok();
+    let map: Option<std::collections::BTreeMap<String, String>> = serde_json::from_str(raw).ok();
     let emojis: Vec<String> = match map {
         Some(m) => m.into_values().collect(),
         None if !raw.is_empty() => vec![raw.to_string()],
         None => return String::new(),
     };
     let mut order: Vec<String> = Vec::new();
-    let mut counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for e in emojis {
         if !counts.contains_key(&e) {
             order.push(e.clone());
@@ -2956,7 +3035,11 @@ fn aggregate_reactions(raw: Option<&str>) -> String {
         .iter()
         .map(|e| {
             let n = counts.get(e).copied().unwrap_or(0);
-            if n > 1 { format!("{e}{n}") } else { e.clone() }
+            if n > 1 {
+                format!("{e}{n}")
+            } else {
+                e.clone()
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -2970,7 +3053,10 @@ fn load_messages_into(app: &AppWindow, store: &Store, chat_jid: &str) {
 
     // estatísticas e mídias recentes para o painel de perfil do contato/grupo
     let msg_count = msgs.len() as i32;
-    let media_count = msgs.iter().filter(|m| m.kind != "text" && m.kind != "revoked").count() as i32;
+    let media_count = msgs
+        .iter()
+        .filter(|m| m.kind != "text" && m.kind != "revoked")
+        .count() as i32;
     let recent_media: Vec<slint::Image> = msgs
         .iter()
         .rev()
@@ -2986,9 +3072,13 @@ fn load_messages_into(app: &AppWindow, store: &Store, chat_jid: &str) {
     let model = VecModel::from_iter(msgs.iter().enumerate().map(|(i, m)| {
         let prev = i.checked_sub(1).map(|p| &msgs[p]);
         let new_day = prev.is_none_or(|p| !same_local_day(p.ts, m.ts));
-        let date_label = if new_day { day_label(m.ts) } else { String::new() };
-        let first_in_group = new_day
-            || prev.is_none_or(|p| p.from_me != m.from_me || p.sender != m.sender);
+        let date_label = if new_day {
+            day_label(m.ts)
+        } else {
+            String::new()
+        };
+        let first_in_group =
+            new_day || prev.is_none_or(|p| p.from_me != m.from_me || p.sender != m.sender);
         let sender_display = if m.from_me || !is_group {
             String::new()
         } else {

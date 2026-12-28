@@ -175,9 +175,7 @@ impl FromStr for Jid {
                 Some((a, d)) => (a, Some(d)),
                 None => (ad, None),
             };
-            jid.agent = agent
-                .parse()
-                .map_err(|_| invalid("agente não numérico"))?;
+            jid.agent = agent.parse().map_err(|_| invalid("agente não numérico"))?;
             if let Some(d) = device {
                 jid.device = d.parse().map_err(|_| invalid("device não numérico"))?;
             }

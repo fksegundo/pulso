@@ -8,7 +8,7 @@ use rz_binary::{Jid, Node, NodeValue};
 use rz_proto::whatsapp as wa;
 
 use crate::error::{ClientError, Result};
-use crate::prekey::{PreKeyBundle, fetch_prekeys};
+use crate::prekey::{fetch_prekeys, PreKeyBundle};
 use crate::{Client, Event, Shared};
 
 /// Mensagem descriptografada pronta para a interface.
@@ -61,7 +61,10 @@ pub fn unpad_message(plaintext: &[u8], version: u32) -> Result<Vec<u8>> {
     if pad_len == 0 || pad_len > plaintext.len() {
         return Err(ClientError::Internal("padding inválido".into()));
     }
-    if !plaintext[plaintext.len() - pad_len..].iter().all(|&b| b == last) {
+    if !plaintext[plaintext.len() - pad_len..]
+        .iter()
+        .all(|&b| b == last)
+    {
         return Err(ClientError::Internal("padding inconsistente".into()));
     }
     Ok(plaintext[..plaintext.len() - pad_len].to_vec())
@@ -129,10 +132,8 @@ fn parse_meta(client: &Client, node: &Node) -> Result<MessageMeta> {
         .unwrap_or_default();
     let from_user = from.user.clone();
     let sender_user = sender.user.clone();
-    let from_me = (!own_user.is_empty()
-        && (from_user == own_user || from_user == own_lid_user))
-        || (!own_user.is_empty()
-            && (sender_user == own_user || sender_user == own_lid_user));
+    let from_me = (!own_user.is_empty() && (from_user == own_user || from_user == own_lid_user))
+        || (!own_user.is_empty() && (sender_user == own_user || sender_user == own_lid_user));
     // o par PN↔LID do remetente é evidência direta de mapeamento — aprende
     // aqui em vez de depender só do usync/history sync
     if let Some(alt) = &sender_alt {
@@ -204,7 +205,14 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
         .collect();
     if enc_children.is_empty() {
         // mensagem sem conteúdo cifrado (unavailable etc.)
-        tracing::debug!("mensagem {} sem enc — filhos: {:?}", meta.id, node.child_nodes().iter().map(|c| c.tag.as_str()).collect::<Vec<_>>());
+        tracing::debug!(
+            "mensagem {} sem enc — filhos: {:?}",
+            meta.id,
+            node.child_nodes()
+                .iter()
+                .map(|c| c.tag.as_str())
+                .collect::<Vec<_>>()
+        );
         if node.get_child("unavailable").is_some() {
             send_message_ack(client, node, &meta).await;
         }
@@ -216,15 +224,15 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
     let mut decrypted_any = false;
     let mut last_error: Option<ClientError> = None;
     for enc in enc_children {
-        let Some(enc_type) = enc.attr_string("type") else { continue };
+        let Some(enc_type) = enc.attr_string("type") else {
+            continue;
+        };
         let version = enc
             .attr_string("v")
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(2);
         let result = match enc_type.as_str() {
-            "pkmsg" | "msg" => {
-                decrypt_dm(client, enc, &encryption_jid, enc_type == "pkmsg").await
-            }
+            "pkmsg" | "msg" => decrypt_dm(client, enc, &encryption_jid, enc_type == "pkmsg").await,
             "skmsg" if meta.is_group => {
                 decrypt_group(client, enc, &encryption_jid, &meta.chat).await
             }
@@ -409,11 +417,10 @@ async fn handle_plaintext(
         if let Some(key) = &reaction.key {
             if let Some(target) = &key.id {
                 let emoji = reaction.text.clone().unwrap_or_default();
-                let _ = client.store().message_set_reaction(
-                    target,
-                    &meta.sender.to_string(),
-                    &emoji,
-                );
+                let _ =
+                    client
+                        .store()
+                        .message_set_reaction(target, &meta.sender.to_string(), &emoji);
                 client.emit(Event::Reaction {
                     chat: real_chat.clone(),
                     target_msg_id: target.clone(),
@@ -450,7 +457,11 @@ async fn handle_plaintext(
         body: text.clone(),
         raw: Some(raw_bytes),
         media_path: None,
-        status: if meta.from_me { "sent".into() } else { String::new() },
+        status: if meta.from_me {
+            "sent".into()
+        } else {
+            String::new()
+        },
         quoted_id,
         quoted_body,
         reactions: None,
@@ -478,17 +489,19 @@ async fn handle_plaintext(
             match download_message_media(&client2, &info, &msg_id).await {
                 Ok(path) => {
                     let _ = client2.store().message_set_media_path(&msg_id, &path);
-                    client2.emit(Event::MediaReady { chat, id: msg_id, path });
+                    client2.emit(Event::MediaReady {
+                        chat,
+                        id: msg_id,
+                        path,
+                    });
                 }
                 Err(e) => tracing::warn!("download de mídia falhou para {msg_id}: {e}"),
             }
         });
     }
-    let _ = client.store().upsert_chat(
-        &real_chat,
-        None,
-        meta.timestamp as i64,
-    );
+    let _ = client
+        .store()
+        .upsert_chat(&real_chat, None, meta.timestamp as i64);
     if !meta.from_me {
         let _ = client.store().chat_inc_unread(&real_chat);
     }
@@ -554,7 +567,9 @@ pub(crate) fn extract_text(msg: &wa::Message) -> Option<String> {
     for m in [
         msg.image_message.as_ref().and_then(|m| m.caption.as_ref()),
         msg.video_message.as_ref().and_then(|m| m.caption.as_ref()),
-        msg.document_message.as_ref().and_then(|m| m.caption.as_ref()),
+        msg.document_message
+            .as_ref()
+            .and_then(|m| m.caption.as_ref()),
     ]
     .into_iter()
     .flatten()
@@ -647,11 +662,31 @@ pub(crate) fn extract_quote(msg: &wa::Message) -> (Option<String>, Option<String
         .extended_text_message
         .as_ref()
         .and_then(|m| m.context_info.as_ref())
-        .or_else(|| msg.image_message.as_ref().and_then(|m| m.context_info.as_ref()))
-        .or_else(|| msg.video_message.as_ref().and_then(|m| m.context_info.as_ref()))
-        .or_else(|| msg.document_message.as_ref().and_then(|m| m.context_info.as_ref()))
-        .or_else(|| msg.audio_message.as_ref().and_then(|m| m.context_info.as_ref()))
-        .or_else(|| msg.sticker_message.as_ref().and_then(|m| m.context_info.as_ref()));
+        .or_else(|| {
+            msg.image_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.video_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.document_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.audio_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.sticker_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        });
     let Some(ci) = ci else { return (None, None) };
     let id = ci.stanza_id.clone();
     let body = ci
@@ -742,7 +777,9 @@ async fn handle_protocol_message(
         let client_sync = client.clone();
         let notif = notif.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::history::handle_history_sync_notification(&client_sync, &notif).await {
+            if let Err(e) =
+                crate::history::handle_history_sync_notification(&client_sync, &notif).await
+            {
                 tracing::warn!("falha no history sync: {e}");
             }
         });
@@ -848,7 +885,9 @@ async fn handle_skdm(
         .sender_key(&group_id, &sender_addr)?
         .unwrap_or_default();
     record.process_distribution(axolotl)?;
-    client.store().save_sender_key(&group_id, &sender_addr, &record)?;
+    client
+        .store()
+        .save_sender_key(&group_id, &sender_addr, &record)?;
     Ok(())
 }
 
@@ -926,9 +965,10 @@ async fn decrypt_dm(client: &Client, enc: &Node, sender: &Jid, is_prekey: bool) 
         }
         outcome.plaintext
     } else {
-        let session = record.current.as_mut().ok_or_else(|| {
-            ClientError::NoSession(address.clone())
-        })?;
+        let session = record
+            .current
+            .as_mut()
+            .ok_or_else(|| ClientError::NoSession(address.clone()))?;
         session.decrypt(&ciphertext)?
     };
 
@@ -967,7 +1007,9 @@ async fn decrypt_group(client: &Client, enc: &Node, sender: &Jid, chat: &Jid) ->
         .sender_key(&group, &sender_addr)?
         .ok_or_else(|| ClientError::NoSession(format!("sender key {sender_addr} em {group}")))?;
     let plaintext = record.decrypt(&ciphertext)?;
-    client.store().save_sender_key(&group, &sender_addr, &record)?;
+    client
+        .store()
+        .save_sender_key(&group, &sender_addr, &record)?;
     Ok(plaintext)
 }
 
@@ -992,9 +1034,7 @@ pub async fn get_user_devices(client: &Client, jids: &[Jid]) -> Result<Vec<Jid>>
     }
     let users: Vec<Node> = expanded
         .iter()
-        .map(|j| {
-            Node::new("user").attr("jid", NodeValue::Jid(j.to_non_ad()))
-        })
+        .map(|j| Node::new("user").attr("jid", NodeValue::Jid(j.to_non_ad())))
         .collect();
     let server = Jid::new("", rz_binary::SERVER_USER);
     let sid = format!("{}-{}", client.next_request_id(), "0");
@@ -1011,19 +1051,27 @@ pub async fn get_user_devices(client: &Client, jids: &[Jid]) -> Result<Vec<Jid>>
             ]),
             Node::new("list").children(users),
         ]);
-    let resp = client
-        .send_iq("usync", "get", &server, vec![query])
-        .await?;
+    let resp = client.send_iq("usync", "get", &server, vec![query]).await?;
     tracing::debug!("usync resposta completa: {resp:?}");
     let mut devices = Vec::new();
-    let usync = resp.get_child("usync").cloned().unwrap_or_else(|| Node::new("usync"));
-    let list = usync.get_child("list").cloned().unwrap_or_else(|| Node::new("list"));
+    let usync = resp
+        .get_child("usync")
+        .cloned()
+        .unwrap_or_else(|| Node::new("usync"));
+    let list = usync
+        .get_child("list")
+        .cloned()
+        .unwrap_or_else(|| Node::new("list"));
     for user in list.child_nodes() {
         if user.tag != "user" {
             continue;
         }
-        let Some(jid_str) = user.attr_string("jid") else { continue };
-        let Ok(base_jid) = jid_str.parse::<Jid>() else { continue };
+        let Some(jid_str) = user.attr_string("jid") else {
+            continue;
+        };
+        let Ok(base_jid) = jid_str.parse::<Jid>() else {
+            continue;
+        };
         // mapeamento PN→LID embutido na resposta — essencial para criptografar
         // para contatos novos no mundo LID-first
         if let Some(lid_node) = user.get_child("lid") {
@@ -1045,10 +1093,7 @@ pub async fn get_user_devices(client: &Client, jids: &[Jid]) -> Result<Vec<Jid>>
             if device.tag != "device" {
                 continue;
             }
-            if let Some(id) = device
-                .attr_string("id")
-                .and_then(|i| i.parse::<u16>().ok())
-            {
+            if let Some(id) = device.attr_string("id").and_then(|i| i.parse::<u16>().ok()) {
                 devices.push(base_jid.with_device(id));
             }
         }
@@ -1108,9 +1153,10 @@ async fn encrypt_for_device(
     let mut record = store
         .session(&address)?
         .ok_or_else(|| ClientError::NoSession(address.clone()))?;
-    let session = record.current.as_mut().ok_or_else(|| {
-        ClientError::NoSession(address.clone())
-    })?;
+    let session = record
+        .current
+        .as_mut()
+        .ok_or_else(|| ClientError::NoSession(address.clone()))?;
     let padded = pad_message(plaintext);
     let (ciphertext, is_prekey) = session.encrypt(&padded)?;
     store.save_session(&address, &record)?;
@@ -1128,7 +1174,10 @@ async fn encrypt_for_device(
 /// tctoken armazenado para um contato (emitido pelo servidor quando o
 /// contato interage). expira em janelas de 7 dias — 4 buckets (~28 dias).
 fn tc_token_for(client: &Client, lid_user: &str) -> Option<Vec<u8>> {
-    let token = client.store().kv_get(&format!("tctoken:{lid_user}")).ok()??;
+    let token = client
+        .store()
+        .kv_get(&format!("tctoken:{lid_user}"))
+        .ok()??;
     if token.is_empty() {
         return None;
     }
@@ -1169,7 +1218,11 @@ pub async fn issue_privacy_token(client: &Client, lid_user: &str) -> Result<()> 
     let bucket = now / 604_800;
     let key = format!("tctoken_issued:{lid_user}");
     if let Ok(Some(b)) = client.store().kv_get(&key) {
-        if String::from_utf8(b).ok().and_then(|s| s.parse::<i64>().ok()) == Some(bucket) {
+        if String::from_utf8(b)
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            == Some(bucket)
+        {
             return Ok(());
         }
     }
@@ -1203,7 +1256,10 @@ async fn issue_privacy_token_inner(
         .attr("t", now.to_string())
         .attr("type", "trusted_contact");
     let tokens = Node::new("tokens").children(vec![token]);
-    match client.send_iq("privacy", "set", &server, vec![tokens]).await {
+    match client
+        .send_iq("privacy", "set", &server, vec![tokens])
+        .await
+    {
         Ok(resp) => {
             // a resposta carrega os tokens emitidos — é a via que não
             // depende de esperar push do servidor (whatsmeow/whatsapp-rust
@@ -1226,18 +1282,18 @@ async fn issue_privacy_token_inner(
                             "tctoken de {user} na resposta da emissão ({} bytes)",
                             bytes.len()
                         );
+                        let _ = client.store().kv_set(&format!("tctoken:{user}"), &bytes);
                         let _ = client
                             .store()
-                            .kv_set(&format!("tctoken:{user}"), &bytes);
-                        let _ = client.store().kv_set(
-                            &format!("tctoken_ts:{user}"),
-                            ts.to_string().as_bytes(),
-                        );
+                            .kv_set(&format!("tctoken_ts:{user}"), ts.to_string().as_bytes());
                     }
                 }
             }
             tracing::info!("tctoken resp completa: {resp:?}");
-            tracing::debug!("tctoken emitido para {lid_user}: {:?}", resp.attr_string("type"));
+            tracing::debug!(
+                "tctoken emitido para {lid_user}: {:?}",
+                resp.attr_string("type")
+            );
             let _ = client.store().kv_set(&key, bucket.to_string().as_bytes());
         }
         Err(e) => {
@@ -1322,7 +1378,9 @@ async fn send_message_attrs(
     // forma curta, o `to` da mensagem tem que ser ela — criptografia para
     // devices certos com destinatário errado não entrega nada
     let canonical_to;
-    let to = if !devices.iter().any(|d| d.user == to.user && d.server == to.server)
+    let to = if !devices
+        .iter()
+        .any(|d| d.user == to.user && d.server == to.server)
         && to.server == rz_binary::SERVER_USER
         && to.user.len() == 13
         && to.user.starts_with("55")
@@ -1425,7 +1483,11 @@ async fn send_message_attrs(
                         )
                     })
                     .collect();
-                format!("{}({} bytes){inner:?}", c.tag, c.content_bytes().map_or(0, <[u8]>::len))
+                format!(
+                    "{}({} bytes){inner:?}",
+                    c.tag,
+                    c.content_bytes().map_or(0, <[u8]>::len)
+                )
             })
             .collect::<Vec<_>>()
     );
@@ -1530,7 +1592,9 @@ async fn send_message_attrs(
                     let _ = issue_privacy_token(&client2, &lu).await;
                 });
             }
-            let _ = client.store().upsert_chat(&canonical_chat_jid(client, to), None, ts);
+            let _ = client
+                .store()
+                .upsert_chat(&canonical_chat_jid(client, to), None, ts);
             Ok(id)
         }
         Ok(Err(_)) => {
@@ -1565,10 +1629,18 @@ pub(crate) fn media_type_of(msg: &wa::Message) -> Option<&'static str> {
         return Some("document");
     }
     if let Some(audio) = &msg.audio_message {
-        return Some(if audio.ptt.unwrap_or(false) { "ptt" } else { "audio" });
+        return Some(if audio.ptt.unwrap_or(false) {
+            "ptt"
+        } else {
+            "audio"
+        });
     }
     if let Some(video) = &msg.video_message {
-        return Some(if video.gif_playback.unwrap_or(false) { "gif" } else { "video" });
+        return Some(if video.gif_playback.unwrap_or(false) {
+            "gif"
+        } else {
+            "video"
+        });
     }
     if msg.contact_message.is_some() {
         return Some("vcard");
@@ -1609,7 +1681,11 @@ async fn encrypt_fanout(
     let mut missing = Vec::new();
     for (_, enc_jid) in &encryption {
         let addr = enc_jid.signal_address();
-        if client.store().session(&addr)?.is_none_or(|r| r.current.is_none()) {
+        if client
+            .store()
+            .session(&addr)?
+            .is_none_or(|r| r.current.is_none())
+        {
             missing.push(enc_jid.clone());
         }
     }
@@ -1711,7 +1787,9 @@ async fn send_group_message_inner(
         distribution_bytes = record.create_distribution();
         let padded = pad_message(&plaintext);
         ciphertext = record.encrypt(&padded)?;
-        client.store().save_sender_key(&group_id, &sender_addr, &record)?;
+        client
+            .store()
+            .save_sender_key(&group_id, &sender_addr, &record)?;
     }
 
     // participantes do grupo: consulta metadados
@@ -1744,9 +1822,7 @@ async fn send_group_message_inner(
     )
     .await?;
 
-    let mut skmsg = Node::new("enc")
-        .attr("v", "2")
-        .attr("type", "skmsg");
+    let mut skmsg = Node::new("enc").attr("v", "2").attr("type", "skmsg");
     if let Some(mt) = media_type_of(message) {
         skmsg = skmsg.attr("mediatype", mt);
     }
@@ -1758,10 +1834,7 @@ async fn send_group_message_inner(
         .attr("to", NodeValue::Jid(to.clone()))
         .attr("phash", participant_list_hash_v2(&devices))
         .children({
-            let mut c = vec![
-                Node::new("participants").children(participant_nodes),
-                skmsg,
-            ];
+            let mut c = vec![Node::new("participants").children(participant_nodes), skmsg];
             if any_pkmsg {
                 if let Some(di) = device_identity_node(client) {
                     c.push(di);
@@ -1832,7 +1905,9 @@ async fn send_group_message_inner(
         }
         _ => {
             let _ = client.store().message_set_status(&id, "failed");
-            Err(ClientError::Internal("timeout aguardando ack de grupo".into()))
+            Err(ClientError::Internal(
+                "timeout aguardando ack de grupo".into(),
+            ))
         }
     }
 }
@@ -1918,7 +1993,13 @@ pub fn generate_message_id(client: &Client) -> String {
     data.extend_from_slice(&rand);
     use sha2::Digest;
     let hash = sha2::Sha256::digest(&data);
-    format!("3EB0{}", hash[..9].iter().map(|b| format!("{b:02X}")).collect::<String>())
+    format!(
+        "3EB0{}",
+        hash[..9]
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<String>()
+    )
 }
 
 /// Envia um texto simples — atalho de conveniência.
@@ -1969,7 +2050,9 @@ pub async fn send_text_reply(
 /// Ack simples para recibos e outros nós que exigem confirmação.
 pub(crate) async fn send_node_ack(client: &Client, node: &Node) {
     // formato canônico: class é a tag do nó, endereçamento verbatim
-    let Some(id) = node.attr_string("id") else { return };
+    let Some(id) = node.attr_string("id") else {
+        return;
+    };
     let mut ack = Node::new("ack")
         .attr("class", node.tag.clone())
         .attr("id", id);
@@ -1996,12 +2079,9 @@ pub(crate) async fn send_node_ack(client: &Client, node: &Node) {
 /// conseguimos descriptografar — whatsmeow BuildUnavailableMessageRequest.
 /// É a cura de última instância: o primário tem o histórico completo e
 /// responde com o conteúdo em peer message cifrada para nós.
-pub(crate) async fn send_unavailable_request(
-    client: &Client,
-    meta: &MessageMeta,
-) -> Result<()> {
-    use rz_proto::whatsapp::message::PeerDataOperationRequestMessage as Pdo;
+pub(crate) async fn send_unavailable_request(client: &Client, meta: &MessageMeta) -> Result<()> {
     use rz_proto::whatsapp::message::peer_data_operation_request_message as pdo;
+    use rz_proto::whatsapp::message::PeerDataOperationRequestMessage as Pdo;
     let message = wa::Message {
         protocol_message: Some(Box::new(wa::message::ProtocolMessage {
             r#type: Some(16), // PEER_DATA_OPERATION_REQUEST_MESSAGE
@@ -2061,15 +2141,14 @@ pub(crate) async fn send_retry_receipt(
     if let Some(participant) = original_node.get_attr("participant") {
         receipt = receipt.attr("participant", participant.clone());
     }
-    receipt = receipt
-        .children(vec![
-            Node::new("retry")
-                .attr("count", count.to_string())
-                .attr("id", meta.id.clone())
-                .attr("t", ts.clone())
-                .attr("v", "1"),
-            Node::new("registration").bytes(reg_bytes.to_vec()),
-        ]);
+    receipt = receipt.children(vec![
+        Node::new("retry")
+            .attr("count", count.to_string())
+            .attr("id", meta.id.clone())
+            .attr("t", ts.clone())
+            .attr("v", "1"),
+        Node::new("registration").bytes(reg_bytes.to_vec()),
+    ]);
     if meta.is_group && original_node.get_attr("participant").is_none() {
         receipt = receipt.attr("participant", NodeValue::Jid(meta.sender.clone()));
     }
@@ -2077,17 +2156,9 @@ pub(crate) async fn send_retry_receipt(
     if count > 1 {
         // inclui identidade + novo prekey para o remetente reestabelecer
         let key_pair = rz_signal::KeyPair::generate();
-        let key_id: u32 = (client
-            .store()
-            .last_prekey_id()
-            .unwrap_or(0)
-            % 16_777_215)
-            + 1;
+        let key_id: u32 = (client.store().last_prekey_id().unwrap_or(0) % 16_777_215) + 1;
         let _ = client.store().store_prekey(key_id, &key_pair, false);
-        let account_bytes = device
-            .account
-            .clone()
-            .unwrap_or_default();
+        let account_bytes = device.account.clone().unwrap_or_default();
         let keys = Node::new("keys").children(vec![
             Node::new("type").bytes(vec![5u8]),
             Node::new("identity").bytes(device.identity.public.to_vec()),
@@ -2123,14 +2194,18 @@ pub(crate) async fn send_retry_receipt(
 /// processamos para reestabelecer a sessão — e reenviamos se tivermos
 /// o plaintext original guardado.
 pub(crate) async fn handle_incoming_retry(client: &Client, node: &Node) {
-    let Some(msg_id) = node.attr_string("id") else { return };
+    let Some(msg_id) = node.attr_string("id") else {
+        return;
+    };
     let chat = node.attr_string("from").unwrap_or_default();
     tracing::info!("retry receipt completo: {node:?}");
 
     // ack imediato, sempre
     send_node_ack(client, node).await;
 
-    let Some(from) = node.attr_jid("from") else { return };
+    let Some(from) = node.attr_jid("from") else {
+        return;
+    };
     let stored = client.store().message_by_id(&msg_id).ok().flatten();
     let original = stored
         .as_ref()
@@ -2302,12 +2377,15 @@ async fn process_retry_keys(client: &Client, sender: &Jid, keys: &Node) -> Resul
         .and_then(|n| n.content_bytes().map(|b| b.to_vec()));
     let (one_time, one_time_id) = match keys.get_child("key") {
         Some(k) => (
-            k.get_child("value").and_then(|v| v.content_bytes().map(|b| b.to_vec())),
-            k.get_child("id").and_then(|v| v.content_bytes().map(|b| b.to_vec())).map(|b| {
-                let mut buf = [0u8; 4];
-                buf[4 - b.len()..].copy_from_slice(&b);
-                u32::from_be_bytes(buf)
-            }),
+            k.get_child("value")
+                .and_then(|v| v.content_bytes().map(|b| b.to_vec())),
+            k.get_child("id")
+                .and_then(|v| v.content_bytes().map(|b| b.to_vec()))
+                .map(|b| {
+                    let mut buf = [0u8; 4];
+                    buf[4 - b.len()..].copy_from_slice(&b);
+                    u32::from_be_bytes(buf)
+                }),
         ),
         None => (None, None),
     };
@@ -2402,7 +2480,6 @@ async fn resend_message(client: &Client, to: &Jid, message: &wa::Message, id: &s
     Ok(())
 }
 
-
 // ---------- extração e download de mídia ----------
 
 pub(crate) struct MediaInfo {
@@ -2454,11 +2531,7 @@ pub async fn debug_download_media(client: &Client, raw: &[u8], msg_id: &str) -> 
     download_message_media(client, &info, msg_id).await
 }
 
-async fn download_message_media(
-    client: &Client,
-    info: &MediaInfo,
-    msg_id: &str,
-) -> Result<String> {
+async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str) -> Result<String> {
     // CDN oscila — whatsmeow também tenta de novo antes de desistir
     let mut last_err = None;
     let mut data = None;
@@ -2499,8 +2572,7 @@ async fn download_message_media(
     let dir = media_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("{msg_id}.{ext}"));
-    std::fs::write(&path, data)
-        .map_err(|e| ClientError::Internal(format!("grava mídia: {e}")))?;
+    std::fs::write(&path, data).map_err(|e| ClientError::Internal(format!("grava mídia: {e}")))?;
     // stickers webp não decodificam no renderer — transcodifica para png;
     // animados viram o primeiro frame (melhor que nada)
     if ext == "webp" {
@@ -2518,7 +2590,10 @@ async fn download_message_media(
         .await
         .unwrap_or(false);
         if converted {
-            return Ok(dir.join(format!("{msg_id}.png")).to_string_lossy().into_owned());
+            return Ok(dir
+                .join(format!("{msg_id}.png"))
+                .to_string_lossy()
+                .into_owned());
         }
     }
     Ok(path.to_string_lossy().into_owned())
@@ -2535,7 +2610,6 @@ pub fn media_dir() -> std::path::PathBuf {
         .join("rustzap");
     dirs.join("media")
 }
-
 
 /// Busca o assunto do grupo uma única vez por conversa.
 async fn maybe_fetch_group_subject(client: &Client, group: &Jid) {
@@ -2629,7 +2703,9 @@ pub async fn post_text_status(client: &Client, text: &str) -> Result<String> {
     let id = match send_message(client, &status_jid, &msg).await {
         Ok(id) => id,
         Err(e) => {
-            tracing::warn!("envio de status para status@broadcast falhou ({e}); salvando rascunho local");
+            tracing::warn!(
+                "envio de status para status@broadcast falhou ({e}); salvando rascunho local"
+            );
             format!(
                 "LOCALST{}",
                 std::time::SystemTime::now()
@@ -2837,11 +2913,7 @@ pub async fn send_gif(
 }
 
 /// Envia uma figurinha (WebP).
-pub async fn send_sticker(
-    client: &Client,
-    to: &Jid,
-    webp_data: &[u8],
-) -> Result<String> {
+pub async fn send_sticker(client: &Client, to: &Jid, webp_data: &[u8]) -> Result<String> {
     let up = crate::media::upload_media(client, webp_data, crate::media::MediaType::Image).await?;
     let key_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2879,10 +2951,14 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
     }
     let probe_out = std::process::Command::new("ffprobe")
         .args([
-            "-v", "quiet",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height:format=duration",
-            "-of", "json",
+            "-v",
+            "quiet",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "json",
         ])
         .arg(&tmp)
         .output()
@@ -2892,7 +2968,11 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
     let mut seconds = 0u32;
     if let Some(out) = probe_out {
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-            if let Some(st) = json.get("streams").and_then(|s| s.as_array()).and_then(|a| a.first()) {
+            if let Some(st) = json
+                .get("streams")
+                .and_then(|s| s.as_array())
+                .and_then(|a| a.first())
+            {
                 width = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 height = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             }
@@ -2906,7 +2986,8 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
         }
     }
     // thumbnail: primeiro frame escalado — whatsapp usa jpeg pequeno
-    let thumb_path = std::env::temp_dir().join(format!("rz-thumb-{}-{uniq}.jpg", std::process::id()));
+    let thumb_path =
+        std::env::temp_dir().join(format!("rz-thumb-{}-{uniq}.jpg", std::process::id()));
     let thumb_ok = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "quiet", "-i"])
         .arg(&tmp)
@@ -2915,7 +2996,11 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let thumbnail = if thumb_ok { std::fs::read(&thumb_path).ok() } else { None };
+    let thumbnail = if thumb_ok {
+        std::fs::read(&thumb_path).ok()
+    } else {
+        None
+    };
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&thumb_path);
     (width, height, seconds, thumbnail)
@@ -3062,7 +3147,11 @@ pub async fn send_read_receipt(
 pub async fn send_presence(client: &Client, available: bool) -> Result<()> {
     let mut node = Node::new("presence").attr(
         "type",
-        if available { "available" } else { "unavailable" },
+        if available {
+            "available"
+        } else {
+            "unavailable"
+        },
     );
     if let Ok(Some(pushname)) = client.store().kv_get("pushname") {
         let name = String::from_utf8_lossy(&pushname).into_owned();
@@ -3099,13 +3188,10 @@ pub async fn send_typing(client: &Client, chat: &Jid, typing: bool) -> Result<()
 /// Cria um grupo — whatsmeow CreateGroup. Retorna o JID do grupo criado.
 pub async fn create_group(client: &Client, subject: &str, participants: &[Jid]) -> Result<String> {
     let server = Jid::new("", "g.us");
-    let mut children = vec![
-        Node::new("member_add_mode").bytes(b"all_member".to_vec()),
-    ];
+    let mut children = vec![Node::new("member_add_mode").bytes(b"all_member".to_vec())];
     for p in participants {
         let bare = p.to_non_ad();
-        let mut node = Node::new("participant")
-            .attr("jid", NodeValue::Jid(bare.clone()));
+        let mut node = Node::new("participant").attr("jid", NodeValue::Jid(bare.clone()));
         // participantes LID precisam do phone_number paralelo
         if bare.is_lid() {
             if let Ok(Some(pn)) = client.store().pn_for_lid(&bare.user) {
@@ -3138,7 +3224,11 @@ pub async fn create_group(client: &Client, subject: &str, participants: &[Jid]) 
     Err(ClientError::Internal("group sem identificador".into()))
 }
 
-pub async fn send_peer_message(client: &Client, message: &wa::Message, high_priority: bool) -> Result<String> {
+pub async fn send_peer_message(
+    client: &Client,
+    message: &wa::Message,
+    high_priority: bool,
+) -> Result<String> {
     send_peer_message_attrs(client, message, high_priority, false).await
 }
 
@@ -3292,10 +3382,7 @@ pub(crate) fn extract_vcard_phone(vcard: &str) -> Option<String> {
         let upper = trimmed.to_ascii_uppercase();
         if let Some(pos) = upper.find("WAID=") {
             let rest = &trimmed[pos + 5..];
-            let digits: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if digits.len() >= 6 {
                 return Some(digits);
             }

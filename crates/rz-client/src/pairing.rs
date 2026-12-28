@@ -25,14 +25,16 @@ pub(crate) fn make_qr_data(shared: &Arc<Shared>, ref_bytes: &[u8]) -> String {
     let identity = b64.encode(device.identity.public);
     let adv = b64.encode(device.adv_secret);
     let ref_str = String::from_utf8_lossy(ref_bytes);
-    format!(
-        "https://wa.me/settings/linked_devices#{ref_str},{noise},{identity},{adv},9"
-    )
+    format!("https://wa.me/settings/linked_devices#{ref_str},{noise},{identity},{adv},9")
 }
 
 /// Processa o `pair-success`: valida HMAC e assinatura de conta, gera a
 /// assinatura do dispositivo, persiste credenciais e confirma ao servidor.
-pub(crate) async fn handle_pair_success(client: &Client, node: &Node, pair_success: &Node) -> Result<()> {
+pub(crate) async fn handle_pair_success(
+    client: &Client,
+    node: &Node,
+    pair_success: &Node,
+) -> Result<()> {
     let device_identity_bytes = pair_success
         .get_child("device-identity")
         .and_then(|c| c.content_bytes().map(|b| b.to_vec()))
@@ -136,7 +138,9 @@ pub(crate) async fn handle_pair_success(client: &Client, node: &Node, pair_succe
             j
         });
     if let Some(main_lid) = &main_lid {
-        client.store().save_identity(&main_lid.signal_address(), &account_sig_key)?;
+        client
+            .store()
+            .save_identity(&main_lid.signal_address(), &account_sig_key)?;
     }
 
     // persiste credenciais completas
@@ -190,8 +194,8 @@ async fn send_pair_error(client: &Client, id: &str, code: u32, text: &str) {
         .attr("to", NodeValue::Jid(Jid::new("", rz_binary::SERVER_USER)))
         .attr("type", "error")
         .attr("id", id)
-        .children(vec![
-            Node::new("error").attr("code", code).attr("text", text),
-        ]);
+        .children(vec![Node::new("error")
+            .attr("code", code)
+            .attr("text", text)]);
     let _ = client.send_node(&node).await;
 }

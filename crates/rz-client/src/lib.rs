@@ -28,7 +28,7 @@ use rz_store::{Device, Store};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::handshake::Handshake;
-use crate::socket::{FrameReader, connect_ws, encode_frame, exchange_handshake};
+use crate::socket::{connect_ws, encode_frame, exchange_handshake, FrameReader};
 
 /// Nome exibido nas telas "aparelhos conectados" — aparece como navegador
 /// desktop genérico para reduzir atrito de pareamento.
@@ -77,19 +77,37 @@ pub enum Event {
         receipt_type: String,
     },
     /// Informação de presença digitando/online.
-    Presence { chat: String, sender: String, state: String },
+    Presence {
+        chat: String,
+        sender: String,
+        state: String,
+    },
     /// Histórico sincronizado (resumo importado).
     HistorySyncProgress { chunk: u32, total: u32 },
     /// Erro fatal de stream.
     StreamError(String),
     /// Prévia da sincronização offline (quantas coisas vão chegar).
-    OfflineSyncPreview { total: i32, messages: i32, receipts: i32, notifications: i32 },
+    OfflineSyncPreview {
+        total: i32,
+        messages: i32,
+        receipts: i32,
+        notifications: i32,
+    },
     /// Sincronização offline concluída.
     OfflineSyncCompleted { count: i32 },
     /// Alguém pediu reenvio de uma mensagem nossa (retry receipt).
-    RetryRequest { chat: String, sender: String, id: String, count: u32 },
+    RetryRequest {
+        chat: String,
+        sender: String,
+        id: String,
+        count: u32,
+    },
     /// Download de mídia concluído — arquivo disponível em disco.
-    MediaReady { chat: String, id: String, path: String },
+    MediaReady {
+        chat: String,
+        id: String,
+        path: String,
+    },
     /// Foto de perfil de um chat baixada — arquivo disponível em disco.
     AvatarReady { chat: String, path: String },
 }
@@ -125,7 +143,12 @@ impl Clone for Client {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
-            shutdown: StdMutex::new(self.shutdown.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            shutdown: StdMutex::new(
+                self.shutdown
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
         }
     }
 }
@@ -200,13 +223,22 @@ impl Client {
     }
 
     fn next_request_id(&self) -> String {
-        let unique = self.shared.unique_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let unique = self
+            .shared
+            .unique_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let n = self.shared.counter.fetch_add(1, Ordering::Relaxed);
         format!("{unique}{n}")
     }
 
     pub(crate) fn session_lock(&self, address: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.shared.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locks = self
+            .shared
+            .session_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         locks
             .entry(address.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -223,7 +255,11 @@ impl Client {
 
     pub(crate) fn update_device(&self, f: impl FnOnce(&mut Device)) -> Result<()> {
         {
-            let mut device = self.shared.device.write().unwrap_or_else(|e| e.into_inner());
+            let mut device = self
+                .shared
+                .device
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             f(&mut device);
             self.shared.store.save_device(&device)?;
         }
@@ -271,7 +307,11 @@ impl Client {
         let NoiseCiphers { write, read } = output.ciphers;
 
         let (write_tx, write_rx) = mpsc::channel::<WriteCmd>(256);
-        *self.shared.write_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(write_tx);
+        *self
+            .shared
+            .write_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(write_tx);
 
         let (node_tx, node_rx) = mpsc::channel::<Node>(256);
 
@@ -305,10 +345,19 @@ impl Client {
 
     /// Desconecta sem emitir evento — uso interno antes de reconectar.
     fn disconnect_now(&self) {
-        if let Some(tx) = self.shutdown.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(tx) = self
+            .shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = tx.send(true);
         }
-        *self.shared.write_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .shared
+            .write_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub async fn disconnect(&self) {
@@ -323,7 +372,11 @@ impl Client {
     pub(crate) async fn send_node(&self, node: &Node) -> Result<()> {
         let data = rz_binary::marshal(node)?;
         let tx = {
-            let guard = self.shared.write_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self
+                .shared
+                .write_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.clone().ok_or(ClientError::NotConnected)?
         };
         tx.send(WriteCmd(data))
@@ -333,7 +386,13 @@ impl Client {
     }
 
     /// Envia uma info query e espera a resposta com mesmo id.
-    pub async fn send_iq(&self, xmlns: &str, iq_type: &str, to: &Jid, content: Vec<Node>) -> Result<Node> {
+    pub async fn send_iq(
+        &self,
+        xmlns: &str,
+        iq_type: &str,
+        to: &Jid,
+        content: Vec<Node>,
+    ) -> Result<Node> {
         let id = self.next_request_id();
         self.send_iq_with_id(&id, xmlns, iq_type, to, content).await
     }
@@ -346,7 +405,8 @@ impl Client {
         to: &Jid,
         content: Vec<Node>,
     ) -> Result<Node> {
-        self.send_iq_full(id, xmlns, iq_type, to, None, content).await
+        self.send_iq_full(id, xmlns, iq_type, to, None, content)
+            .await
     }
 
     /// Versão completa com target opcional — exigido por namespaces como
@@ -396,9 +456,7 @@ impl Client {
                 code: err
                     .and_then(|e| e.attr_string("code"))
                     .unwrap_or_else(|| "?".into()),
-                text: err
-                    .and_then(|e| e.attr_string("text"))
-                    .unwrap_or_default(),
+                text: err.and_then(|e| e.attr_string("text")).unwrap_or_default(),
             });
         }
         Ok(response)
@@ -471,7 +529,10 @@ async fn reconnect_driver(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<(
 // ---------- tasks internas ----------
 
 async fn write_task(
-    mut ws: futures_util::stream::SplitSink<socket::WsStream, tokio_tungstenite::tungstenite::Message>,
+    mut ws: futures_util::stream::SplitSink<
+        socket::WsStream,
+        tokio_tungstenite::tungstenite::Message,
+    >,
     mut cipher: rz_noise::FrameCipher,
     mut rx: mpsc::Receiver<WriteCmd>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -581,7 +642,11 @@ async fn read_task(
         }
     }
     // acorda todos os waiters com falha
-    shared.waiters.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    shared
+        .waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 async fn dispatch_task(
@@ -603,7 +668,9 @@ async fn dispatch_task(
 }
 
 fn wake_waiter(shared: &Shared, node: &Node) -> bool {
-    let Some(id) = node.attr_string("id") else { return false };
+    let Some(id) = node.attr_string("id") else {
+        return false;
+    };
     if node.tag != "iq" && node.tag != "ack" {
         return false;
     }
@@ -648,10 +715,7 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
             });
         }
         "stream:error" => {
-            let text = node
-                .child_nodes()
-                .first()
-                .map(|c| format!("{}", c.tag));
+            let text = node.child_nodes().first().map(|c| format!("{}", c.tag));
             let conflict = node.get_child("conflict");
             let ctype = conflict.and_then(|c| c.attr_string("type"));
             let code = node.attr_string("code");
@@ -674,7 +738,8 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
             tracing::warn!("failure do servidor: {node:?}");
             let _ = shared.events.send(Event::StreamError(format!(
                 "failure: {:?}",
-                node.attr_string("reason").unwrap_or_else(|| node.tag.clone())
+                node.attr_string("reason")
+                    .unwrap_or_else(|| node.tag.clone())
             )));
         }
         "iq" => {
@@ -697,7 +762,9 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                 })
                 .unwrap_or_default();
             let id = node.attr_string("id").unwrap_or_default();
-            let receipt_type = node.attr_string("type").unwrap_or_else(|| "delivery".into());
+            let receipt_type = node
+                .attr_string("type")
+                .unwrap_or_else(|| "delivery".into());
             if receipt_type == "retry" {
                 // alguém não conseguiu descriptografar mensagem nossa.
                 // ack imediato é obrigatório; o reenvio usa a sessão nova
@@ -716,7 +783,12 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                     let client = Client::from_shared(shared2);
                     crate::message::handle_incoming_retry(&client, &node_clone).await;
                 });
-                let _ = shared.events.send(Event::RetryRequest { chat, sender, id, count });
+                let _ = shared.events.send(Event::RetryRequest {
+                    chat,
+                    sender,
+                    id,
+                    count,
+                });
             } else {
                 // atualiza o status das mensagens no banco — os ticks da UI
                 let status = match receipt_type.as_str() {
@@ -736,7 +808,11 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                         }
                     }
                 }
-                let _ = shared.events.send(Event::Receipt { chat, id, receipt_type });
+                let _ = shared.events.send(Event::Receipt {
+                    chat,
+                    id,
+                    receipt_type,
+                });
                 // recibos também precisam de ack simples
                 let shared2 = Arc::clone(shared);
                 let node_clone = node.clone();
@@ -755,7 +831,9 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                     crate::message::canonical_chat_jid(&client, &j)
                 })
                 .unwrap_or_else(|| node.attr_string("from").unwrap_or_default());
-            let sender = node.attr_string("participant").unwrap_or_else(|| chat.clone());
+            let sender = node
+                .attr_string("participant")
+                .unwrap_or_else(|| chat.clone());
             // chatstate traz <composing>/<paused> como filhos (composing
             // pode ter media=audio — é gravação de voz); presence traz o
             // tipo no atributo: available/unavailable
@@ -764,8 +842,9 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
             } else {
                 let first = node.child_nodes().first();
                 match first {
-                    Some(c) if c.tag == "composing"
-                        && c.attr_string("media").as_deref() == Some("audio") =>
+                    Some(c)
+                        if c.tag == "composing"
+                            && c.attr_string("media").as_deref() == Some("audio") =>
                     {
                         "recording".into()
                     }
@@ -773,16 +852,22 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                     None => "unknown".into(),
                 }
             };
-            let _ = shared.events.send(Event::Presence { chat, sender, state });
+            let _ = shared.events.send(Event::Presence {
+                chat,
+                sender,
+                state,
+            });
         }
         "ib" => {
             for child in node.child_nodes() {
                 match child.tag.as_str() {
                     "offline_preview" => {
-                        let geti = |k: &str| child
-                            .attr_string(k)
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(0);
+                        let geti = |k: &str| {
+                            child
+                                .attr_string(k)
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0)
+                        };
                         let _ = shared.events.send(Event::OfflineSyncPreview {
                             total: geti("count"),
                             messages: geti("message"),
@@ -841,10 +926,9 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                                 "privacy token de {sender_user} capturado ({} bytes)",
                                 bytes.len()
                             );
-                            let _ = shared.store.kv_set(
-                                &format!("tctoken:{sender_user}"),
-                                &bytes,
-                            );
+                            let _ = shared
+                                .store
+                                .kv_set(&format!("tctoken:{sender_user}"), &bytes);
                             let _ = shared.store.kv_set(
                                 &format!("tctoken_ts:{sender_user}"),
                                 ts.to_string().as_bytes(),
@@ -932,7 +1016,8 @@ fn handle_iq(shared: &Arc<Shared>, node: Node) {
 }
 
 fn jid_or_default(s: &str) -> Jid {
-    s.parse().unwrap_or_else(|_| Jid::new("", rz_binary::SERVER_USER))
+    s.parse()
+        .unwrap_or_else(|_| Jid::new("", rz_binary::SERVER_USER))
 }
 
 fn update_device_lid(shared: &Arc<Shared>, lid: &str) -> Result<()> {
@@ -1043,7 +1128,12 @@ async fn keepalive_task(shared: Arc<Shared>, mut shutdown: tokio::sync::watch::R
 }
 
 // reexportações úteis
-pub use media::{MediaType, download_media, upload_media, UploadResult};
-pub use message::{IncomingMessage, create_group, group_members, issue_privacy_token, issue_privacy_token_forced, debug_download_media, post_image_status, post_text_status, send_audio, send_contact, send_document, send_edit, send_gif, send_image, send_message, send_reaction, send_read_receipt, send_revoke, send_sticker, send_text, send_text_reply, send_typing, send_video, set_group_subject,
-    subscribe_presence};
+pub use media::{download_media, upload_media, MediaType, UploadResult};
 pub use message::media_dir;
+pub use message::{
+    create_group, debug_download_media, group_members, issue_privacy_token,
+    issue_privacy_token_forced, post_image_status, post_text_status, send_audio, send_contact,
+    send_document, send_edit, send_gif, send_image, send_message, send_reaction, send_read_receipt,
+    send_revoke, send_sticker, send_text, send_text_reply, send_typing, send_video,
+    set_group_subject, subscribe_presence, IncomingMessage,
+};

@@ -6,8 +6,8 @@ use zeroize::Zeroizing;
 
 use crate::crypto;
 use crate::error::{Result, SignalError};
-use crate::keys::{KeyPair, xeddsa_sign, xeddsa_verify};
-use crate::session::{MAX_SKIPPED, SkippedKey};
+use crate::keys::{xeddsa_sign, xeddsa_verify, KeyPair};
+use crate::session::{SkippedKey, MAX_SKIPPED};
 use crate::wire::{SenderKeyDistribution, SenderKeyMessage};
 
 pub const MAX_SENDER_STATES: usize = 5;
@@ -179,7 +179,8 @@ impl SenderKeyRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let p = pb::SenderKeyRecord::decode(bytes).map_err(|_| SignalError::Encoding("sk record"))?;
+        let p =
+            pb::SenderKeyRecord::decode(bytes).map_err(|_| SignalError::Encoding("sk record"))?;
         Ok(Self {
             states: p
                 .states
@@ -215,9 +216,8 @@ fn state_to_proto(s: &SenderKeyState) -> pb::SenderKeyState {
 }
 
 fn state_from_proto(p: pb::SenderKeyState) -> Result<SenderKeyState> {
-    let arr = |v: &[u8]| -> Result<[u8; 32]> {
-        v.try_into().map_err(|_| SignalError::Encoding("array"))
-    };
+    let arr =
+        |v: &[u8]| -> Result<[u8; 32]> { v.try_into().map_err(|_| SignalError::Encoding("array")) };
     Ok(SenderKeyState {
         id: p.id,
         iteration: p.iteration,
@@ -271,10 +271,7 @@ mod tests {
         assert_eq!(receiver.decrypt(&c2).unwrap(), b"dois");
         assert_eq!(receiver.decrypt(&c1).unwrap(), b"um");
         // repetida falha
-        assert!(matches!(
-            receiver.decrypt(&c1),
-            Err(SignalError::Duplicate)
-        ));
+        assert!(matches!(receiver.decrypt(&c1), Err(SignalError::Duplicate)));
     }
 
     #[test]

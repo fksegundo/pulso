@@ -93,22 +93,13 @@ pub fn xeddsa_sign(private: &[u8; 32], message: &[u8], randomness: &[u8; 64]) ->
     let scalar = Zeroizing::new(clamped_scalar(private));
     let mut public = EdwardsPoint::mul_base(&scalar).compress().to_bytes();
     let sign = Choice::from(public[31] >> 7);
-    let a = Zeroizing::new(Scalar::conditional_select(
-        &scalar,
-        &(-*scalar),
-        sign,
-    ));
+    let a = Zeroizing::new(Scalar::conditional_select(&scalar, &(-*scalar), sign));
     public[31] &= 127;
 
     // r = H(domínio || a || M || Z), com domínio = 0xFE seguido de 31×0xFF.
     let mut domain = [0xFFu8; 32];
     domain[0] = 0xFE;
-    let r = Zeroizing::new(scalar_hash(&[
-        &domain,
-        a.as_bytes(),
-        message,
-        randomness,
-    ]));
+    let r = Zeroizing::new(scalar_hash(&[&domain, a.as_bytes(), message, randomness]));
     let r_point = EdwardsPoint::mul_base(&r).compress().to_bytes();
 
     // h = H(R || A || M); s = r + h·a

@@ -6,7 +6,7 @@
 //! bytes do snapshot (a cadeia de integridade global). As mutações em si
 //! são validadas por HMAC — o que pulamos é só a verificação agregada.
 
-use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use prost::Message as _;
 use rz_binary::Node;
 use rz_proto::whatsapp as wa;
@@ -57,8 +57,8 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 }
 
 fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
-    use sha2::Sha512;
     use hmac::{Hmac, Mac};
+    use sha2::Sha512;
     let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("hmac key");
     for part in parts {
         mac.update(part);
@@ -71,7 +71,12 @@ fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
 
 /// MAC do conteúdo da mutação: HMAC-SHA512 truncado sobre
 /// operação+1 | keyID | dados | tamanho(keyID)+1 em 8 bytes big-endian.
-fn generate_content_mac(operation_set: bool, data: &[u8], key_id: &[u8], key: &[u8; 32]) -> [u8; 32] {
+fn generate_content_mac(
+    operation_set: bool,
+    data: &[u8],
+    key_id: &[u8],
+    key: &[u8; 32],
+) -> [u8; 32] {
     // whatsmeow: byte(operation)+1 com SET=0 REMOVE=1 → SET vira 1, REMOVE vira 2
     let op_byte = [if operation_set { 1u8 } else { 2u8 }];
     let len_bytes = ((key_id.len() + 1) as u64).to_be_bytes();
@@ -100,10 +105,12 @@ fn decode_mutation(
         .as_ref()
         .and_then(|k| k.id.clone())
         .unwrap_or_default();
-    let key_data = client
-        .store()
-        .appstate_key(&key_id)?
-        .ok_or_else(|| ClientError::Internal(format!("appstate key {:02x?} ausente", &key_id[..key_id.len().min(4)])))?;
+    let key_data = client.store().appstate_key(&key_id)?.ok_or_else(|| {
+        ClientError::Internal(format!(
+            "appstate key {:02x?} ausente",
+            &key_id[..key_id.len().min(4)]
+        ))
+    })?;
     let keys = expand_keys(&key_data);
 
     let blob = record
@@ -129,8 +136,8 @@ fn decode_mutation(
         .map_err(|_| ClientError::Internal("mutation aes padding".into()))?
         .to_vec();
 
-    let action_data = wa::SyncActionData::decode(plaintext.as_slice())
-        .map_err(|_| ClientError::ProtoDecode)?;
+    let action_data =
+        wa::SyncActionData::decode(plaintext.as_slice()).map_err(|_| ClientError::ProtoDecode)?;
 
     // index MAC: HMAC-SHA256(index_key, index bytes)
     if let Some(index_bytes) = &action_data.index {
@@ -170,9 +177,10 @@ pub async fn fetch_appstate(client: &Client, name: &str, full_sync: bool) -> Res
     let server = rz_binary::Jid::new("", rz_binary::SERVER_USER);
 
     while has_more {
-        let mut collection = Node::new("collection")
-            .attr("name", name)
-            .attr("return_snapshot", if want_snapshot { "true" } else { "false" });
+        let mut collection = Node::new("collection").attr("name", name).attr(
+            "return_snapshot",
+            if want_snapshot { "true" } else { "false" },
+        );
         if !want_snapshot {
             collection = collection.attr("version", version.to_string());
         }
@@ -255,15 +263,16 @@ fn appstate_version(client: &Client, name: &str) -> u64 {
 }
 
 fn set_appstate_version(client: &Client, name: &str, version: u64) {
-    let _ = client
-        .store()
-        .kv_set(&format!("appstate_version:{name}"), version.to_string().as_bytes());
+    let _ = client.store().kv_set(
+        &format!("appstate_version:{name}"),
+        version.to_string().as_bytes(),
+    );
 }
 
 async fn apply_snapshot(client: &Client, blob_ref_bytes: &[u8]) -> Result<(usize, u64)> {
     // o snapshot vem como ExternalBlobReference — download cifrado do blob
-    let blob_ref = wa::ExternalBlobReference::decode(blob_ref_bytes)
-        .map_err(|_| ClientError::ProtoDecode)?;
+    let blob_ref =
+        wa::ExternalBlobReference::decode(blob_ref_bytes).map_err(|_| ClientError::ProtoDecode)?;
     let data = crate::media::download_media(
         client,
         blob_ref.direct_path.as_deref().unwrap_or(""),
@@ -273,7 +282,8 @@ async fn apply_snapshot(client: &Client, blob_ref_bytes: &[u8]) -> Result<(usize
         blob_ref.file_sha256.as_deref().unwrap_or(&[]),
     )
     .await?;
-    let snapshot = wa::SyncdSnapshot::decode(data.as_slice()).map_err(|_| ClientError::ProtoDecode)?;
+    let snapshot =
+        wa::SyncdSnapshot::decode(data.as_slice()).map_err(|_| ClientError::ProtoDecode)?;
     let scan: Vec<wa::SyncdMutation> = snapshot
         .records
         .iter()
@@ -327,7 +337,10 @@ fn request_missing_keys(client: &Client, mutations: &[wa::SyncdMutation]) {
         }
     }
     if !missing.is_empty() {
-        tracing::info!("appstate: pedindo {} chaves ausentes ao telefone", missing.len());
+        tracing::info!(
+            "appstate: pedindo {} chaves ausentes ao telefone",
+            missing.len()
+        );
         let client = client.clone();
         tokio::spawn(async move {
             if let Err(e) = request_appstate_keys(&client, &missing).await {
@@ -408,11 +421,16 @@ fn apply_action(client: &Client, mutation: &DecodedMutation) {
                     let lid_user = lid.split('@').next().unwrap_or(lid);
                     let _ = store.save_lid_mapping(pn_user, lid_user);
                     if let Some(contact2) = &mutation.value.contact_action {
-                        if let Some(name) = contact2.full_name.clone().or_else(|| contact2.first_name.clone()) {
+                        if let Some(name) = contact2
+                            .full_name
+                            .clone()
+                            .or_else(|| contact2.first_name.clone())
+                        {
                             if !name.is_empty() {
                                 let _ = store.save_pushname(pn_user, &name);
                                 let _ = store.save_pushname(lid_user, &name);
-                                let _ = store.upsert_chat(&format!("{lid_user}@lid"), Some(&name), 0);
+                                let _ =
+                                    store.upsert_chat(&format!("{lid_user}@lid"), Some(&name), 0);
                             }
                         }
                     }
@@ -471,9 +489,7 @@ pub async fn request_appstate_keys(client: &Client, key_ids: &[Vec<u8>]) -> Resu
     let message = wa::Message {
         protocol_message: Some(Box::new(wa::message::ProtocolMessage {
             r#type: Some(7), // AppStateSyncKeyRequest
-            app_state_sync_key_request: Some(wa::message::AppStateSyncKeyRequest {
-                key_ids: keys,
-            }),
+            app_state_sync_key_request: Some(wa::message::AppStateSyncKeyRequest { key_ids: keys }),
             ..Default::default()
         })),
         ..Default::default()
@@ -491,7 +507,12 @@ pub async fn initial_sync(client: &Client) -> bool {
     // cada fetch re-pede as chaves ausentes automaticamente, então uma
     // única passada basta por tentativa — nada de espera interna
     let mut failures = 0;
-    for name in [PATCH_CRITICAL_UNBLOCK_LOW, PATCH_REGULAR_HIGH, PATCH_REGULAR, PATCH_REGULAR_LOW] {
+    for name in [
+        PATCH_CRITICAL_UNBLOCK_LOW,
+        PATCH_REGULAR_HIGH,
+        PATCH_REGULAR,
+        PATCH_REGULAR_LOW,
+    ] {
         match fetch_appstate(client, name, false).await {
             Ok(n) if n > 0 => tracing::info!("appstate {name}: {n} mutações aplicadas"),
             Ok(_) => tracing::debug!("appstate {name}: nada novo"),

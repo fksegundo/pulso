@@ -117,13 +117,20 @@ pub async fn fetch_prekeys(client: &Client, jids: &[Jid]) -> Result<Vec<(Jid, Pr
         .await?;
     tracing::debug!("fetch_prekeys resposta completa: {resp:?}");
     let mut out = Vec::new();
-    let list = resp.get_child("list").cloned().unwrap_or_else(|| Node::new("list"));
+    let list = resp
+        .get_child("list")
+        .cloned()
+        .unwrap_or_else(|| Node::new("list"));
     for user in list.child_nodes() {
         if user.tag != "user" {
             continue;
         }
-        let Some(jid_str) = user.attr_string("jid") else { continue };
-        let Ok(jid) = jid_str.parse::<Jid>() else { continue };
+        let Some(jid_str) = user.attr_string("jid") else {
+            continue;
+        };
+        let Ok(jid) = jid_str.parse::<Jid>() else {
+            continue;
+        };
         match parse_bundle(user) {
             Ok(bundle) => out.push((jid, bundle)),
             Err(e) => tracing::warn!("bundle inválido de {jid}: {e}"),
@@ -175,7 +182,9 @@ fn parse_bundle(user: &Node) -> Result<PreKeyBundle> {
         .and_then(|c| c.content_bytes())
         .and_then(|b| <[u8; 64]>::try_from(b).ok())
         .ok_or_else(|| ClientError::Internal("assinatura do skey inválida".into()))?;
-    let pre_key = keys_node.get_child("key").and_then(|k| parse_key_node(k).ok());
+    let pre_key = keys_node
+        .get_child("key")
+        .and_then(|k| parse_key_node(k).ok());
 
     let device_id = user
         .attr_jid("jid")

@@ -33,7 +33,14 @@ pub async fn profile_picture(client: &Client, jid: &Jid) -> Result<Option<String
         .attr("query", "url")
         .attr("type", "image");
     let resp = client
-        .send_iq_full(&id, "w:profile:picture", "get", &server, Some(&query_jid), vec![picture])
+        .send_iq_full(
+            &id,
+            "w:profile:picture",
+            "get",
+            &server,
+            Some(&query_jid),
+            vec![picture],
+        )
         .await;
     let resp = match resp {
         Ok(r) => r,
@@ -46,9 +53,13 @@ pub async fn profile_picture(client: &Client, jid: &Jid) -> Result<Option<String
                     if code == "401" || code == "404" || code == "403"
             );
             if permanente {
-                let _ = client.store().kv_set(&format!("avatar-none:{}", jid.to_non_ad()), b"1");
+                let _ = client
+                    .store()
+                    .kv_set(&format!("avatar-none:{}", jid.to_non_ad()), b"1");
             } else {
-                let _ = client.store().kv_delete(&format!("avatar-none:{}", jid.to_non_ad()));
+                let _ = client
+                    .store()
+                    .kv_delete(&format!("avatar-none:{}", jid.to_non_ad()));
             }
             tracing::debug!("sem foto de perfil para {jid}: {e}");
             return Ok(None);
@@ -91,7 +102,14 @@ pub async fn set_profile_picture(client: &Client, jpeg: &[u8]) -> Result<String>
         .attr("type", "image")
         .bytes(jpeg.to_vec());
     let _ = client
-        .send_iq_full(&id, "w:profile:picture", "set", &server, None, vec![picture])
+        .send_iq_full(
+            &id,
+            "w:profile:picture",
+            "set",
+            &server,
+            None,
+            vec![picture],
+        )
         .await?;
     // Salva localmente sob nosso JID
     let own_jid = client
@@ -113,9 +131,7 @@ pub async fn set_profile_picture(client: &Client, jpeg: &[u8]) -> Result<String>
     let _ = client
         .store()
         .kv_set(&format!("avatar:{own_jid}"), path_str.as_bytes());
-    let _ = client
-        .store()
-        .kv_delete(&format!("avatar-none:{own_jid}"));
+    let _ = client.store().kv_delete(&format!("avatar-none:{own_jid}"));
     client.emit(crate::Event::AvatarReady {
         chat: own_jid,
         path: path_str.clone(),
@@ -159,13 +175,18 @@ pub fn fetch_profile_picture_bg(client: &Client, jid_str: &str) {
     {
         return;
     }
-    let Ok(jid) = jid_str.parse::<Jid>() else { return };
+    let Ok(jid) = jid_str.parse::<Jid>() else {
+        return;
+    };
     let client2 = client.clone();
     let jid_str = jid_str.to_string();
     tokio::spawn(async move {
         match profile_picture(&client2, &jid).await {
             Ok(Some(path)) => {
-                client2.emit(crate::Event::AvatarReady { chat: jid_str, path });
+                client2.emit(crate::Event::AvatarReady {
+                    chat: jid_str,
+                    path,
+                });
             }
             Ok(None) => tracing::trace!("{jid_str} sem foto"),
             Err(e) => tracing::debug!("falha ao buscar avatar de {jid_str}: {e}"),

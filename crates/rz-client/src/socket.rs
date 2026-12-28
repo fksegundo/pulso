@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::error::{ClientError, Result};
 
@@ -60,8 +60,9 @@ impl FrameReader {
             if self.buffer.len() < 3 {
                 break;
             }
-            let length =
-                (usize::from(self.buffer[0]) << 16) | (usize::from(self.buffer[1]) << 8) | usize::from(self.buffer[2]);
+            let length = (usize::from(self.buffer[0]) << 16)
+                | (usize::from(self.buffer[1]) << 8)
+                | usize::from(self.buffer[2]);
             if length > FRAME_MAX_SIZE {
                 // dessincronizado — descarta tudo e deixa a conexão morrer
                 self.buffer.clear();

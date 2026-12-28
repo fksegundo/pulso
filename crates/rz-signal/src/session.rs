@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto;
 use crate::error::{Result, SignalError};
-use crate::keys::{KeyPair, agreement, tagged_key};
+use crate::keys::{agreement, tagged_key, KeyPair};
 use crate::wire::{PreKeySignalMessage, SignalMessage};
 
 pub const MAX_SKIPPED: usize = 2000;
@@ -55,7 +55,10 @@ impl Chain {
 
     /// Avança a cadeia e produz a semente da mensagem corrente.
     fn step(&mut self) -> Result<(u32, [u8; 32])> {
-        let next = self.index.checked_add(1).ok_or(SignalError::CounterExhausted)?;
+        let next = self
+            .index
+            .checked_add(1)
+            .ok_or(SignalError::CounterExhausted)?;
         let (seed, next_key) = crypto::chain_step(&self.key);
         let index = self.index;
         self.key = next_key;
@@ -162,11 +165,7 @@ impl SessionState {
             previous_counter: 0,
             local_registration,
             remote_registration,
-            sender_chain: Some(Chain::new(
-                ratchet.public,
-                Some(ratchet.private),
-                sending,
-            )),
+            sender_chain: Some(Chain::new(ratchet.public, Some(ratchet.private), sending)),
             receiver_chains: vec![receiver],
             pending_pre_key: Some(PendingPreKey {
                 pre_key_id: remote_one_time_pre_key.map(|(id, _)| id),
@@ -466,7 +465,10 @@ struct PreparedReceive {
 }
 
 enum ReceiveUpdate {
-    Existing { index: usize, chain: Chain },
+    Existing {
+        index: usize,
+        chain: Chain,
+    },
     Ratchet {
         receiving: Chain,
         fresh: KeyPair,

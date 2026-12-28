@@ -1,6 +1,7 @@
 use crate::error::{BinaryError, Result};
 use crate::jid::{
-    Jid, SERVER_HOSTED, SERVER_HOSTED_LID, SERVER_INTEROP, SERVER_LID, SERVER_MESSENGER, SERVER_USER,
+    Jid, SERVER_HOSTED, SERVER_HOSTED_LID, SERVER_INTEROP, SERVER_LID, SERVER_MESSENGER,
+    SERVER_USER,
 };
 use crate::node::{Node, NodeContent, NodeValue};
 use crate::token;
@@ -183,7 +184,9 @@ fn validate_nibble(value: &str) -> bool {
 fn validate_hex(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= token::PACKED_MAX
-        && value.bytes().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
 }
 
 fn pack_nibble(value: u8) -> Result<u8> {
