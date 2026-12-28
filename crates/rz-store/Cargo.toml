@@ -1,0 +1,18 @@
+[package]
+name = "rz-store"
+description = "Persistência SQLite: chaves, sessões Signal, conversas e busca FTS5"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rz-signal = { path = "../rz-signal" }
+rusqlite = { version = "0.35", features = ["bundled"] }
+thiserror = "2"
+getrandom = "0.3"
+zeroize = "1"
+serde_json = "1.0.157"
+
+[lints]
+workspace = true

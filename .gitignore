@@ -1,0 +1,12 @@
+/target
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.db.lock
+*.log
+*.AppImage
+*.tar.gz
+AppDir/
+dist/
+backups/

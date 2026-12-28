@@ -1,0 +1,30 @@
+[package]
+name = "rz-signal"
+description = "Signal Protocol (X3DH, Double Ratchet, sender keys) para WhatsApp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rz-proto = { path = "../rz-proto" }
+curve25519-dalek = { version = "4", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+sha2 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding"] }
+cipher = { version = "0.4", features = ["alloc"] }
+subtle = "2"
+zeroize = "1"
+rand = "0.9"
+prost = "0.14"
+thiserror = "2"
+getrandom = "0.3"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hex = "0.4"

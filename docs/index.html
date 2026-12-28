@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pulso: native WhatsApp client for Linux</title>
+  <meta name="description" content="Pulso is an unofficial, open-source WhatsApp client for Linux, written in Rust with a Slint interface. No Electron, no embedded browser." />
+  <meta name="theme-color" content="#1e1f29" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Pulso: native WhatsApp client for Linux" />
+  <meta property="og:description" content="Unofficial and open source, written in Rust with a Slint interface. No Electron, no embedded browser." />
+  <meta property="og:url" content="https://fksegundo.github.io/pulso/" />
+  <meta property="og:image" content="https://fksegundo.github.io/pulso/assets/og.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="canonical" href="https://fksegundo.github.io/pulso/" />
+  <link rel="icon" type="image/svg+xml" href="assets/pulso-icon.svg" />
+  <link rel="preload" href="assets/onest-latin.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <a class="skip" href="#main" data-pt="Ir para o conteúdo">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap nav">
+      <a class="brand" href="#main"><img src="assets/pulso-icon.svg" alt="" width="30" height="30" />Pulso</a>
+      <nav aria-label="Main" data-pt-label="Principal">
+        <a href="#features" data-pt="Recursos">Features</a>
+        <a href="#inside" data-pt="Por dentro">Inside</a>
+        <a href="#install" data-pt="Instalar">Install</a>
+      </nav>
+      <div class="nav-end">
+        <div class="lang" role="group" aria-label="Language" data-pt-label="Idioma">
+          <button type="button" data-lang="en" aria-pressed="true" aria-label="English">EN</button>
+          <button type="button" data-lang="pt" aria-pressed="false" aria-label="Português">PT</button>
+        </div>
+        <a class="gh" href="https://github.com/fksegundo/pulso">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <svg class="pulse" viewBox="0 0 1600 200" preserveAspectRatio="xMinYMid slice" aria-hidden="true">
+        <defs>
+          <linearGradient id="wave" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="1600" y2="0">
+            <stop offset="0" stop-color="#bd93f9" />
+            <stop offset=".45" stop-color="#8be9fd" />
+            <stop offset="1" stop-color="#50fa7b" />
+          </linearGradient>
+        </defs>
+        <path pathLength="1" d="M0 110H190L212 62L240 166L268 40L294 134L312 110H1600" />
+      </svg>
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <h1 data-pt="WhatsApp nativo no seu Linux.">WhatsApp, native on your Linux desktop.</h1>
+          <p class="lead" data-pt="O Pulso é um cliente de código aberto escrito do zero em Rust, com interface em Slint. Sem Electron e sem navegador embutido.">Pulso is an open-source client written from scratch in Rust, with a Slint interface. No Electron, no embedded browser.</p>
+          <div class="actions">
+            <a class="btn primary" href="#install" data-pt="Instalar o Pulso">Install Pulso</a>
+            <a class="btn" href="https://github.com/fksegundo/pulso" data-pt="Ver o código">View the source</a>
+          </div>
+          <p class="fine" data-pt="Cliente não oficial, sem vínculo com a Meta. Licença MIT.">Unofficial client, not affiliated with Meta. MIT licensed.</p>
+        </div>
+
+        <figure class="app" role="img" aria-label="Illustration of the Pulso window: chat list on the left, a group conversation with a reply, a voice note and a reaction on the right." data-pt-label="Ilustração da janela do Pulso: lista de conversas à esquerda e, à direita, uma conversa em grupo com resposta, áudio e reação.">
+          <div aria-hidden="true">
+            <div class="titlebar">
+              <img src="assets/pulso-icon.svg" alt="" width="16" height="16" /><b>Pulso</b>
+              <svg class="winctl" viewBox="0 0 76 12"><path d="M2 6h8M34 2h8v8h-8zM66 2l8 8M74 2l-8 8" /></svg>
+            </div>
+            <div class="app-body">
+              <div class="rail">
+                <img src="assets/pulso-icon.svg" alt="" width="28" height="28" />
+                <span class="on"><svg viewBox="0 0 24 24"><path d="M5 5h14v11H10l-5 4z" /></svg></span>
+                <span><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" stroke-dasharray="9 3.5" /><circle cx="12" cy="12" r="2.5" /></svg></span>
+                <span><svg viewBox="0 0 24 24"><path d="M4 8h9M17 8h3M4 16h3M11 16h9" /><circle cx="15" cy="8" r="2" /><circle cx="9" cy="16" r="2" /></svg></span>
+              </div>
+              <div class="list">
+                <strong data-pt="Conversas">Chats</strong>
+                <div class="search" data-pt="Buscar ou número com DDI…">Search or phone number…</div>
+                <div class="chips"><i class="on" data-pt="Todas">All</i><i data-pt="Não lidas">Unread</i><i data-pt="Grupos">Groups</i></div>
+                <div class="chat sel"><span class="av a1">T</span><div><b data-pt="Trilha de sábado">Saturday hike</b><small data-pt="Marina: Combinado!">Marina: Deal!</small></div><time>09:41</time></div>
+                <div class="chat"><span class="av a2">C</span><div><b>Clara</b><small data-pt="Chegou o pacote">The package arrived</small></div><time>09:12</time></div>
+                <div class="chat"><span class="av a3">D</span><div><b>Diego</b><small data-pt="Te mando o PDF hoje">Sending the PDF today</small></div><time>08:55</time></div>
+                <div class="chat"><span class="av a4">F</span><div><b data-pt="Família">Family</b><small data-pt="Foto">Photo</small></div><time>08:30</time></div>
+              </div>
+              <div class="conv">
+                <div class="conv-head"><span class="av a1">T</span><div><b data-pt="Trilha de sábado">Saturday hike</b><small class="typing" data-pt="Rafael está digitando…">Rafael is typing…</small></div></div>
+                <div class="msgs">
+                  <div class="msg in"><em>Marina</em><p data-pt="Sábado, 7h, na entrada do parque?">Saturday, 7am, at the park gate?</p><time>09:36</time></div>
+                  <div class="msg out"><blockquote data-pt="Sábado, 7h, na entrada do parque?">Saturday, 7am, at the park gate?</blockquote><p data-pt="Fechado. Levo o café.">I'm in. Bringing the coffee.</p><time>09:38 <s>✓✓</s></time><span class="react">❤️ 2</span></div>
+                  <div class="msg in voice"><em>Rafael</em><div class="audio"><span class="play"><svg viewBox="0 0 12 12"><path d="M3 1.5v9l7.5-4.5z" /></svg></span><svg class="bars" viewBox="0 0 150 28" id="bars"></svg></div><time><u>0:14</u> 09:40</time></div>
+                  <div class="msg in"><em>Marina</em><p data-pt="Combinado!">Deal!</p><time>09:41</time></div>
+                </div>
+                <div class="compose"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg><span data-pt="Digite uma mensagem…">Type a message…</span><i><svg viewBox="0 0 24 24"><rect x="9" y="4" width="6" height="10" rx="3" /><path d="M6 11a6 6 0 0 0 12 0M12 17v3" /></svg></i></div>
+              </div>
+            </div>
+          </div>
+        </figure>
+      </div>
+    </section>
+
+    <section class="wrap features" id="features">
+      <div class="section-head">
+        <h2 data-pt="O que você já usa no WhatsApp, em um app de desktop.">What you already use in WhatsApp, in a desktop app.</h2>
+        <p data-pt="Leia o QR code com o celular e suas conversas passam a chegar no Pulso.">Scan the QR code with your phone and your chats start arriving in Pulso.</p>
+      </div>
+      <dl>
+        <div><dt data-pt="Conversas e grupos">Chats and groups</dt><dd data-pt="Responda, edite, reaja, fixe e encaminhe várias mensagens de uma vez. Apague só para você ou para todos.">Reply, edit, react, pin and forward several messages at once. Delete for yourself or for everyone.</dd></div>
+        <div><dt data-pt="Áudios">Voice notes</dt><dd data-pt="Grave pelo microfone e ouça na própria conversa, com a forma de onda.">Record from your microphone and listen inside the chat, waveform included.</dd></div>
+        <div><dt data-pt="Fotos, vídeos e arquivos">Photos, videos and files</dt><dd data-pt="Envie documentos, figurinhas e GIFs, ou fotografe com a câmera do computador.">Send documents, stickers and GIFs, or take a picture with your computer's camera.</dd></div>
+        <div><dt>Status</dt><dd data-pt="Veja os Status dos seus contatos e publique os seus.">View your contacts' Status updates and post your own.</dd></div>
+        <div><dt data-pt="Três idiomas">Three languages</dt><dd data-pt="Português, inglês e espanhol. A troca é imediata, sem reiniciar.">English, Portuguese and Spanish. Switching is immediate, no restart.</dd></div>
+        <div><dt data-pt="Atualizações">Updates</dt><dd data-pt="O Pulso avisa quando há versão nova e só baixa depois que você autoriza.">Pulso tells you when there is a new version and only downloads it once you agree.</dd></div>
+      </dl>
+    </section>
+
+    <section class="inside" id="inside">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 data-pt="O caminho de uma mensagem">The path of a message</h2>
+          <p data-pt="O protocolo é implementado no próprio projeto, um crate por responsabilidade. Os de codificação e criptografia não acessam rede nem relógio, então dá para testá-los de forma determinística.">The protocol is implemented in the project itself, one crate per responsibility. The encoding and encryption crates never touch the network or the clock, so they can be tested deterministically.</p>
+        </div>
+        <ol class="path">
+          <li><code class="sample" data-pt="“Levo o café.”">“Bringing the coffee.”</code><h3>rz-proto</h3><p data-pt="O texto vira uma mensagem protobuf.">The text becomes a protobuf message.</p></li>
+          <li><code class="sample">33 0a 21 05 9f…</code><h3>rz-signal</h3><p data-pt="O Double Ratchet cifra para cada aparelho. Grupos usam sender keys.">Double Ratchet encrypts it for each device. Groups use sender keys.</p></li>
+          <li><code class="sample">save_session()</code><h3>rz-store</h3><p data-pt="O novo estado das chaves é salvo em SQLite antes do envio.">The new key state is saved to SQLite before anything is sent.</p></li>
+          <li><code class="sample">&lt;enc type="msg"&gt;</code><h3>rz-binary</h3><p data-pt="A mensagem cifrada entra em um nó binário do WhatsApp.">The encrypted message goes into a WhatsApp binary node.</p></li>
+          <li><code class="sample">e1 7c 04 b8 2d…</code><h3>rz-noise</h3><p data-pt="O canal Noise cifra o pacote de novo e ele segue para o servidor.">The Noise channel encrypts the packet again and it leaves for the server.</p></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="wrap privacy">
+      <div>
+        <h2 data-pt="Você decide o que os outros veem">You decide what others see</h2>
+        <p data-pt="Desligue a confirmação de leitura, o aviso de “digitando” ou a prévia do texto nas notificações. Cada opção é independente.">Turn off read receipts, the typing indicator or message previews in notifications. Each option is independent.</p>
+        <p data-pt="Chaves e histórico ficam em um banco SQLite no seu computador.">Keys and history live in a SQLite database on your computer.</p>
+      </div>
+      <figure>
+        <img src="assets/settings-privacy.webp" width="636" height="396" loading="lazy" alt="Pulso settings with toggles for desktop notifications, text preview, delivery status, read receipts and typing indicator, all on." data-pt-alt="Configurações do Pulso com chaves para notificações, prévia do texto, confirmação de envio, confirmação de leitura e indicador de digitação, todas ligadas." />
+        <figcaption data-pt="Tela de configurações do Pulso.">Pulso settings, shown here in Portuguese.</figcaption>
+      </figure>
+    </section>
+
+    <section class="wrap install" id="install">
+      <div class="section-head">
+        <h2 data-pt="Instalar">Install</h2>
+        <p id="release-note" data-pt="Para Linux x86_64. Os pacotes prontos são publicados no GitHub Releases.">For Linux x86_64. Prebuilt packages are published on GitHub Releases.</p>
+      </div>
+      <div class="methods">
+        <article>
+          <h3>AppImage</h3>
+          <p data-pt="Baixe o arquivo, dê permissão de execução e abra.">Download the file, make it executable and open it.</p>
+          <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>chmod +x Pulso-*-x86_64.AppImage
+./Pulso-*-x86_64.AppImage</code></pre></div>
+          <a class="btn primary" id="download" href="https://github.com/fksegundo/pulso/releases" data-pt="Abrir GitHub Releases">Open GitHub Releases</a>
+          <p class="fine" data-pt="Prefere sem AppImage? A mesma página traz o binário em .tar.gz.">Prefer no AppImage? The same page has the binary as a .tar.gz.</p>
+        </article>
+        <article>
+          <h3 data-pt="Compilar do código">Build from source</h3>
+          <p data-pt="Requer Rust e as bibliotecas gráficas e de áudio de desenvolvimento.">Requires Rust and the graphics and audio development libraries.</p>
+          <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>git clone https://github.com/fksegundo/pulso.git
+cd pulso
+cargo build --release -p rz-app
+./target/release/rz-app</code></pre></div>
+          <p class="fine" data-pt="Opcionais: ffmpeg para miniaturas de vídeo e áudio; wl-copy ou xclip para a área de transferência.">Optional: ffmpeg for video thumbnails and audio; wl-copy or xclip for the clipboard.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="wrap before">
+      <div>
+        <h2 data-pt="Antes de conectar sua conta">Before you link your account</h2>
+        <p data-pt="O Pulso não é um produto do WhatsApp nem da Meta. Contas que usam clientes não oficiais podem ser banidas. Se isso for um problema para você, teste com um número secundário.">Pulso is not a WhatsApp or Meta product. Accounts that use unofficial clients can be banned. If that would be a problem for you, try it with a secondary number.</p>
+      </div>
+      <div>
+        <h2 data-pt="O que ainda não faz">What it doesn't do yet</h2>
+        <ul>
+          <li data-pt="Chamadas de voz e vídeo">Voice and video calls</li>
+          <li data-pt="Mais de uma conta ao mesmo tempo">More than one account at a time</li>
+          <li data-pt="Ficar na bandeja do sistema em segundo plano">Staying in the system tray in the background</li>
+        </ul>
+        <p data-pt="Tudo isso está planejado, sem data definida.">All of these are planned, with no set dates.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <span class="brand"><img src="assets/pulso-icon.svg" alt="" width="24" height="24" />Pulso</span>
+      <div>
+        <a href="https://github.com/fksegundo/pulso" data-pt="Código">Source</a>
+        <a href="https://github.com/fksegundo/pulso/issues" data-pt="Relatar um problema">Report an issue</a>
+        <a href="https://github.com/fksegundo/pulso/blob/main/LICENSE" data-pt="Licença MIT">MIT License</a>
+      </div>
+    </div>
+  </footer>
+  <script src="site.js"></script>
+</body>
+</html>

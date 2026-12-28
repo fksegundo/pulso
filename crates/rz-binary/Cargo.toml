@@ -1,0 +1,17 @@
+[package]
+name = "rz-binary"
+description = "WhatsApp binary XML encoding: JIDs, nodes, tokens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror = "2"
+flate2 = "1"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hex = "0.4"

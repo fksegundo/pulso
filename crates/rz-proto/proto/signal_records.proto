@@ -1,0 +1,78 @@
+syntax = "proto3";
+package signal_records;
+
+// Serialização interna de sessões Signal — formato próprio do Rustzap,
+// nunca vai para a rede.
+
+message KeyPair {
+  bytes public = 1;
+  bytes private = 2;
+}
+
+message SkippedKey {
+  uint32 index = 1;
+  bytes seed = 2;
+}
+
+message ChainState {
+  bytes ratchet_key = 1;
+  bytes private_key = 2;       // ausente em cadeias receptoras
+  uint32 index = 3;
+  bytes chain_key = 4;
+  repeated SkippedKey skipped = 5;
+}
+
+message PendingPreKey {
+  optional uint32 pre_key_id = 1;
+  optional int32 signed_pre_key_id = 2;
+  bytes base_key = 3;
+}
+
+message SessionState {
+  uint32 version = 1;
+  bytes local_identity = 2;
+  bytes remote_identity = 3;
+  bytes root_key = 4;
+  uint32 previous_counter = 5;
+  uint32 local_registration = 6;
+  uint32 remote_registration = 7;
+  ChainState sender_chain = 8;
+  repeated ChainState receiver_chains = 9;
+  PendingPreKey pending_pre_key = 10;
+  bytes alice_base_key = 11;
+}
+
+message SessionRecord {
+  optional SessionState current = 1;
+  repeated SessionState previous = 2;
+}
+
+message SenderKeyState {
+  uint32 id = 1;
+  uint32 iteration = 2;
+  bytes chain_key = 3;
+  bytes signing_public = 4;
+  bytes signing_private = 5;   // ausente em estados de recepção
+  repeated SkippedKey skipped = 6;
+}
+
+message SenderKeyRecord {
+  repeated SenderKeyState states = 1;
+}
+
+message IdentityKeyPair {
+  uint32 registration_id = 1;
+  KeyPair key_pair = 2;
+}
+
+message PreKeyRecord {
+  uint32 id = 1;
+  KeyPair key_pair = 2;
+}
+
+message SignedPreKeyRecord {
+  uint32 id = 1;
+  KeyPair key_pair = 2;
+  bytes signature = 3;
+  uint64 timestamp = 4;
+}
