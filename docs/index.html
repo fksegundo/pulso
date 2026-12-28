@@ -112,6 +112,7 @@
         <div><dt>Status</dt><dd data-pt="Veja os Status dos seus contatos e publique os seus.">View your contacts' Status updates and post your own.</dd></div>
         <div><dt data-pt="Três idiomas">Three languages</dt><dd data-pt="Português, inglês e espanhol. A troca é imediata, sem reiniciar.">English, Portuguese and Spanish. Switching is immediate, no restart.</dd></div>
         <div><dt data-pt="Atualizações">Updates</dt><dd data-pt="O Pulso avisa quando há versão nova e só baixa depois que você autoriza.">Pulso tells you when there is a new version and only downloads it once you agree.</dd></div>
+        <div><dt data-pt="Linha de comando (pulso-cli)">Command line (pulso-cli)</dt><dd data-pt="Controle o desktop aberto ou rode um daemon headless para scripts e agentes locais, com saída JSON e eventos em tempo real.">Control the running desktop app or run a headless daemon for scripts and local agents, with JSON output and real-time events.</dd></div>
       </dl>
     </section>
 
@@ -166,6 +167,15 @@ cargo build --release -p rz-app
 ./target/release/rz-app</code></pre></div>
           <p class="fine" data-pt="Opcionais: ffmpeg para miniaturas de vídeo e áudio; wl-copy ou xclip para a área de transferência.">Optional: ffmpeg for video thumbnails and audio; wl-copy or xclip for the clipboard.</p>
         </article>
+        <article>
+          <h3>pulso-cli (CLI &amp; Daemon)</h3>
+          <p data-pt="Binário leve sem dependências gráficas para automação, scripts e agentes locais.">Lightweight binary with zero GUI dependencies for automation, scripts and local agents.</p>
+          <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>cargo install --git https://github.com/fksegundo/pulso pulso-cli
+pulso-cli status
+pulso-cli listen --events message --json</code></pre></div>
+          <a class="btn" href="cli/" data-pt="Abrir documentação da CLI e Protocolo">Open CLI &amp; Protocol docs</a>
+          <p class="fine" data-pt="Funciona controlando o Pulso Desktop aberto ou em modo daemon headless próprio.">Works by controlling an open Pulso Desktop or running its own headless daemon.</p>
+        </article>
       </div>
     </section>
 
@@ -189,6 +199,7 @@ cargo build --release -p rz-app
     <div class="wrap">
       <span class="brand"><img src="assets/pulso-icon.svg" alt="" width="24" height="24" />Pulso</span>
       <div>
+        <a href="cli/" data-pt="CLI &amp; Protocolo">CLI &amp; Protocol</a>
         <a href="https://github.com/fksegundo/pulso" data-pt="Código">Source</a>
         <a href="https://github.com/fksegundo/pulso/issues" data-pt="Relatar um problema">Report an issue</a>
         <a href="https://github.com/fksegundo/pulso/blob/main/LICENSE" data-pt="Licença MIT">MIT License</a>

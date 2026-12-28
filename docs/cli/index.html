@@ -3,83 +3,190 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>pulso-cli: Pulso from the command line</title>
-  <meta name="description" content="pulso-cli controls Pulso (native WhatsApp client for Linux) from the terminal: headless daemon, JSON output, real-time events for local agents and scripts." />
+  <title>pulso-cli: CLI &amp; Control Protocol for Pulso</title>
+  <meta name="description" content="pulso-cli controls Pulso (native WhatsApp client for Linux) from the terminal: headless daemon, JSON output, real-time events and NDJSON Unix socket protocol." />
   <meta name="theme-color" content="#1e1f29" />
   <link rel="icon" type="image/svg+xml" href="../assets/pulso-icon.svg" />
+  <link rel="preload" href="../assets/onest-latin.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="../style.css" />
   <style>
-    main.doc { max-width: 860px; margin: 0 auto; padding: 48px 20px 96px; }
-    main.doc h1 { margin: 0 0 8px; }
-    main.doc h2 { margin-top: 40px; }
-    main.doc pre { overflow-x: auto; padding: 14px 16px; border-radius: 10px; background: rgba(255,255,255,.06); }
-    main.doc table { border-collapse: collapse; width: 100%; }
-    main.doc th, main.doc td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,.12); vertical-align: top; }
-    main.doc code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    main.doc { max-width: 920px; margin: 0 auto; padding: 48px 20px 96px; }
+    main.doc h1 { margin: 0 0 10px; font-size: clamp(2rem, 4vw, 2.8rem); }
+    main.doc h2 { margin: 48px 0 14px; font-size: 1.5rem; }
+    main.doc h3 { margin: 28px 0 10px; font-size: 1.15rem; }
+    main.doc p.lead { font-size: 1.12rem; opacity: .9; max-width: 68ch; }
+    main.doc .toc { display: flex; flex-wrap: wrap; gap: 10px; margin: 24px 0 32px; }
+    main.doc .toc a { padding: 6px 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,.16); font-size: .92rem; text-decoration: none; }
+    main.doc .toc a:hover { border-color: rgba(255,255,255,.4); }
+    main.doc .callout { padding: 14px 18px; border-radius: 12px; border: 1px solid rgba(255,184,108,.35); background: rgba(255,184,108,.08); margin: 20px 0; }
+    main.doc .table-wrap { overflow-x: auto; margin: 16px 0; }
+    main.doc table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+    main.doc th, main.doc td { text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,.12); vertical-align: top; }
+    main.doc th { opacity: .8; font-weight: 600; }
+    main.doc code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+    main.doc .actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 20px 0 8px; }
   </style>
 </head>
-<body>
+<body data-title-en="pulso-cli: CLI &amp; Control Protocol for Pulso" data-title-pt="pulso-cli: CLI e Protocolo de Controle do Pulso">
+  <a class="skip" href="#main" data-pt="Ir para o conteúdo">Skip to content</a>
+
   <header class="site-header">
     <div class="wrap nav">
       <a class="brand" href="../"><img src="../assets/pulso-icon.svg" alt="" width="30" height="30" />Pulso</a>
-      <nav aria-label="Main">
-        <a href="../">Home</a>
-        <a href="./">CLI</a>
-        <a href="https://github.com/fksegundo/pulso/blob/main/crates/rz-control/PROTOCOL.md">Protocol</a>
+      <nav aria-label="Main" data-pt-label="Principal">
+        <a href="../" data-pt="Início">Home</a>
+        <a href="#commands" data-pt="Comandos">Commands</a>
+        <a href="#recipes" data-pt="Receitas">Recipes</a>
+        <a href="#protocol" data-pt="Protocolo">Protocol</a>
       </nav>
-      <div class="nav-end"><a class="gh" href="https://github.com/fksegundo/pulso">GitHub</a></div>
+      <div class="nav-end">
+        <div class="lang" role="group" aria-label="Language" data-pt-label="Idioma">
+          <button type="button" data-lang="en" aria-pressed="true" aria-label="English">EN</button>
+          <button type="button" data-lang="pt" aria-pressed="false" aria-label="Português">PT</button>
+        </div>
+        <a class="gh" href="https://github.com/fksegundo/pulso">GitHub</a>
+      </div>
     </div>
   </header>
 
   <main class="doc" id="main">
     <h1>pulso-cli</h1>
-    <p>Control Pulso from the terminal: scripts, local agents and integrations. Two modes: drive the running <strong>Pulso Desktop</strong>, or run a <strong>headless daemon</strong>.</p>
+    <p class="lead" data-pt="Controle o Pulso pelo terminal para scripts, automações e agentes locais. Funciona em dois modos: controlando o Pulso Desktop aberto ou rodando um daemon headless próprio (sem dependências gráficas).">Control Pulso from the terminal for scripts, automations and local agents. Works in two modes: driving an open Pulso Desktop instance or running its own headless daemon (zero GUI dependencies).</p>
 
-    <div role="note"><strong>One process per account.</strong> The database is protected by <code>flock</code>. The daemon uses <code>~/.local/share/pulso-cli/pulso-cli.db</code> by default. This is an unofficial client: test with a <strong>secondary number</strong>.</div>
+    <div class="toc">
+      <a href="#install" data-pt="Instalação">Install</a>
+      <a href="#quickstart" data-pt="Uso rápido">Quickstart</a>
+      <a href="#commands" data-pt="Comandos">Commands</a>
+      <a href="#recipes" data-pt="Receitas">Recipes</a>
+      <a href="#protocol" data-pt="Protocolo NDJSON (rz-control)">NDJSON Protocol (rz-control)</a>
+    </div>
 
-    <h2 id="install">Install</h2>
-<pre><code>cargo install --git https://github.com/fksegundo/pulso pulso-cli</code></pre>
-    <p>Or download <code>pulso-cli-&lt;version&gt;-linux-x86_64.tar.gz</code> from the <a href="https://github.com/fksegundo/pulso/releases">releases</a> (tags <code>cli-v*</code>).</p>
+    <div class="callout" role="note">
+      <strong data-pt="Um processo por conta.">One process per account.</strong>
+      <span data-pt="O banco SQLite é protegido por flock. O daemon usa ~/.local/share/pulso-cli/pulso-cli.db por padrão (separado do desktop). Este é um cliente não oficial: teste com um número secundário.">The SQLite database is protected by flock. The daemon uses ~/.local/share/pulso-cli/pulso-cli.db by default (separate from the desktop app). This is an unofficial client: test with a secondary number.</span>
+    </div>
 
-    <h2 id="quickstart">Quickstart</h2>
-<pre><code>pulso-cli daemon            # shows a QR code in the terminal on first run
+    <h2 id="install" data-pt="Instalação">Install</h2>
+    <p data-pt="Baixe o binário pronto para Linux x86_64 nas releases (tags cli-v*) ou instale diretamente via Cargo:">Download the prebuilt Linux x86_64 binary from GitHub Releases (cli-v* tags), or install directly via Cargo:</p>
+    <div class="actions">
+      <a class="btn primary" id="download-cli" href="https://github.com/fksegundo/pulso/releases" data-pt="Baixar no GitHub Releases">Download on GitHub Releases</a>
+    </div>
+    <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>cargo install --git https://github.com/fksegundo/pulso pulso-cli</code></pre></div>
+
+    <h2 id="quickstart" data-pt="Uso rápido">Quickstart</h2>
+    <p data-pt="Se o Pulso Desktop já estiver aberto, pule o comando daemon — os demais comandos se conectam automaticamente ao socket do desktop.">If Pulso Desktop is already running, skip the daemon command — all other commands connect automatically to the desktop socket.</p>
+    <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>pulso-cli daemon            # prints QR code in the terminal on first run
 pulso-cli status
 pulso-cli send 5511999999999 "hello from the terminal"
-pulso-cli listen --json     # real-time events (NDJSON)</code></pre>
+pulso-cli listen --json     # real-time events (NDJSON)</code></pre></div>
 
-    <h2 id="options">Global options</h2>
-    <table>
-      <tr><th>Option</th><th>Description</th></tr>
-      <tr><td><code>--socket PATH</code> / <code>PULSO_SOCKET</code></td><td>Control socket (default <code>$XDG_RUNTIME_DIR/pulso/control.sock</code>)</td></tr>
-      <tr><td><code>--json</code></td><td>JSON output for scripts and agents</td></tr>
-    </table>
+    <h2 id="options" data-pt="Opções globais">Global options</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th data-pt="Opção">Option</th><th data-pt="Descrição">Description</th></tr></thead>
+        <tbody>
+          <tr><td><code>--socket PATH</code> / <code>PULSO_SOCKET</code></td><td data-pt="Caminho do socket de controle (padrão: $XDG_RUNTIME_DIR/pulso/control.sock)">Control socket path (default: $XDG_RUNTIME_DIR/pulso/control.sock)</td></tr>
+          <tr><td><code>--json</code></td><td data-pt="Saída JSON estruturada para scripts, jq e agentes">Structured JSON output for scripts, jq and agents</td></tr>
+        </tbody>
+      </table>
+    </div>
 
-    <h2 id="commands">Commands</h2>
-    <table>
-      <tr><th>Command</th><th>Description</th></tr>
-      <tr><td><code>daemon [--db PATH]</code></td><td>Headless session + control server</td></tr>
-      <tr><td><code>status</code></td><td>Paired / connected / JID</td></tr>
-      <tr><td><code>send &lt;to&gt; &lt;text&gt; [--reply ID]</code></td><td>Text or quoted reply</td></tr>
-      <tr><td><code>send-media &lt;to&gt; &lt;file&gt; [--kind K] [--caption T]</code></td><td>image, video, audio, ptt, document, sticker</td></tr>
-      <tr><td><code>react</code> / <code>edit</code> / <code>revoke</code></td><td>React, edit, delete for everyone</td></tr>
-      <tr><td><code>chats [--limit N] [--unread] [--filter T]</code></td><td>List conversations</td></tr>
-      <tr><td><code>messages &lt;chat&gt; [--limit N]</code></td><td>Local history</td></tr>
-      <tr><td><code>search &lt;query&gt;</code></td><td>Full-text search</td></tr>
-      <tr><td><code>listen [--chat JID] [--events a,b]</code></td><td>Real-time NDJSON event stream</td></tr>
-      <tr><td><code>backfill &lt;chat&gt;</code></td><td>Ask the phone for older history</td></tr>
-      <tr><td><code>group create|members</code></td><td>Groups</td></tr>
-      <tr><td><code>stop</code></td><td>Stop a running daemon</td></tr>
-    </table>
+    <h2 id="commands" data-pt="Comandos">Commands</h2>
+    <p data-pt="O destino (&lt;to&gt;) aceita JID completo ou apenas os dígitos do número com DDI.">The target (&lt;to&gt;) accepts either a full JID or plain phone digits with country code.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th data-pt="Comando">Command</th><th data-pt="Descrição">Description</th></tr></thead>
+        <tbody>
+          <tr><td><code>daemon [--db PATH]</code></td><td data-pt="Sobe a sessão headless e o servidor de controle (exibe QR no terminal se não pareado)">Starts the headless session and control server (prints QR in terminal if unpaired)</td></tr>
+          <tr><td><code>status</code></td><td data-pt="Mostra se está pareado, conectado, JID e nome">Shows paired/connected state, JID and push name</td></tr>
+          <tr><td><code>send &lt;to&gt; &lt;text&gt; [--reply ID]</code></td><td data-pt="Envia texto ou resposta citando uma mensagem">Sends text or a quoted reply</td></tr>
+          <tr><td><code>send-media &lt;to&gt; &lt;file&gt; [--kind K] [--caption T]</code></td><td data-pt="Envia imagem, vídeo, áudio, ptt, documento ou figurinha">Sends image, video, audio, ptt, document or sticker</td></tr>
+          <tr><td><code>react &lt;to&gt; &lt;msg_id&gt; &lt;emoji&gt;</code></td><td data-pt="Aplica uma reação a uma mensagem">Reacts to a message</td></tr>
+          <tr><td><code>edit &lt;to&gt; &lt;msg_id&gt; &lt;text&gt;</code></td><td data-pt="Edita uma mensagem enviada por você">Edits one of your sent messages</td></tr>
+          <tr><td><code>revoke &lt;to&gt; &lt;msg_id&gt;</code></td><td data-pt="Apaga uma mensagem para todos">Deletes a message for everyone</td></tr>
+          <tr><td><code>chats [--limit N] [--unread] [--filter T]</code></td><td data-pt="Lista conversas salvas localmente">Lists locally stored conversations</td></tr>
+          <tr><td><code>messages &lt;chat&gt; [--limit N]</code></td><td data-pt="Lista o histórico local de uma conversa">Lists local message history for a chat</td></tr>
+          <tr><td><code>search &lt;query&gt; [--limit N]</code></td><td data-pt="Busca textual completa (SQLite FTS5)">Full-text message search (SQLite FTS5)</td></tr>
+          <tr><td><code>listen [--chat JID] [--events a,b]</code></td><td data-pt="Stream em tempo real de eventos em NDJSON no stdout">Real-time NDJSON event stream on stdout</td></tr>
+          <tr><td><code>backfill &lt;chat&gt;</code></td><td data-pt="Solicita histórico mais antigo ao telefone">Requests older history from the phone</td></tr>
+          <tr><td><code>group create &lt;subject&gt; &lt;jid,jid&gt;</code></td><td data-pt="Cria um grupo e devolve o JID do grupo">Creates a group and returns the group JID</td></tr>
+          <tr><td><code>group members &lt;group_jid&gt;</code></td><td data-pt="Lista os participantes de um grupo">Lists group participants</td></tr>
+          <tr><td><code>debug download|probe|tctoken</code></td><td data-pt="Diagnósticos de protocolo (download de mídia, prekeys, privacy token)">Protocol diagnostics (media download, prekey probe, privacy token)</td></tr>
+          <tr><td><code>stop</code></td><td data-pt="Encerra um daemon em execução de forma limpa">Gracefully stops a running daemon</td></tr>
+        </tbody>
+      </table>
+    </div>
 
-    <h2 id="recipes">Recipes</h2>
-<pre><code># text of incoming messages
+    <h2 id="recipes" data-pt="Receitas para scripts e agentes locais">Recipes for scripts &amp; local agents</h2>
+    <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code># incoming message texts
 pulso-cli listen --events message --json | jq -r 'select(.from_me==false) | .text'
 
 # chats with unread messages
-pulso-cli chats --unread --json | jq -r '.[].jid'</code></pre>
+pulso-cli chats --unread --json | jq -r '.[].jid'
 
-    <h2 id="protocol">Low-level protocol</h2>
-    <p>The CLI speaks NDJSON over a Unix socket (mode <code>0600</code>). You can integrate directly from Python, Node or Go: see the <a href="https://github.com/fksegundo/pulso/blob/main/crates/rz-control/PROTOCOL.md">protocol specification</a>.</p>
+# simple auto-ack agent loop
+pulso-cli listen --events message --json | while read -r ev; do
+  chat=$(jq -r .chat &lt;&lt;&lt;"$ev")
+  pulso-cli send "$chat" "received"
+done</code></pre></div>
+
+    <h2 id="protocol" data-pt="Protocolo de Controle (rz-control / NDJSON)">Control Protocol (rz-control / NDJSON)</h2>
+    <p data-pt="Tanto o Pulso Desktop quanto o pulso-cli daemon expõem o mesmo protocolo NDJSON (um objeto JSON por linha, UTF-8) sobre um Unix Domain Socket. Qualquer ferramenta em Python, Node, Go ou shell pode falar direto com esse socket.">Both Pulso Desktop and pulso-cli daemon expose the same NDJSON protocol (one UTF-8 JSON object per line) over a Unix Domain Socket. Any tool in Python, Node, Go or shell can talk to it directly.</p>
+
+    <h3 data-pt="Resolução do socket e segurança">Socket resolution &amp; security</h3>
+    <p data-pt="Ordem de resolução: --socket → PULSO_SOCKET → $XDG_RUNTIME_DIR/pulso/control.sock → /tmp/pulso-&lt;uid&gt;.sock. O socket é criado com permissão 0600 (apenas o dono) e recusa um segundo servidor no mesmo caminho (AddrInUse). Não exponha o socket em rede sem autenticação.">Resolution order: --socket → PULSO_SOCKET → $XDG_RUNTIME_DIR/pulso/control.sock → /tmp/pulso-&lt;uid&gt;.sock. The socket is created with mode 0600 (owner only) and refuses a second server on the same path (AddrInUse). Do not expose this socket over a network without authentication.</p>
+
+    <h3 data-pt="Formato de requisição e resposta">Request &amp; response format</h3>
+    <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>{"id": 1, "cmd": "send_text", "to": "5511999999999", "text": "hello"}
+{"id": 1, "ok": true, "data": {"id": "3EB0ABC..."}}
+{"id": 2, "ok": false, "error": "jid inválido: xx"}</code></pre></div>
+
+    <h3 data-pt="Referência de comandos do protocolo">Protocol command reference</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th><code>cmd</code></th><th data-pt="Campos">Fields</th><th><code>data</code></th></tr></thead>
+        <tbody>
+          <tr><td><code>status</code></td><td>—</td><td><code>{paired, connected, jid, lid, push_name}</code></td></tr>
+          <tr><td><code>send_text</code></td><td><code>to</code>, <code>text</code>, <code>reply_to?</code></td><td><code>{id}</code></td></tr>
+          <tr><td><code>send_media</code></td><td><code>to</code>, <code>path</code>, <code>kind?</code>, <code>caption?</code></td><td><code>{id}</code></td></tr>
+          <tr><td><code>react</code></td><td><code>to</code>, <code>msg_id</code>, <code>emoji</code></td><td><code>{id}</code></td></tr>
+          <tr><td><code>edit</code></td><td><code>to</code>, <code>msg_id</code>, <code>text</code></td><td><code>{id}</code></td></tr>
+          <tr><td><code>revoke</code></td><td><code>to</code>, <code>msg_id</code></td><td><code>{id}</code></td></tr>
+          <tr><td><code>list_chats</code></td><td><code>limit?</code>, <code>unread?</code>, <code>filter?</code></td><td data-pt="lista de chats">list of chats</td></tr>
+          <tr><td><code>list_messages</code></td><td><code>chat</code>, <code>limit?</code></td><td data-pt="lista de mensagens">list of messages</td></tr>
+          <tr><td><code>search</code></td><td><code>query</code>, <code>limit?</code></td><td data-pt="lista de mensagens (FTS5)">list of messages (FTS5)</td></tr>
+          <tr><td><code>create_group</code></td><td><code>subject</code>, <code>members[]</code></td><td><code>{group}</code></td></tr>
+          <tr><td><code>group_members</code></td><td><code>group</code></td><td data-pt="lista de JIDs">list of JIDs</td></tr>
+          <tr><td><code>backfill</code></td><td><code>chat</code></td><td><code>{requested}</code></td></tr>
+          <tr><td><code>subscribe</code></td><td><code>chat?</code>, <code>events[]?</code></td><td data-pt="inicia stream NDJSON de eventos">starts NDJSON event stream</td></tr>
+          <tr><td><code>shutdown</code></td><td>—</td><td data-pt="somente no daemon">daemon only</td></tr>
+          <tr><td><code>debug_download</code></td><td><code>msg_id</code></td><td><code>{path}</code></td></tr>
+          <tr><td><code>debug_probe</code></td><td><code>jids[]</code></td><td><code>[{jid, identity}]</code></td></tr>
+          <tr><td><code>debug_tctoken</code></td><td><code>jid</code></td><td><code>{requested}</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 data-pt="Stream de eventos (subscribe)">Event stream (subscribe)</h3>
+    <p data-pt="Após enviar subscribe, o servidor responde ok e passa a emitir uma linha JSON por evento até a conexão fechar. Se o consumidor atrasar, recebe {&quot;event&quot;:&quot;lagged&quot;,&quot;missed&quot;:N}.">After sending subscribe, the server replies ok and emits one JSON line per event until the connection closes. If the consumer falls behind, it receives {"event":"lagged","missed":N}.</p>
+    <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>{"event":"message","chat":"5511...@s.whatsapp.net","sender":"...","id":"3EB0..","timestamp":1766950000,"from_me":false,"text":"hi","type":"text"}</code></pre></div>
+    <p><strong data-pt="Tipos de eventos:">Event types:</strong> <code>message</code>, <code>receipt</code>, <code>presence</code>, <code>reaction</code>, <code>message_edited</code>, <code>message_revoked</code>, <code>qr</code>, <code>pair_success</code>, <code>pair_error</code>, <code>connected</code>, <code>disconnected</code>, <code>logged_out</code>, <code>undecryptable</code>, <code>history_sync</code>, <code>media_ready</code>, <code>avatar_ready</code>, <code>stream_error</code>, <code>retry_request</code>, <code>appstate_synced</code>, <code>offline_sync_preview</code>, <code>offline_sync_completed</code>.</p>
+
+    <h3 data-pt="Exemplo direto via shell (socat)">Direct shell example (socat)</h3>
+    <div class="code"><button type="button" class="copy" data-pt="Copiar">Copy</button><pre tabindex="0"><code>echo '{"cmd":"status"}' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/pulso/control.sock</code></pre></div>
   </main>
+
+  <footer>
+    <div class="wrap">
+      <span class="brand"><img src="../assets/pulso-icon.svg" alt="" width="24" height="24" />Pulso</span>
+      <div>
+        <a href="../" data-pt="Início">Home</a>
+        <a href="https://github.com/fksegundo/pulso" data-pt="Código">Source</a>
+        <a href="https://github.com/fksegundo/pulso/issues" data-pt="Relatar um problema">Report an issue</a>
+        <a href="https://github.com/fksegundo/pulso/blob/main/LICENSE" data-pt="Licença MIT">MIT License</a>
+      </div>
+    </div>
+  </footer>
+  <script src="../site.js"></script>
 </body>
 </html>
