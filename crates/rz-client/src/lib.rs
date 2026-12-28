@@ -360,7 +360,11 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// Desconecta de propósito: `expect_disconnect` impede que o fim das
+    /// tasks seja tratado como queda — sem isso o driver de reconexão
+    /// religava a sessão segundos depois do disconnect.
     pub async fn disconnect(&self) {
+        self.shared.expect_disconnect.store(true, Ordering::Relaxed);
         self.disconnect_now();
         self.shared.logged_in.store(false, Ordering::Relaxed);
         self.emit(Event::Disconnected {
