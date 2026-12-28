@@ -42,6 +42,7 @@ jobs:
             libgl1-mesa-dev \
             libegl1-mesa-dev \
             libdbus-1-dev \
+            protobuf-compiler \
             libclang-dev \
             clang \
             cmake \
