@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>Português (BR)</strong> · <a href="https://fksegundo.github.io/pulso/">Site</a> · <a href="https://github.com/fksegundo/pulso/releases/latest">Download</a>
+  <a href="README.md">English</a> · <strong>Português (BR)</strong> · <a href="https://fksegundo.github.io/pulso/">Site</a> · <a href="https://fksegundo.github.io/pulso/cli/">Docs da CLI</a> · <a href="https://github.com/fksegundo/pulso/releases/latest">Download</a>
 </p>
 
 ---
@@ -52,6 +52,7 @@
 - **Bandeja do Sistema e Segundo Plano**: Fecha para o system tray mantendo sincronização e notificações desktop ativas.
 - **Busca e Compartilhamento de Contatos**: Busca global de mensagens, busca dentro da conversa, busca de contatos do WhatsApp por nome ou número e cartões de contato vCard clicáveis.
 - **Atualizador Integrado com Permissão**: Verifica novas versões no [GitHub Releases](https://github.com/fksegundo/pulso/releases) e **sempre pede sua permissão** antes de baixar e atualizar o AppImage ou o binário.
+- **Interface de Linha de Comando (`pulso-cli`)**: Rode um daemon headless leve (sem dependências gráficas) ou controle o Pulso Desktop aberto via Unix socket, com saída `--json` e stream NDJSON em tempo real (`listen`) para scripts e agentes locais.
 
 ## Instalação
 
@@ -80,6 +81,32 @@ cargo build --release -p rz-app
 ./target/release/rz-app
 ```
 
+## CLI (`pulso-cli`)
+
+O `pulso-cli` permite enviar/receber mensagens, buscar conversas, gerenciar grupos e consumir eventos em tempo real pelo terminal — tanto **controlando o Pulso Desktop aberto** quanto rodando em modo **daemon headless** (sem dependências de Slint/Wayland/X11).
+
+### Instalação
+
+Baixe `pulso-cli-*-linux-x86_64.tar.gz` em [GitHub Releases](https://github.com/fksegundo/pulso/releases) (tags `cli-v*`), ou instale via Cargo:
+
+```bash
+cargo install --git https://github.com/fksegundo/pulso pulso-cli
+```
+
+### Uso Rápido
+
+```bash
+# Modo headless (exibe o QR no terminal na primeira vez; pule se o Pulso Desktop já estiver aberto)
+pulso-cli daemon
+
+pulso-cli status
+pulso-cli send 5511999999999 "olá do terminal"
+pulso-cli chats --unread --json
+pulso-cli listen --events message --json   # stream NDJSON em tempo real para agentes e scripts
+```
+
+Veja a referência completa de comandos em [`crates/pulso-cli/README.md`](crates/pulso-cli/README.md), a [página de documentação da CLI](https://fksegundo.github.io/pulso/cli/) e a especificação do protocolo Unix socket em [`crates/rz-control/PROTOCOL.md`](crates/rz-control/PROTOCOL.md).
+
 ## Arquitetura
 
 | Crate | Responsabilidade |
@@ -89,7 +116,9 @@ cargo build --release -p rz-app
 | `crates/rz-signal` | X3DH, Double Ratchet e Sender Keys de grupos (sans-IO) |
 | `crates/rz-proto` | Definições protobuf (`prost`) |
 | `crates/rz-client` | Conexão, pareamento QR, envio/recebimento, appstate e mídia |
-| `crates/rz-store` | Persistência SQLite de chaves, conversas, mensagens e busca FTS5 |
+| `crates/rz-store` | Persistência SQLite de chaves, conversas, mensagens, busca FTS5 e trava `flock` |
+| `crates/rz-control` | Protocolo de controle NDJSON (servidor e cliente) sobre Unix domain socket |
+| `crates/pulso-cli` | Daemon headless e interface de linha de comando para automação e agentes locais |
 | `crates/rz-app` | Interface Slint, i18n, configurações, mídia e atualizador |
 
 ## Roadmap
