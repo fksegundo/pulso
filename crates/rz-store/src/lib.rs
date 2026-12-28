@@ -19,6 +19,10 @@ pub enum StoreError {
     NotFound,
     #[error("dado corrompido: {0}")]
     Corrupt(&'static str),
+    #[error("io: {0}")]
+    Io(std::io::Error),
+    #[error("banco já em uso por outra instância (trava {0:?})")]
+    Locked(std::path::PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -178,9 +182,34 @@ impl Device {
 /// isola operações pesadas em spawn_blocking quando necessário.
 pub struct Store {
     conn: Mutex<Connection>,
+    /// trava de instância única (flock em `<db>.lock`); solta no drop ou
+    /// quando o processo morre
+    _lock: Option<std::fs::File>,
 }
 
 impl Store {
+    /// Abre o banco com trava exclusiva: duas instâncias no mesmo banco
+    /// corrompem o ratchet Signal. O `flock` é do inode e o kernel o solta
+    /// mesmo com `kill -9`. Nunca apague `<db>.lock` com instância viva.
+    #[allow(unsafe_code)]
+    pub fn open_locked(path: &Path) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = path.with_extension("lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(StoreError::Io)?;
+        // SAFETY: fd válido enquanto `lock_file` vive
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(StoreError::Locked(lock_path));
+        }
+        let mut store = Self::open(path)?;
+        store._lock = Some(lock_file);
+        Ok(store)
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -197,6 +226,7 @@ impl Store {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            _lock: None,
         })
     }
 
@@ -214,6 +244,7 @@ impl Store {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            _lock: None,
         })
     }
 
@@ -1076,7 +1107,7 @@ impl Store {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct ChatSummary {
     pub jid: String,
     pub name: Option<String>,
@@ -1086,7 +1117,7 @@ pub struct ChatSummary {
     pub archived: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct StoredMessage {
     pub chat_jid: String,
     pub msg_id: String,
@@ -1095,6 +1126,7 @@ pub struct StoredMessage {
     pub from_me: bool,
     pub kind: String,
     pub body: Option<String>,
+    #[serde(skip)]
     pub raw: Option<Vec<u8>>,
     pub media_path: Option<String>,
     pub status: String,
@@ -1169,5 +1201,17 @@ mod tests {
         store.save_lid_mapping("5511", "999888").unwrap();
         assert_eq!(store.lid_for_pn("5511").unwrap().as_deref(), Some("999888"));
         assert_eq!(store.pn_for_lid("999888").unwrap().as_deref(), Some("5511"));
+    }
+
+    #[test]
+    fn open_locked_exclusivo() {
+        let dir = std::env::temp_dir().join(format!("rz-store-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("t.db");
+        let first = Store::open_locked(&db).unwrap();
+        assert!(matches!(Store::open_locked(&db), Err(StoreError::Locked(_))));
+        drop(first);
+        assert!(Store::open_locked(&db).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

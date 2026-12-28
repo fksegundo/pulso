@@ -310,18 +310,17 @@ fn main() -> anyhow::Result<()> {
     // trava de instância única: flock sobrevive a kill -9 (o kernel solta
     // quando o processo morre) — duas instâncias no mesmo banco corrompem
     // o ratchet das sessões signal e nada mais descriptografa
-    let lock_path = path.with_extension("lock");
-    let lock_file = std::fs::File::create(&lock_path)?;
-    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&lock_file);
-    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        eprintln!(
-            "Pulso já está rodando com este banco ({:?}).
-             Feche a outra instância primeiro — duas instâncias corrompem a sessão.",
-            lock_path
-        );
-        std::process::exit(1);
-    }
-    let store = Arc::new(Store::open(&path)?);
+    let store = match Store::open_locked(&path) {
+        Ok(s) => Arc::new(s),
+        Err(rz_store::StoreError::Locked(lock_path)) => {
+            eprintln!(
+                "Pulso já está rodando com este banco ({lock_path:?}).\n\
+                 Feche a outra instância primeiro — duas instâncias corrompem a sessão."
+            );
+            std::process::exit(1);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let settings = Arc::new(std::sync::Mutex::new(AppSettings::load(&store)));
     let client = Client::new(Arc::clone(&store))?;
 
@@ -491,225 +490,20 @@ fn main() -> anyhow::Result<()> {
             }
         }
     });
-    // socket de controle para scripting/testes: /tmp/rz-control.sock
-    // comandos (um por linha): "send <jid> <texto>"
-    let send_tx_ctl = send_tx.clone();
-    let client_ctl = client.clone();
-    let notice_ctl = notice_tx.clone();
-    rt_handle.spawn(async move {
-        let sock_path = "/tmp/rz-control.sock";
-        let _ = std::fs::remove_file(sock_path);
-        let Ok(listener) = tokio::net::UnixListener::bind(sock_path) else {
-            tracing::warn!("não foi possível abrir {sock_path}");
-            return;
-        };
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let tx = send_tx_ctl.clone();
-                    let client = client_ctl.clone();
-                    let notice = notice_ctl.clone();
-                    tokio::spawn(async move {
-                        use tokio::io::{AsyncBufReadExt, BufReader};
-                        let mut lines = BufReader::new(stream).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            if let Some(rest) = line.strip_prefix("send ") {
-                                if let Some((jid, text)) = rest.split_once(' ') {
-                                    tracing::info!("controle: send {jid}");
-                                    let _ = tx.send((jid.to_string(), text.to_string(), None)).await;
-                                }
-                            } else if let Some(rest) = line.strip_prefix("mkgroup ") {
-                                // mkgroup <assunto>|<jid1,jid2> — cria grupo de teste
-                                tracing::info!("controle: mkgroup");
-                                if let Some((subject, jids_s)) = rest.split_once('|') {
-                                    let jids: Vec<rz_client::Jid> = jids_s
-                                        .split(',')
-                                        .filter_map(|p| p.trim().parse().ok())
-                                        .collect();
-                                    match rz_client::create_group(&client, subject.trim(), &jids).await {
-                                        Ok(g) => {
-                                            tracing::info!("grupo criado: {g}");
-                                            let _ = notice.send("reload-chats".to_string());
-                                        }
-                                        Err(e) => tracing::warn!("mkgroup falhou: {e}"),
-                                    }
-                                }
-                            } else if let Some(rest) = line.strip_prefix("dltest ") {
-                                // dltest <msg_id> — baixa a mídia da mensagem pelo pipeline real
-                                let mid = rest.trim().to_string();
-                                tracing::info!("controle: dltest {mid}");
-                                if let Ok(Some(raw)) = client.store().message_raw(&mid) {
-                                    match rz_client::debug_download_media(&client, &raw, &mid).await {
-                                        Ok(path) => tracing::info!("dltest ok: {path}"),
-                                        Err(e) => tracing::warn!("dltest falhou: {e}"),
-                                    }
-                                } else {
-                                    tracing::warn!("dltest: mensagem {mid} sem raw no banco");
-                                }
-                            } else if let Some(rest) = line.strip_prefix("backfill ") {
-                                // backfill <jid> — força pedido de histórico sob demanda
-                                let chat = rest.trim().to_string();
-                                tracing::info!("controle: backfill {chat}");
-                                let store = client.store().clone();
-                                let client2 = client.clone();
-                                tokio::spawn(async move {
-                                    if let Ok(msgs) = store.messages_for_chat(&chat, 40, None) {
-                                        if let Some(oldest) = msgs.last() {
-                                            match rz_client::history::request_history_on_demand(
-                                                &client2, &chat, &oldest.msg_id,
-                                                oldest.from_me, oldest.ts, 50,
-                                            ).await {
-                                                Ok(()) => tracing::info!("backfill de {chat} pedido"),
-                                                Err(e) => tracing::warn!("backfill falhou: {e}"),
-                                            }
-                                        } else {
-                                            tracing::warn!("backfill: chat sem mensagem âncora");
-                                        }
-                                    }
-                                });
-                            } else if let Some(rest) = line.strip_prefix("react ") {
-                                // react <jid> <msg_id> <emoji>
-                                let parts: Vec<&str> = rest.splitn(3, ' ').collect();
-                                if parts.len() == 3 {
-                                    if let Ok(jid) = parts[0].parse() {
-                                        tracing::info!("controle: react {}", parts[1]);
-                                        match rz_client::send_reaction(&client, &jid, parts[1], &jid, parts[2], true).await {
-                                            Ok(id) => tracing::info!("reação enviada {id}"),
-                                            Err(e) => tracing::warn!("falha reação: {e}"),
-                                        }
-                                    }
-                                }
-                            } else if let Some(rest) = line.strip_prefix("revoke ") {
-                                // revoke <jid> <msg_id>
-                                if let Some((jid_s, mid)) = rest.split_once(' ') {
-                                    if let Ok(jid) = jid_s.parse() {
-                                        tracing::info!("controle: revoke {mid}");
-                                        match rz_client::send_revoke(&client, &jid, mid, true).await {
-                                            Ok(id) => tracing::info!("revogação enviada {id}"),
-                                            Err(e) => tracing::warn!("falha revogação: {e}"),
-                                        }
-                                    }
-                                }
-                            } else if let Some(rest) = line.strip_prefix("reply ") {
-                                // reply <jid> <msg_id> <texto> — resposta com citação
-                                let parts: Vec<&str> = rest.splitn(3, ' ').collect();
-                                if parts.len() == 3 {
-                                    if let Ok(jid) = parts[0].parse() {
-                                        let qsender = client
-                                            .store()
-                                            .message_by_id(parts[1])
-                                            .ok()
-                                            .flatten()
-                                            .map(|m| m.sender)
-                                            .unwrap_or_else(|| parts[0].to_string());
-                                        tracing::info!("controle: reply {}", parts[1]);
-                                        match rz_client::send_text_reply(&client, &jid, parts[2], parts[1], &qsender).await {
-                                            Ok(id) => tracing::info!("resposta enviada {id}"),
-                                            Err(e) => tracing::warn!("falha resposta: {e}"),
-                                        }
-                                    }
-                                }
-                            } else if let Some(rest) = line.strip_prefix("edit ") {
-                                // edit <jid> <msg_id> <novo texto>
-                                let parts: Vec<&str> = rest.splitn(3, ' ').collect();
-                                if parts.len() == 3 {
-                                    if let Ok(jid) = parts[0].parse() {
-                                        tracing::info!("controle: edit {}", parts[1]);
-                                        match rz_client::send_edit(&client, &jid, parts[1], parts[2]).await {
-                                            Ok(id) => tracing::info!("edição enviada {id}"),
-                                            Err(e) => tracing::warn!("falha edição: {e}"),
-                                        }
-                                    }
-                                }
-                            } else if let Some(rest) = line.strip_prefix("tctoken ") {
-                                let client = client.clone();
-                                let jidarg = rest.trim().to_string();
-                                tokio::spawn(async move {
-                                    let user = jidarg.split('@').next().unwrap_or(&jidarg).to_string();
-                                    let lid = if jidarg.ends_with("@lid") {
-                                        user
-                                    } else {
-                                        match client.store().lid_for_pn(&user) {
-                                            Ok(Some(l)) => l,
-                                            _ => user,
-                                        }
-                                    };
-                                    rz_client::issue_privacy_token_forced(&client, &lid).await;
-                                });
-                            } else if let Some(rest) = line.strip_prefix("probe ") {
-                                // probe <jid-com-device>[,outro] — fetch de prekey e loga identidade
-                                tracing::info!("controle: probe {rest}");
-                                let jids: Vec<rz_client::Jid> = rest
-                                    .split(',')
-                                    .filter_map(|p| p.trim().parse().ok())
-                                    .collect();
-                                if !jids.is_empty() {
-                                    match rz_client::prekey::fetch_prekeys(&client, &jids).await {
-                                        Ok(bundles) => {
-                                            for (j, b) in bundles {
-                                                let hexl: String = b.identity.iter()
-                                                    .map(|x| format!("{x:02x}")).collect();
-                                                tracing::info!("probe {j}: identity={hexl}");
-                                            }
-                                        }
-                                        Err(e) => tracing::warn!("probe falhou: {e}"),
-                                    }
-                                }
-                            } else if let Some(rest) = line.strip_prefix("video ") {
-                                // video <jid> <caminho> — upload com thumbnail
-                                if let Some((jid_s, path)) = rest.split_once(' ') {
-                                    tracing::info!("controle: video {jid_s} {path}");
-                                    if let (Ok(jid), Ok(data)) =
-                                        (jid_s.parse(), std::fs::read(path))
-                                    {
-                                        match rz_client::send_video(&client, &jid, &data, "video/mp4", None).await {
-                                            Ok(id) => {
-                                                tracing::info!("vídeo enviado {id}");
-                                                let _ = client.store().message_set_media_path(&id, path);
-                                                let _ = notice.send("reload-chat".to_string());
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!("falha vídeo: {e}");
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if let Some(rest) = line.strip_prefix("image ") {
-                                // image <jid> <caminho> — testa upload+send de mídia
-                                if let Some((jid_s, path)) = rest.split_once(' ') {
-                                    tracing::info!("controle: image {jid_s} {path}");
-                                    if let (Ok(jid), Ok(data)) =
-                                        (jid_s.parse(), std::fs::read(path))
-                                    {
-                                        let mime = if path.ends_with(".png") {
-                                            "image/png"
-                                        } else {
-                                            "image/jpeg"
-                                        };
-                                        match rz_client::send_image(&client, &jid, &data, mime, None).await {
-                                            Ok(id) => {
-                                                tracing::info!("imagem enviada {id}");
-                                                let _ = client.store().message_set_media_path(&id, path);
-                                                let _ = notice.send("reload-chat".to_string());
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!("falha imagem: {e}");
-                                                let _ = notice.send(format!("falha imagem: {e}"));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    });
-                }
-                Err(e) => {
-                    tracing::warn!("controle: erro no accept: {e}");
-                    break;
-                }
-            }
+    // socket de controle NDJSON (rz-control) usado pelo pulso-cli
+    {
+        let notice_tx2 = notice_tx.clone();
+        let _guard = rt_handle.enter();
+        let server = rz_control::ControlServer::new(rz_control::default_socket_path()).on_notice(
+            Arc::new(move |what: &str| {
+                let _ = notice_tx2.send(what.to_string());
+            }),
+        );
+        match server.spawn(client.clone()) {
+            Ok(_) => tracing::info!("controle NDJSON ativo"),
+            Err(e) => tracing::warn!("controle NDJSON indisponível: {e}"),
         }
-    });
+    }
 
     // mensagem sendo respondida: (msg_id, sender) — setada pelo menu da bolha
     let reply_target = Arc::new(std::sync::Mutex::new(Option::<(String, String)>::None));

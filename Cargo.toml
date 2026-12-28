@@ -3,7 +3,9 @@ resolver = "3"
 members = [
     "crates/rz-app",
     "crates/rz-binary",
+    "crates/pulso-cli",
     "crates/rz-client",
+    "crates/rz-control",
     "crates/rz-noise",
     "crates/rz-proto",
     "crates/rz-signal",

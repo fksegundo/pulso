@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 rz-client = { path = "../rz-client" }
 rz-store = { path = "../rz-store" }
+rz-control = { path = "../rz-control" }
 slint = { version = "=1.9.2", default-features = false, features = [
     "std",
     "backend-winit",
