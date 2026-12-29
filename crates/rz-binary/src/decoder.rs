@@ -11,19 +11,27 @@ enum Value {
     List(Vec<Node>),
 }
 
+/// Profundidade máxima de aninhamento de nós binários.
+const MAX_DEPTH: usize = 64;
+
 /// Decodificador do formato XML binário, com cursor sobre um buffer.
 pub struct Decoder<'a> {
     data: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn check(&self, len: usize) -> Result<()> {
-        if self.pos + len > self.data.len() {
+        if self.data.len().saturating_sub(self.pos) < len {
             Err(BinaryError::UnexpectedEof)
         } else {
             Ok(())
@@ -96,7 +104,8 @@ impl<'a> Decoder<'a> {
             token::LIST_EMPTY => Ok(Value::None),
             token::LIST_8 | token::LIST_16 => {
                 let size = self.read_list_size(tag)?;
-                let mut nodes = Vec::with_capacity(size);
+                let remaining = self.data.len().saturating_sub(self.pos);
+                let mut nodes = Vec::with_capacity(size.min(remaining));
                 for _ in 0..size {
                     nodes.push(self.read_node()?);
                 }
@@ -207,6 +216,16 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn read_node(&mut self) -> Result<Node> {
+        if self.depth >= MAX_DEPTH {
+            return Err(BinaryError::MaxDepthExceeded);
+        }
+        self.depth += 1;
+        let res = self.read_node_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn read_node_inner(&mut self) -> Result<Node> {
         let size_tag = self.read_u8()?;
         let list_size = self.read_list_size(size_tag)?;
         let tag = match self.read_value(true)? {

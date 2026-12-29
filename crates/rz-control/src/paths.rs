@@ -15,7 +15,7 @@ pub fn default_socket_path() -> PathBuf {
             return PathBuf::from(dir).join("pulso").join("control.sock");
         }
     }
-    PathBuf::from(format!("/tmp/pulso-{}.sock", uid()))
+    PathBuf::from(format!("/tmp/pulso-{}", uid())).join("control.sock")
 }
 
 #[allow(unsafe_code)]

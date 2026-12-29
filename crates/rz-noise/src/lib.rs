@@ -8,7 +8,7 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Error)]
 pub enum NoiseError {
@@ -54,10 +54,10 @@ fn aes(key: &[u8; 32]) -> Aes256Gcm {
     Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
 }
 
-fn extract_expand(salt: &[u8; 32], data: &[u8]) -> ([u8; 32], [u8; 32]) {
+fn extract_expand(salt: &[u8; 32], data: &[u8]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let hk = Hkdf::<Sha256>::new(Some(salt), data);
-    let mut write = [0u8; 32];
-    let mut read = [0u8; 32];
+    let mut write = Zeroizing::new([0u8; 32]);
+    let mut read = Zeroizing::new([0u8; 32]);
     // 64 bytes cabem no limite de expansão do HKDF-SHA256.
     let mut both = Zeroizing::new([0u8; 64]);
     if hk.expand(&[], &mut *both).is_err() {
@@ -99,15 +99,15 @@ impl NoiseHandshake {
         self.hash = hasher.finalize().into();
     }
 
-    fn next_counter(&mut self) -> u32 {
+    fn next_counter(&mut self) -> Result<u32> {
         let c = self.counter;
-        self.counter = self.counter.wrapping_add(1);
-        c
+        self.counter = self.counter.checked_add(1).ok_or(NoiseError::Crypto)?;
+        Ok(c)
     }
 
     /// Cifra no contexto do handshake (AD = hash corrente) e encadeia.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = generate_iv(self.next_counter());
+        let nonce = generate_iv(self.next_counter()?);
         let ciphertext = self
             .key
             .encrypt(
@@ -124,7 +124,7 @@ impl NoiseHandshake {
 
     /// Decifra no contexto do handshake e encadeia o ciphertext no hash.
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let nonce = generate_iv(self.next_counter());
+        let nonce = generate_iv(self.next_counter()?);
         let plaintext = self
             .key
             .decrypt(
@@ -143,14 +143,15 @@ impl NoiseHandshake {
     pub fn mix_into_key(&mut self, data: &[u8]) {
         self.counter = 0;
         let (write, read) = extract_expand(&self.salt, data);
-        self.salt = write;
+        self.salt = *write;
         self.key = aes(&read);
     }
 
     /// X25519 + mistura.
     pub fn mix_shared_secret(&mut self, private: &[u8; 32], public: &[u8; 32]) -> Result<()> {
-        let shared = rz_signal::agreement(private, public).map_err(|_| NoiseError::Crypto)?;
-        self.mix_into_key(&shared);
+        let shared =
+            Zeroizing::new(rz_signal::agreement(private, public).map_err(|_| NoiseError::Crypto)?);
+        self.mix_into_key(&*shared);
         Ok(())
     }
 
@@ -158,9 +159,15 @@ impl NoiseHandshake {
     pub fn finish(self) -> NoiseCiphers {
         let (write, read) = extract_expand(&self.salt, &[]);
         NoiseCiphers {
-            write: FrameCipher::new(write),
-            read: FrameCipher::new(read),
+            write: FrameCipher::new(&write),
+            read: FrameCipher::new(&read),
         }
+    }
+}
+
+impl Drop for NoiseHandshake {
+    fn drop(&mut self) {
+        self.salt.zeroize();
     }
 }
 
@@ -177,24 +184,26 @@ pub struct FrameCipher {
 }
 
 impl FrameCipher {
-    fn new(key: [u8; 32]) -> Self {
+    fn new(key: &[u8; 32]) -> Self {
         Self {
-            key: aes(&key),
+            key: aes(key),
             counter: 0,
         }
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let next = self.counter.checked_add(1).ok_or(NoiseError::Crypto)?;
         let nonce = generate_iv(self.counter);
-        self.counter = self.counter.wrapping_add(1);
+        self.counter = next;
         self.key
             .encrypt(&Nonce::from(nonce), plaintext)
             .map_err(|_| NoiseError::Crypto)
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let next = self.counter.checked_add(1).ok_or(NoiseError::Crypto)?;
         let nonce = generate_iv(self.counter);
-        self.counter = self.counter.wrapping_add(1);
+        self.counter = next;
         self.key
             .decrypt(&Nonce::from(nonce), ciphertext)
             .map_err(|_| NoiseError::Crypto)
@@ -202,8 +211,9 @@ impl FrameCipher {
 
     /// Decifra no lugar, evitando cópia — útil no laço de leitura.
     pub fn decrypt_in_place(&mut self, data: &mut Vec<u8>) -> Result<()> {
+        let next = self.counter.checked_add(1).ok_or(NoiseError::Crypto)?;
         let nonce = generate_iv(self.counter);
-        self.counter = self.counter.wrapping_add(1);
+        self.counter = next;
         self.key
             .decrypt_in_place(&Nonce::from(nonce), &[], data)
             .map_err(|_| NoiseError::Crypto)

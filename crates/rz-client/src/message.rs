@@ -475,29 +475,35 @@ async fn handle_plaintext(
         if let Some(thumb) = video.jpeg_thumbnail.as_ref() {
             if !thumb.is_empty() {
                 let dir = media_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(dir.join(format!("{}.thumb.jpg", meta.id)), thumb);
+                let _ = ensure_private_media_dir(&dir);
+                let safe_id = sanitize_filename_stem(&meta.id);
+                let thumb_path = dir.join(format!("{safe_id}.thumb.jpg"));
+                if std::fs::write(&thumb_path, thumb).is_ok() {
+                    restrict_media_file(&thumb_path);
+                }
             }
         }
     }
-    // download da mídia em background — a UI é avisada por evento ao final
-    if let Some(info) = media {
-        let client2 = client.clone();
-        let msg_id = meta.id.clone();
-        let chat = real_chat.clone();
-        tokio::spawn(async move {
-            match download_message_media(&client2, &info, &msg_id).await {
-                Ok(path) => {
-                    let _ = client2.store().message_set_media_path(&msg_id, &path);
-                    client2.emit(Event::MediaReady {
-                        chat,
-                        id: msg_id,
-                        path,
-                    });
+    // download da mídia em background — respeita configuração de auto-download
+    if client.auto_download_media() {
+        if let Some(info) = media {
+            let client2 = client.clone();
+            let msg_id = meta.id.clone();
+            let chat = real_chat.clone();
+            tokio::spawn(async move {
+                match download_message_media(&client2, &info, &msg_id).await {
+                    Ok(path) => {
+                        let _ = client2.store().message_set_media_path(&msg_id, &path);
+                        client2.emit(Event::MediaReady {
+                            chat,
+                            id: msg_id,
+                            path,
+                        });
+                    }
+                    Err(e) => tracing::warn!("download de mídia falhou para {msg_id}: {e}"),
                 }
-                Err(e) => tracing::warn!("download de mídia falhou para {msg_id}: {e}"),
-            }
-        });
+            });
+        }
     }
     let _ = client
         .store()
@@ -934,6 +940,9 @@ async fn decrypt_dm(client: &Client, enc: &Node, sender: &Jid, is_prekey: bool) 
             tracing::warn!(
                 "identidade de {address} não confere — limpando sessão e re-tentando (auto-trust)"
             );
+            client.emit(Event::IdentityChanged {
+                address: address.clone(),
+            });
             let _ = store.delete_session(&address);
             let _ = store.delete_identity(&address);
             record = Default::default();
@@ -1112,6 +1121,9 @@ async fn process_bundle(client: &Client, jid: &Jid, bundle: &PreKeyBundle) -> Re
     match store.identity(&address)? {
         Some(existing) if existing != bundle.identity => {
             tracing::warn!("identidade de {jid} mudou — reconfiando");
+            client.emit(Event::IdentityChanged {
+                address: address.clone(),
+            });
             store.delete_identity(&address)?;
             store.delete_session(&address)?;
         }
@@ -1289,7 +1301,6 @@ async fn issue_privacy_token_inner(
                     }
                 }
             }
-            tracing::info!("tctoken resp completa: {resp:?}");
             tracing::debug!(
                 "tctoken emitido para {lid_user}: {:?}",
                 resp.attr_string("type")
@@ -2560,40 +2571,33 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
         Some(d) => d,
         None => return Err(last_err.unwrap_or(ClientError::Internal("download falhou".into()))),
     };
-    let ext = info
-        .mimetype
-        .split('/')
-        .nth(1)
-        .unwrap_or("bin")
-        .split(';')
-        .next()
-        .unwrap_or("bin")
-        .replace("jpeg", "jpg");
+    let ext = safe_media_extension(&info.mimetype);
+    let safe_id = sanitize_filename_stem(msg_id);
     let dir = media_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("{msg_id}.{ext}"));
+    let _ = ensure_private_media_dir(&dir);
+    let path = dir.join(format!("{safe_id}.{ext}"));
     std::fs::write(&path, data).map_err(|e| ClientError::Internal(format!("grava mídia: {e}")))?;
+    restrict_media_file(&path);
     // stickers webp não decodificam no renderer — transcodifica para png;
     // animados viram o primeiro frame (melhor que nada)
     if ext == "webp" {
-        let png = dir.join(format!("{msg_id}.png"));
+        let png = dir.join(format!("{safe_id}.png"));
         let path2 = path.clone();
+        let png2 = png.clone();
         let converted = tokio::task::spawn_blocking(move || {
             std::process::Command::new("ffmpeg")
                 .args(["-y", "-loglevel", "quiet", "-i"])
                 .arg(&path2)
-                .arg(&png)
+                .arg(&png2)
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         })
         .await
         .unwrap_or(false);
-        if converted {
-            return Ok(dir
-                .join(format!("{msg_id}.png"))
-                .to_string_lossy()
-                .into_owned());
+        if converted && png.exists() {
+            restrict_media_file(&png);
+            return Ok(png.to_string_lossy().into_owned());
         }
     }
     Ok(path.to_string_lossy().into_owned())
@@ -2945,10 +2949,15 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("rz-video-{}-{uniq}.mp4", std::process::id()));
+    let tmp_dir = media_dir().join(".tmp");
+    if ensure_private_media_dir(&tmp_dir).is_err() {
+        return (0, 0, 0, None);
+    }
+    let tmp = tmp_dir.join(format!("rz-video-{}-{uniq}.mp4", std::process::id()));
     if std::fs::write(&tmp, data).is_err() {
         return (0, 0, 0, None);
     }
+    restrict_media_file(&tmp);
     let probe_out = std::process::Command::new("ffprobe")
         .args([
             "-v",
@@ -2959,6 +2968,7 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
             "stream=width,height:format=duration",
             "-of",
             "json",
+            "--",
         ])
         .arg(&tmp)
         .output()
@@ -2986,8 +2996,7 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
         }
     }
     // thumbnail: primeiro frame escalado — whatsapp usa jpeg pequeno
-    let thumb_path =
-        std::env::temp_dir().join(format!("rz-thumb-{}-{uniq}.jpg", std::process::id()));
+    let thumb_path = tmp_dir.join(format!("rz-thumb-{}-{uniq}.jpg", std::process::id()));
     let thumb_ok = std::process::Command::new("ffmpeg")
         .args(["-y", "-loglevel", "quiet", "-i"])
         .arg(&tmp)
@@ -3004,6 +3013,74 @@ fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&thumb_path);
     (width, height, seconds, thumbnail)
+}
+
+/// Sanitiza identificadores de mensagem para uso seguro como nome de arquivo
+/// (previne path traversal via `/` ou `..`).
+pub(crate) fn sanitize_filename_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(raw.as_bytes());
+        digest[..12].iter().map(|b| format!("{b:02x}")).collect()
+    } else {
+        cleaned
+    }
+}
+
+/// Mapeia mimetype controlado por terceiros para uma whitelist fechada de
+/// extensões seguras (nunca gera `.desktop`, `.sh`, separadores de caminho etc.).
+pub(crate) fn safe_media_extension(mimetype: &str) -> &'static str {
+    let base = mimetype
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/3gpp" => "3gp",
+        "audio/ogg" | "audio/opus" => "ogg",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/aac" | "audio/m4a" => "m4a",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/vcard" | "text/x-vcard" => "vcf",
+        "application/zip" => "zip",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        _ => "bin",
+    }
+}
+
+fn ensure_private_media_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn restrict_media_file(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// Envia um documento/arquivo qualquer.
@@ -3175,11 +3252,206 @@ pub async fn subscribe_presence(client: &Client, jid: &Jid) -> Result<()> {
 }
 
 pub async fn send_typing(client: &Client, chat: &Jid, typing: bool) -> Result<()> {
-    let state = if typing { "composing" } else { "paused" };
+    send_typing_state(client, chat, if typing { "composing" } else { "paused" }).await
+}
+
+/// Envia estado de digitação/gravação (`composing`, `paused` ou `recording`).
+pub async fn send_typing_state(client: &Client, chat: &Jid, state: &str) -> Result<()> {
+    let child = match state {
+        "recording" => Node::new("composing").attr("media", "audio"),
+        "composing" => Node::new("composing"),
+        _ => Node::new("paused"),
+    };
     let node = Node::new("chatstate")
         .attr("to", NodeValue::Jid(chat.clone()))
-        .children(vec![Node::new(state)]);
+        .children(vec![child]);
     client.send_node(&node).await
+}
+
+/// Resultado da verificação de existência de um número no WhatsApp via `usync`.
+#[derive(Clone, Debug)]
+pub struct CheckedNumber {
+    pub query: String,
+    pub exists: bool,
+    pub jid: Option<String>,
+}
+
+/// Verifica se números existem no WhatsApp via IQ `usync` (`<contact/>`),
+/// tratando a ambiguidade do 9º dígito em números móveis brasileiros.
+pub async fn check_numbers(client: &Client, numbers: &[String]) -> Result<Vec<CheckedNumber>> {
+    let mut users: Vec<Node> = Vec::new();
+    let mut normalized_queries: Vec<(String, Vec<String>)> = Vec::new();
+    for raw in numbers {
+        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            normalized_queries.push((raw.clone(), Vec::new()));
+            continue;
+        }
+        let mut forms = vec![format!("+{digits}")];
+        if digits.len() == 13 && digits.starts_with("55") {
+            forms.push(format!("+{}{}", &digits[..4], &digits[5..]));
+        }
+        for f in &forms {
+            users.push(
+                Node::new("user").children(vec![Node::new("contact").bytes(f.as_bytes().to_vec())]),
+            );
+        }
+        normalized_queries.push((raw.clone(), forms));
+    }
+    if users.is_empty() {
+        return Ok(normalized_queries
+            .into_iter()
+            .map(|(query, _)| CheckedNumber {
+                query,
+                exists: false,
+                jid: None,
+            })
+            .collect());
+    }
+    let server = Jid::new("", rz_binary::SERVER_USER);
+    let sid = format!("{}-chk", client.next_request_id());
+    let query = Node::new("usync")
+        .attr("sid", sid)
+        .attr("mode", "query")
+        .attr("last", "true")
+        .attr("index", "0")
+        .attr("context", "interactive")
+        .children(vec![
+            Node::new("query").children(vec![Node::new("contact"), Node::new("lid")]),
+            Node::new("list").children(users),
+        ]);
+    let resp = client.send_iq("usync", "get", &server, vec![query]).await?;
+    let mut found: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(list) = resp.get_child("usync").and_then(|u| u.get_child("list")) {
+        for user in list.child_nodes() {
+            if user.tag != "user" {
+                continue;
+            }
+            let jid_str = user.attr_string("jid").unwrap_or_default();
+            let Some(contact) = user.get_child("contact") else {
+                continue;
+            };
+            let is_in = contact.attr_string("type").as_deref() == Some("in");
+            let phone = contact
+                .content_bytes()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            if is_in && !jid_str.is_empty() {
+                found.insert(phone, jid_str.clone());
+                if let Some(lid_val) = user.get_child("lid").and_then(|l| l.attr_string("val")) {
+                    let pn_user = jid_str.split('@').next().unwrap_or("");
+                    let lid_user = lid_val
+                        .split('@')
+                        .next()
+                        .unwrap_or(&lid_val)
+                        .split(':')
+                        .next()
+                        .unwrap_or("");
+                    if !pn_user.is_empty() && !lid_user.is_empty() {
+                        let _ = client.store().save_lid_mapping(pn_user, lid_user);
+                    }
+                }
+            }
+        }
+    }
+    Ok(normalized_queries
+        .into_iter()
+        .map(|(query, forms)| {
+            let hit = forms.iter().find_map(|f| found.get(f).cloned());
+            CheckedNumber {
+                query,
+                exists: hit.is_some(),
+                jid: hit,
+            }
+        })
+        .collect())
+}
+
+/// Atualiza participantes de um grupo via IQ `w:g2`: `action` deve ser
+/// `"add"`, `"remove"`, `"promote"` ou `"demote"`.
+pub async fn group_update_participants(
+    client: &Client,
+    group: &Jid,
+    participants: &[Jid],
+    action: &str,
+) -> Result<Vec<(String, String)>> {
+    if !matches!(action, "add" | "remove" | "promote" | "demote") {
+        return Err(ClientError::Internal(format!(
+            "ação de grupo inválida: {action}"
+        )));
+    }
+    let children: Vec<Node> = participants
+        .iter()
+        .map(|p| Node::new("participant").attr("jid", NodeValue::Jid(p.to_non_ad())))
+        .collect();
+    let resp = client
+        .send_iq(
+            "w:g2",
+            "set",
+            &group.to_non_ad(),
+            vec![Node::new(action).children(children)],
+        )
+        .await?;
+    let mut results = Vec::new();
+    if let Some(act_node) = resp.get_child(action) {
+        for p in act_node.child_nodes() {
+            if p.tag == "participant" {
+                let jid = p.attr_string("jid").unwrap_or_default();
+                let status = p
+                    .attr_string("error")
+                    .or_else(|| p.attr_string("type"))
+                    .unwrap_or_else(|| "ok".into());
+                results.push((jid, status));
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Obtém o código de convite atual do grupo (`https://chat.whatsapp.com/<code>`).
+pub async fn group_invite_code(client: &Client, group: &Jid) -> Result<String> {
+    let resp = client
+        .send_iq("w:g2", "get", &group.to_non_ad(), vec![Node::new("invite")])
+        .await?;
+    resp.get_child("invite")
+        .and_then(|n| n.attr_string("code"))
+        .ok_or_else(|| ClientError::Internal("resposta sem código de convite".into()))
+}
+
+/// Revoga o link de convite do grupo e retorna o novo código.
+pub async fn group_revoke_invite(client: &Client, group: &Jid) -> Result<String> {
+    let resp = client
+        .send_iq("w:g2", "set", &group.to_non_ad(), vec![Node::new("invite")])
+        .await?;
+    resp.get_child("invite")
+        .and_then(|n| n.attr_string("code"))
+        .ok_or_else(|| ClientError::Internal("resposta sem novo código de convite".into()))
+}
+
+/// Sai de um grupo via IQ `w:g2` `<leave>`.
+pub async fn group_leave(client: &Client, group: &Jid) -> Result<()> {
+    let server = Jid::new("", "g.us");
+    let leave = Node::new("leave").children(vec![
+        Node::new("group").attr("id", NodeValue::Jid(group.to_non_ad()))
+    ]);
+    let _ = client.send_iq("w:g2", "set", &server, vec![leave]).await?;
+    Ok(())
+}
+
+/// Atualiza a descrição de um grupo via IQ `w:g2` `<description>`.
+pub async fn group_set_description(client: &Client, group: &Jid, description: &str) -> Result<()> {
+    let trimmed = description.trim();
+    let desc_node = if trimmed.is_empty() {
+        Node::new("description").attr("delete", "true")
+    } else {
+        Node::new("description")
+            .attr("id", client.next_request_id())
+            .children(vec![Node::new("body").bytes(trimmed.as_bytes().to_vec())])
+    };
+    let _ = client
+        .send_iq("w:g2", "set", &group.to_non_ad(), vec![desc_node])
+        .await?;
+    Ok(())
 }
 
 /// Envia mensagem de protocolo para nossos próprios aparelhos

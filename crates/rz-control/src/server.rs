@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rz_client::{Client, Event, Jid};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
@@ -49,10 +49,23 @@ impl ControlServer {
     }
 
     /// Faz o bind e inicia o loop de aceitação numa task tokio.
-    /// O socket fica com permissão 0600 (apenas o dono).
+    /// O diretório pai fica em 0700, o socket em 0600 e cada cliente é validado
+    /// por `SO_PEERCRED` (`peer_uid == getuid()`).
+    #[allow(unsafe_code)]
     pub fn spawn(self, client: Client) -> std::io::Result<tokio::task::JoinHandle<()>> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let my_uid = unsafe { libc::getuid() };
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
+            let meta = std::fs::metadata(parent)?;
+            if meta.uid() == my_uid {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            } else if (meta.mode() & 0o1000) == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("diretório pai {parent:?} não pertence ao usuário atual"),
+                ));
+            }
         }
         if std::os::unix::net::UnixStream::connect(&self.socket_path).is_ok() {
             return Err(std::io::Error::new(
@@ -67,10 +80,7 @@ impl ControlServer {
         // que não há outro dono vivo da sessão
         let _ = std::fs::remove_file(&self.socket_path);
         let listener = UnixListener::bind(&self.socket_path)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600))?;
         let ctx = Arc::new(Ctx {
             client,
             shutdown: self.shutdown,
@@ -82,6 +92,20 @@ impl ControlServer {
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => {
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == my_uid => {}
+                            Ok(cred) => {
+                                tracing::warn!(
+                                    "controle: conexão rejeitada de uid={} (esperado {my_uid})",
+                                    cred.uid()
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                tracing::warn!("controle: falha ao ler peer_cred: {e}");
+                                continue;
+                            }
+                        }
                         let ctx = Arc::clone(&ctx);
                         tokio::spawn(async move {
                             if let Err(e) = handle_conn(stream, ctx).await {
@@ -123,14 +147,42 @@ async fn write_json(
     stream.write_all(&line).await
 }
 
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
 async fn handle_conn(stream: UnixStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
     let (read, mut write) = stream.into_split();
-    let mut lines = BufReader::new(read).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut reader = BufReader::new(read);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = tokio::io::AsyncBufReadExt::read_until(
+            &mut tokio::io::AsyncReadExt::take(&mut reader, (MAX_LINE_BYTES as u64) + 1),
+            b'\n',
+            &mut buf,
+        )
+        .await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            write_json(
+                &mut write,
+                &Response::failure(None, "linha excede limite de 1 MiB"),
+            )
+            .await?;
+            return Ok(());
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(_) => {
+                write_json(&mut write, &Response::failure(None, "UTF-8 inválido")).await?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let req: Request = match serde_json::from_str(&line) {
+        let req: Request = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
                 write_json(

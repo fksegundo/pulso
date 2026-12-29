@@ -2,7 +2,7 @@
 
 use prost::Message;
 use rz_proto::signal_records as pb;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto;
 use crate::error::{Result, SignalError};
@@ -13,7 +13,7 @@ use crate::wire::{SenderKeyDistribution, SenderKeyMessage};
 pub const MAX_SENDER_STATES: usize = 5;
 pub const PEER_FUTURE_LIMIT: u32 = 2000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SenderKeyState {
     pub id: u32,
     pub iteration: u32,
@@ -22,6 +22,26 @@ pub struct SenderKeyState {
     /// Presente apenas no estado de envio (nosso).
     pub signing_private: Option<[u8; 32]>,
     pub skipped: Vec<SkippedKey>,
+}
+
+impl std::fmt::Debug for SenderKeyState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderKeyState")
+            .field("id", &self.id)
+            .field("iteration", &self.iteration)
+            .field("has_signing_private", &self.signing_private.is_some())
+            .field("skipped_len", &self.skipped.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SenderKeyState {
+    fn drop(&mut self) {
+        self.chain_key.zeroize();
+        if let Some(ref mut priv_key) = self.signing_private {
+            priv_key.zeroize();
+        }
+    }
 }
 
 impl SenderKeyState {

@@ -126,7 +126,7 @@ END;
 ";
 
 /// Credenciais do dispositivo — tudo que o pareamento produz e o login reusa.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Device {
     pub jid: Option<String>,
     pub lid: Option<String>,
@@ -141,6 +141,19 @@ pub struct Device {
     pub business_name: Option<String>,
     pub platform: Option<String>,
     pub push_name: Option<String>,
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Device")
+            .field("jid", &self.jid)
+            .field("lid", &self.lid)
+            .field("registration_id", &self.registration_id)
+            .field("signed_pre_key_id", &self.signed_pre_key_id)
+            .field("push_name", &self.push_name)
+            .field("secrets", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Device {
@@ -193,14 +206,22 @@ impl Store {
     /// mesmo com `kill -9`. Nunca apague `<db>.lock` com instância viva.
     #[allow(unsafe_code)]
     pub fn open_locked(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_private_dir(parent)?;
+            }
+        }
         let lock_path = path.with_extension("lock");
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
             .open(&lock_path)
             .map_err(StoreError::Io)?;
+        restrict_file_0600(&lock_path);
         // SAFETY: fd válido enquanto `lock_file` vive
         if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(StoreError::Locked(lock_path));
@@ -211,6 +232,11 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_private_dir(parent)?;
+            }
+        }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -224,6 +250,7 @@ impl Store {
         ] {
             let _ = conn.execute(migration, []);
         }
+        restrict_sqlite_files(path);
         Ok(Self {
             conn: Mutex::new(conn),
             _lock: None,
@@ -940,8 +967,23 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{}%", q.to_lowercase());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fts_query) = build_fts5_query(q) {
+            let mut stmt = conn.prepare(
+                "SELECT m.chat_jid, m.msg_id, m.sender, m.ts, m.from_me, m.type, m.body, m.raw, m.media_path, m.status, m.quoted_id, m.quoted_body, m.reactions
+                 FROM messages m
+                 JOIN messages_fts f ON f.rowid = m.rowid
+                 WHERE messages_fts MATCH ?1
+                   AND m.type != 'hidden' AND m.type != 'revoked' AND m.chat_jid != 'status@broadcast'
+                 ORDER BY m.ts DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fts_query, limit], map_stored_message)?;
+            let results: Vec<StoredMessage> = rows.filter_map(|r| r.ok()).collect();
+            if !results.is_empty() {
+                return Ok(results);
+            }
+        }
+        let pattern = format!("%{}%", q.to_lowercase());
         let mut stmt = conn.prepare(
             "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
              FROM messages
@@ -949,23 +991,7 @@ impl Store {
                AND body IS NOT NULL AND LOWER(body) LIKE ?1
              ORDER BY ts DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![pattern, limit], |row| {
-            Ok(StoredMessage {
-                chat_jid: row.get(0)?,
-                msg_id: row.get(1)?,
-                sender: row.get(2)?,
-                ts: row.get(3)?,
-                from_me: row.get::<_, i64>(4)? != 0,
-                kind: row.get(5)?,
-                body: row.get(6)?,
-                raw: row.get(7)?,
-                media_path: row.get(8)?,
-                status: row.get(9)?,
-                quoted_id: row.get(10).ok().flatten(),
-                quoted_body: row.get(11).ok().flatten(),
-                reactions: row.get(12).ok().flatten(),
-            })
-        })?;
+        let rows = stmt.query_map(params![pattern, limit], map_stored_message)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
@@ -979,8 +1005,23 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let pattern = format!("%{}%", q.to_lowercase());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fts_query) = build_fts5_query(q) {
+            let mut stmt = conn.prepare(
+                "SELECT m.chat_jid, m.msg_id, m.sender, m.ts, m.from_me, m.type, m.body, m.raw, m.media_path, m.status, m.quoted_id, m.quoted_body, m.reactions
+                 FROM messages m
+                 JOIN messages_fts f ON f.rowid = m.rowid
+                 WHERE messages_fts MATCH ?1
+                   AND m.chat_jid = ?2 AND m.type != 'hidden' AND m.type != 'revoked'
+                 ORDER BY m.ts ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![fts_query, chat_jid, limit], map_stored_message)?;
+            let results: Vec<StoredMessage> = rows.filter_map(|r| r.ok()).collect();
+            if !results.is_empty() {
+                return Ok(results);
+            }
+        }
+        let pattern = format!("%{}%", q.to_lowercase());
         let mut stmt = conn.prepare(
             "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
              FROM messages
@@ -988,23 +1029,7 @@ impl Store {
                AND body IS NOT NULL AND LOWER(body) LIKE ?2
              ORDER BY ts ASC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![chat_jid, pattern, limit], |row| {
-            Ok(StoredMessage {
-                chat_jid: row.get(0)?,
-                msg_id: row.get(1)?,
-                sender: row.get(2)?,
-                ts: row.get(3)?,
-                from_me: row.get::<_, i64>(4)? != 0,
-                kind: row.get(5)?,
-                body: row.get(6)?,
-                raw: row.get(7)?,
-                media_path: row.get(8)?,
-                status: row.get(9)?,
-                quoted_id: row.get(10).ok().flatten(),
-                quoted_body: row.get(11).ok().flatten(),
-                reactions: row.get(12).ok().flatten(),
-            })
-        })?;
+        let rows = stmt.query_map(params![chat_jid, pattern, limit], map_stored_message)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
@@ -1181,6 +1206,74 @@ fn arr32(v: &[u8]) -> Result<[u8; 32]> {
 
 fn arr64(v: &[u8]) -> Result<[u8; 64]> {
     v.try_into().map_err(|_| StoreError::Corrupt("chave 64"))
+}
+
+fn map_stored_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMessage> {
+    Ok(StoredMessage {
+        chat_jid: row.get(0)?,
+        msg_id: row.get(1)?,
+        sender: row.get(2)?,
+        ts: row.get(3)?,
+        from_me: row.get::<_, i64>(4)? != 0,
+        kind: row.get(5)?,
+        body: row.get(6)?,
+        raw: row.get(7)?,
+        media_path: row.get(8)?,
+        status: row.get(9)?,
+        quoted_id: row.get(10).ok().flatten(),
+        quoted_body: row.get(11).ok().flatten(),
+        reactions: row.get(12).ok().flatten(),
+    })
+}
+
+/// Constrói uma consulta FTS5 segura (sem risco de sintaxe inválida/injeção),
+/// envolvendo cada termo alfanumérico em aspas com busca por prefixo.
+fn build_fts5_query(raw: &str) -> Option<String> {
+    let mut terms = Vec::new();
+    for token in raw.split_whitespace() {
+        let cleaned: String = token
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !cleaned.is_empty() {
+            terms.push(format!("\"{cleaned}\"*"));
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(StoreError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn restrict_file_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn restrict_sqlite_files(db_path: &Path) {
+    restrict_file_0600(db_path);
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    restrict_file_0600(Path::new(&wal));
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    restrict_file_0600(Path::new(&shm));
 }
 
 fn _unused_zeroizing(_b: Zeroizing<Vec<u8>>) {}

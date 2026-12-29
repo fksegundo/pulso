@@ -20,6 +20,9 @@ pub use jid::{
 };
 pub use node::{Node, NodeContent, NodeValue};
 
+/// Limite máximo de descompressão zlib por frame (16 MiB) contra zip bombs.
+pub const MAX_UNPACK_BYTES: usize = 16 * 1024 * 1024;
+
 /// Descompacta um frame descriptografado: o primeiro byte é um indicador de
 /// compressão (bit 1 = zlib); o restante é o payload binário do nó.
 pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
@@ -31,8 +34,12 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>> {
         use std::io::Read;
         let mut out = Vec::new();
         flate2::read::ZlibDecoder::new(payload)
+            .take((MAX_UNPACK_BYTES as u64) + 1)
             .read_to_end(&mut out)
             .map_err(BinaryError::Zlib)?;
+        if out.len() > MAX_UNPACK_BYTES {
+            return Err(BinaryError::DecompressedTooLarge);
+        }
         Ok(out)
     } else {
         Ok(payload.to_vec())

@@ -333,6 +333,12 @@ fn main() -> anyhow::Result<()> {
     };
     let settings = Arc::new(std::sync::Mutex::new(AppSettings::load(&store)));
     let client = Client::new(Arc::clone(&store))?;
+    client.set_auto_download_media(
+        settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .auto_download_media,
+    );
 
     // runtime tokio em thread separada — a thread principal é do Slint
     let client_clone = client.clone();
@@ -1356,16 +1362,20 @@ fn main() -> anyhow::Result<()> {
     app.on_update_open_release(move || {
         let url = pr_open
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|r| r.html_url.clone())
+            .filter(|u| u.starts_with("https://"))
             .unwrap_or_else(|| {
                 format!(
                     "https://github.com/{}/releases/latest",
                     updater::GITHUB_REPO
                 )
             });
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = std::process::Command::new("xdg-open")
+            .arg("--")
+            .arg(url)
+            .spawn();
     });
 
     let weak_dis = weak.clone();
@@ -2450,6 +2460,17 @@ fn main() -> anyhow::Result<()> {
                         let cur = current_chat.lock().unwrap().clone();
                         if cur == chat {
                             set_current_chat_header(&app, &store_ui, &cur);
+                        }
+                    }
+                    Event::IdentityChanged { address } => {
+                        tracing::warn!("código de segurança mudou para {address}");
+                        if AppSettings::load(&store_ui).notifications_enabled {
+                            let _ = notify_rust::Notification::new()
+                                .summary("Pulso — Segurança")
+                                .body(&format!(
+                                    "A chave de criptografia de {address} mudou. Verifique o código de segurança se não esperava esta alteração."
+                                ))
+                                .show();
                         }
                     }
                     Event::AppStateSynced => {

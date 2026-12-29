@@ -142,7 +142,7 @@ impl CameraStream {
         if bytes.len() != CAM_FRAME_BYTES {
             return Err("frame da câmera incompleto".into());
         }
-        let out = PathBuf::from(format!("/tmp/pulso-photo-{}.jpg", unix_ms()));
+        let out = private_outgoing_dir().join(format!("pulso-photo-{}.jpg", unix_ms()));
         let mut child = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -172,6 +172,7 @@ impl CameraStream {
         }
         let ok = child.wait().map(|s| s.success()).unwrap_or(false);
         if ok && out.exists() {
+            restrict_file_0600(&out);
             Ok(out)
         } else {
             Err("falha ao codificar foto".into())
@@ -223,6 +224,7 @@ pub fn probe_audio_meta(path: &str) -> AudioMeta {
             "format=duration",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
+            "--",
         ])
         .arg(path)
         .output()
@@ -253,7 +255,7 @@ pub fn probe_audio_meta(path: &str) -> AudioMeta {
 fn extract_waveform(path: &str) -> Option<Vec<f32>> {
     let out = Command::new("ffmpeg")
         .args([
-            "-v", "quiet", "-i", path, "-ac", "1", "-ar", "2000", "-f", "s16le", "-",
+            "-v", "quiet", "-i", path, "-t", "300", "-ac", "1", "-ar", "2000", "-f", "s16le", "-",
         ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -304,7 +306,7 @@ pub struct AudioRecorder {
 
 impl AudioRecorder {
     pub fn start() -> Result<Self, String> {
-        let path = PathBuf::from(format!("/tmp/pulso-voice-{}.ogg", unix_ms()));
+        let path = private_outgoing_dir().join(format!("pulso-voice-{}.ogg", unix_ms()));
         let child = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -402,6 +404,7 @@ impl MediaPlayer {
             cmd.arg("-nodisp");
         }
         match cmd
+            .arg("--")
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -416,7 +419,7 @@ impl MediaPlayer {
                 msg_id.to_string()
             }
             Err(_) => {
-                let _ = Command::new("xdg-open").arg(path).spawn();
+                let _ = Command::new("xdg-open").arg("--").arg(path).spawn();
                 String::new()
             }
         }
@@ -477,9 +480,50 @@ pub struct GifResult {
     pub title: String,
 }
 
-fn gif_cache_dir() -> PathBuf {
-    let dir = PathBuf::from("/tmp/pulso-gif-cache");
+fn private_outgoing_dir() -> PathBuf {
+    let dir = rz_client::media_dir().join("outgoing");
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir
+}
+
+fn private_tmp_dir() -> PathBuf {
+    let dir = rz_client::media_dir().join(".tmp");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir
+}
+
+fn restrict_file_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn gif_cache_dir() -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home).join(".cache")
+        });
+    let dir = base.join("pulso").join("gifs");
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 
@@ -622,7 +666,7 @@ pub fn image_to_webp_sticker(path: &Path) -> Result<Vec<u8>, String> {
     if path.extension().and_then(|e| e.to_str()) == Some("webp") {
         return std::fs::read(path).map_err(|e| format!("ler webp: {e}"));
     }
-    let out = PathBuf::from(format!("/tmp/pulso-sticker-{}.webp", unix_ms()));
+    let out = private_tmp_dir().join(format!("pulso-sticker-{}.webp", unix_ms()));
     let ok = Command::new("ffmpeg")
         .args([
             "-y",
@@ -655,7 +699,7 @@ pub fn image_to_webp_sticker(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Converte uma imagem para JPEG quadrado 640x640 para foto de perfil.
 pub fn image_to_avatar_jpeg(path: &Path) -> Result<Vec<u8>, String> {
-    let out = PathBuf::from(format!("/tmp/pulso-avatar-{}.jpg", unix_ms()));
+    let out = private_tmp_dir().join(format!("pulso-avatar-{}.jpg", unix_ms()));
     let ok = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(path)

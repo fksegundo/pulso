@@ -74,13 +74,32 @@ pub async fn profile_picture(client: &Client, jid: &Jid) -> Result<Option<String
     let bytes = crate::media::http_get(&url).await?;
     let dir = crate::message::media_dir().join("avatars");
     let _ = std::fs::create_dir_all(&dir);
-    let fname = format!(
-        "{}.jpg",
-        jid.to_non_ad().to_string().replace(['@', ':', '.'], "_")
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let stem: String = jid
+        .to_non_ad()
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fname = format!("{stem}.jpg");
     let path = dir.join(fname);
     std::fs::write(&path, &bytes)
         .map_err(|e| crate::error::ClientError::Internal(format!("grava avatar: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     let path_str = path.to_string_lossy().into_owned();
     let _ = client.store().kv_set(&key, path_str.as_bytes());
     Ok(Some(path_str))

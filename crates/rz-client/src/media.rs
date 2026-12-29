@@ -10,6 +10,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rz_binary::{Jid, Node};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::error::{ClientError, Result};
 use crate::Client;
@@ -69,6 +70,15 @@ struct MediaKeys {
     mac: [u8; 32],
 }
 
+impl Drop for MediaKeys {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.iv.zeroize();
+        self.cipher.zeroize();
+        self.mac.zeroize();
+    }
+}
+
 fn expand_media_keys(media_key: &[u8], media_type: MediaType) -> Result<MediaKeys> {
     let hk = Hkdf::<Sha256>::new(None, media_key);
     let mut expanded = [0u8; 112];
@@ -107,11 +117,65 @@ impl MediaConn {
     }
 }
 
+/// Limite máximo de download de mídia (100 MiB) e GET auxiliar (16 MiB).
+const MAX_MEDIA_DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
+const MAX_AUX_HTTP_BYTES: usize = 16 * 1024 * 1024;
+
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn read_response_capped(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    use futures_util::StreamExt;
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(ClientError::Internal(format!(
+                "resposta HTTP excede limite ({len} > {max_bytes} bytes)"
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| ClientError::Internal(format!("body: {e}")))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ClientError::Internal(format!(
+                "resposta HTTP excedeu limite de {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// Valida `direct_path` vindo de terceiros e monta URL restrita estritamente ao
+/// `host` de mídia fornecido pelo servidor WhatsApp (previne SSRF zero-click).
+pub(crate) fn build_media_url(host: &str, direct_path: &str) -> Result<String> {
+    if !direct_path.starts_with('/')
+        || direct_path.starts_with("//")
+        || direct_path.bytes().any(|b| b <= 0x20 || b == b'\\')
+    {
+        return Err(ClientError::Internal("direct_path inválido".into()));
+    }
+    let raw = format!("https://{host}{direct_path}");
+    let parsed =
+        url::Url::parse(&raw).map_err(|_| ClientError::Internal("URL de mídia inválida".into()))?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str() != Some(host)
+    {
+        return Err(ClientError::Internal(
+            "URL de mídia não corresponde ao host autorizado".into(),
+        ));
+    }
+    Ok(parsed.into())
 }
 
 /// Busca (ou reusa) a configuração de hosts de mídia do servidor.
@@ -161,18 +225,21 @@ pub async fn media_conn(client: &Client) -> Result<MediaConn> {
 /// mídia sem cifragem (histórico antigo) — aí só o SHA256 plano é conferido.
 /// GET simples sem cifra — avatares e URLs públicas de CDN.
 pub async fn http_get(url: &str) -> Result<Vec<u8>> {
+    let parsed = url::Url::parse(url).map_err(|_| ClientError::Internal("URL inválida".into()))?;
+    if parsed.scheme() != "https" {
+        return Err(ClientError::Internal(
+            "apenas URLs https são permitidas".into(),
+        ));
+    }
     let resp = http_client()
-        .get(url)
+        .get(parsed)
         .send()
         .await
         .map_err(|e| ClientError::Internal(format!("http get: {e}")))?;
     if !resp.status().is_success() {
         return Err(ClientError::Internal(format!("http {}", resp.status())));
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| ClientError::Internal(format!("http body: {e}")))
+    read_response_capped(resp, MAX_AUX_HTTP_BYTES).await
 }
 
 pub async fn download_media(
@@ -188,7 +255,7 @@ pub async fn download_media(
         .hosts
         .first()
         .ok_or_else(|| ClientError::Internal("sem host de mídia".into()))?;
-    let url = format!("https://{host}{direct_path}");
+    let url = build_media_url(host, direct_path)?;
 
     let mut last_err = ClientError::Internal("sem tentativas".into());
     for attempt in 0..3u32 {
@@ -224,21 +291,20 @@ async fn try_download(
             resp.status()
         )));
     }
-    let data = resp
-        .bytes()
-        .await
-        .map_err(|e| ClientError::Internal(format!("body: {e}")))?
-        .to_vec();
+    let data = read_response_capped(resp, MAX_MEDIA_DOWNLOAD_BYTES).await?;
 
     if media_key.is_empty() && file_enc_sha256.is_empty() {
-        // mídia sem cifragem
-        if !file_sha256.is_empty() {
-            let hash = Sha256::digest(&data);
-            if hash.as_slice() != file_sha256 {
-                return Err(ClientError::Internal(
-                    "sha256 de mídia plana inválido".into(),
-                ));
-            }
+        // mídia sem cifragem exige SHA-256 de integridade
+        if file_sha256.len() != 32 {
+            return Err(ClientError::Internal(
+                "mídia plana sem fileSHA256 válido".into(),
+            ));
+        }
+        let hash = Sha256::digest(&data);
+        if !bool::from(hash.as_slice().ct_eq(file_sha256)) {
+            return Err(ClientError::Internal(
+                "sha256 de mídia plana inválido".into(),
+            ));
         }
         return Ok(data);
     }
@@ -249,14 +315,14 @@ async fn try_download(
     }
     if file_enc_sha256.len() == 32 {
         let hash = Sha256::digest(&data);
-        if hash.as_slice() != file_enc_sha256 {
+        if !bool::from(hash.as_slice().ct_eq(file_enc_sha256)) {
             return Err(ClientError::Internal("fileEncSHA256 não confere".into()));
         }
     }
     let (ciphertext, mac) = data.split_at(data.len() - MEDIA_HMAC_LEN);
     let keys = expand_media_keys(media_key, media_type)?;
     let expected = media_mac(&keys.mac, &keys.iv, ciphertext);
-    if expected[..MEDIA_HMAC_LEN] != *mac {
+    if !bool::from(expected[..MEDIA_HMAC_LEN].ct_eq(mac)) {
         return Err(ClientError::Internal("HMAC de mídia inválido".into()));
     }
     let plaintext = cbc::Decryptor::<Aes256>::new((&keys.cipher).into(), (&keys.iv).into())
@@ -264,7 +330,7 @@ async fn try_download(
         .map_err(|_| ClientError::Internal("padding de mídia".into()))?;
     if file_sha256.len() == 32 {
         let hash = Sha256::digest(&plaintext);
-        if hash.as_slice() != file_sha256 {
+        if !bool::from(hash.as_slice().ct_eq(file_sha256)) {
             return Err(ClientError::Internal("fileSHA256 não confere".into()));
         }
     }

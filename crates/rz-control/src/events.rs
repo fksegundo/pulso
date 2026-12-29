@@ -30,6 +30,7 @@ pub fn event_name(ev: &Event) -> &'static str {
         Event::RetryRequest { .. } => "retry_request",
         Event::MediaReady { .. } => "media_ready",
         Event::AvatarReady { .. } => "avatar_ready",
+        Event::IdentityChanged { .. } => "identity_changed",
     }
 }
 
@@ -128,5 +129,6 @@ pub fn event_to_json(ev: &Event) -> Value {
             json!({"event": name, "chat": chat, "id": id, "path": path})
         }
         Event::AvatarReady { chat, path } => json!({"event": name, "chat": chat, "path": path}),
+        Event::IdentityChanged { address } => json!({"event": name, "address": address}),
     }
 }

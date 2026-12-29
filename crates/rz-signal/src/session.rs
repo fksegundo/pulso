@@ -6,7 +6,7 @@
 use prost::Message;
 use rz_proto::signal_records as pb;
 use subtle::ConstantTimeEq;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto;
 use crate::error::{Result, SignalError};
@@ -19,19 +19,49 @@ pub const MAX_ARCHIVED_SESSIONS: usize = 20;
 pub const PEER_FUTURE_LIMIT: u32 = 2000;
 pub const SELF_FUTURE_LIMIT: u32 = 25000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChainKey {
     pub index: u32,
     pub key: [u8; 32],
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for ChainKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChainKey")
+            .field("index", &self.index)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ChainKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+#[derive(Clone)]
 pub struct SkippedKey {
     pub index: u32,
     pub seed: [u8; 32],
 }
 
-#[derive(Clone, Debug)]
+impl std::fmt::Debug for SkippedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkippedKey")
+            .field("index", &self.index)
+            .field("seed", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for SkippedKey {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+#[derive(Clone)]
 pub struct Chain {
     /// Chave pública do ratchet desta cadeia.
     pub ratchet: [u8; 32],
@@ -40,6 +70,25 @@ pub struct Chain {
     pub index: u32,
     pub key: [u8; 32],
     pub skipped: Vec<SkippedKey>,
+}
+
+impl std::fmt::Debug for Chain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chain")
+            .field("index", &self.index)
+            .field("has_private", &self.private.is_some())
+            .field("skipped_len", &self.skipped.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if let Some(ref mut priv_key) = self.private {
+            priv_key.zeroize();
+        }
+        self.key.zeroize();
+    }
 }
 
 impl Chain {
@@ -97,7 +146,7 @@ pub struct PendingPreKey {
     pub base_key: [u8; 32],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionState {
     pub version: u32,
     pub local_identity: [u8; 32],
@@ -110,6 +159,24 @@ pub struct SessionState {
     pub receiver_chains: Vec<Chain>,
     pub pending_pre_key: Option<PendingPreKey>,
     pub alice_base_key: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionState")
+            .field("version", &self.version)
+            .field("local_registration", &self.local_registration)
+            .field("remote_registration", &self.remote_registration)
+            .field("receiver_chains_len", &self.receiver_chains.len())
+            .field("root_key", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SessionState {
+    fn drop(&mut self) {
+        self.root_key.zeroize();
+    }
 }
 
 /// Resultado de uma descriptografia que criou sessão nova a partir de prekey.

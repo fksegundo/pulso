@@ -110,6 +110,8 @@ pub enum Event {
     },
     /// Foto de perfil de um chat baixada — arquivo disponível em disco.
     AvatarReady { chat: String, path: String },
+    /// A chave de identidade Signal de um dispositivo mudou (auto-trust).
+    IdentityChanged { address: String },
 }
 
 struct WriteCmd(Vec<u8>);
@@ -132,6 +134,7 @@ pub(crate) struct Shared {
     server_time_offset: std::sync::atomic::AtomicI64,
     last_ref_at: StdMutex<Option<std::time::Instant>>,
     retry_counts: StdMutex<HashMap<String, u32>>,
+    auto_download_media: AtomicBool,
 }
 
 pub struct Client {
@@ -187,6 +190,7 @@ impl Client {
                 reconnect_tx,
                 last_ref_at: StdMutex::new(None),
                 retry_counts: StdMutex::new(HashMap::new()),
+                auto_download_media: AtomicBool::new(true),
             }),
             shutdown: StdMutex::new(None),
         };
@@ -200,6 +204,16 @@ impl Client {
 
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.shared.events.subscribe()
+    }
+
+    pub fn set_auto_download_media(&self, enabled: bool) {
+        self.shared
+            .auto_download_media
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn auto_download_media(&self) -> bool {
+        self.shared.auto_download_media.load(Ordering::Relaxed)
     }
 
     pub fn device(&self) -> Device {
@@ -1131,13 +1145,79 @@ async fn keepalive_task(shared: Arc<Shared>, mut shutdown: tokio::sync::watch::R
     }
 }
 
+/// Calcula um código numérico de segurança (Safety Number) determinístico e
+/// simétrico de 60 dígitos (12 blocos de 5) a partir das identidades pública
+/// local e remota, para verificação fora-de-banda contra MITM.
+pub fn safety_number(local_identity: &[u8; 32], remote_identity: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha512};
+    let fp = |key: &[u8; 32]| -> String {
+        let mut hash = key.to_vec();
+        for _ in 0..5200 {
+            let mut h = Sha512::new();
+            h.update(&hash);
+            h.update(key);
+            hash = h.finalize().to_vec();
+        }
+        let mut out = String::with_capacity(30);
+        for chunk in hash.chunks_exact(5).take(6) {
+            let val = ((u64::from(chunk[0]) << 32)
+                | (u64::from(chunk[1]) << 24)
+                | (u64::from(chunk[2]) << 16)
+                | (u64::from(chunk[3]) << 8)
+                | u64::from(chunk[4]))
+                % 100_000;
+            out.push_str(&format!("{val:05}"));
+        }
+        out
+    };
+    let (a, b) = if local_identity <= remote_identity {
+        (fp(local_identity), fp(remote_identity))
+    } else {
+        (fp(remote_identity), fp(local_identity))
+    };
+    let combined = format!("{a}{b}");
+    combined
+        .as_bytes()
+        .chunks(5)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 // reexportações úteis
 pub use media::{download_media, upload_media, MediaType, UploadResult};
 pub use message::media_dir;
 pub use message::{
-    create_group, debug_download_media, group_members, issue_privacy_token,
-    issue_privacy_token_forced, post_image_status, post_text_status, send_audio, send_contact,
-    send_document, send_edit, send_gif, send_image, send_message, send_reaction, send_read_receipt,
-    send_revoke, send_sticker, send_text, send_text_reply, send_typing, send_video,
-    set_group_subject, subscribe_presence, IncomingMessage,
+    check_numbers, create_group, debug_download_media, group_invite_code, group_leave,
+    group_members, group_revoke_invite, group_set_description, group_update_participants,
+    issue_privacy_token, issue_privacy_token_forced, post_image_status, post_text_status,
+    send_audio, send_contact, send_document, send_edit, send_gif, send_image, send_message,
+    send_reaction, send_read_receipt, send_revoke, send_sticker, send_text, send_text_reply,
+    send_typing, send_typing_state, send_video, set_group_subject, subscribe_presence,
+    CheckedNumber, IncomingMessage,
 };
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn safety_number_e_simetrico_e_60_digitos() {
+        let a = [0x11u8; 32];
+        let b = [0x22u8; 32];
+        let n1 = safety_number(&a, &b);
+        let n2 = safety_number(&b, &a);
+        assert_eq!(n1, n2);
+        let digits: String = n1.chars().filter(|c| c.is_ascii_digit()).collect();
+        assert_eq!(digits.len(), 60);
+    }
+
+    #[test]
+    fn build_media_url_bloqueia_ssrf() {
+        assert!(media::build_media_url("mmg.whatsapp.net", "/v/t62.7118-24/abc").is_ok());
+        assert!(media::build_media_url("mmg.whatsapp.net", "@evil.com/x").is_err());
+        assert!(media::build_media_url("mmg.whatsapp.net", ".evil.com/x").is_err());
+        assert!(media::build_media_url("mmg.whatsapp.net", "//evil.com/x").is_err());
+        assert!(media::build_media_url("mmg.whatsapp.net", "/path\r\nHeader: x").is_err());
+    }
+}

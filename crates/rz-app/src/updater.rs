@@ -14,6 +14,7 @@ pub struct ReleaseInfo {
     pub notes: String,
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
+    pub sha256_url: Option<String>,
     pub install_kind: InstallKind,
 }
 
@@ -112,6 +113,13 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
         .unwrap_or_default();
 
     let picked = select_asset(&assets, kind, arch);
+    let sha256_url = picked.as_ref().and_then(|(name, _)| {
+        let exact = format!("{name}.sha256");
+        assets
+            .iter()
+            .find(|(n, _)| n == &exact || n.eq_ignore_ascii_case("SHA256SUMS"))
+            .map(|(_, u)| u.clone())
+    });
 
     Ok(Some(ReleaseInfo {
         version: tag.trim_start_matches('v').to_string(),
@@ -119,6 +127,7 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
         notes,
         download_url: picked.as_ref().map(|(_, u)| u.clone()),
         asset_name: picked.map(|(n, _)| n),
+        sha256_url,
         install_kind: kind,
     }))
 }
@@ -129,7 +138,17 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
         .download_url
         .as_deref()
         .ok_or_else(|| "nenhum artefato compatível encontrado nesta release".to_string())?;
+    if !dl_url.starts_with("https://") {
+        return Err("URL de download deve usar HTTPS".to_string());
+    }
     let asset_name = info.asset_name.as_deref().unwrap_or("pulso-update");
+    if asset_name.is_empty()
+        || asset_name.contains('/')
+        || asset_name.contains('\\')
+        || asset_name.contains("..")
+    {
+        return Err("nome de artefato inválido".to_string());
+    }
     let target = current_target_path()?;
 
     let parent = target
@@ -161,17 +180,55 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
         return Err("arquivo baixado parece incompleto".to_string());
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("pulso-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("erro criando diretório temporário: {e}"))?;
+    // Verifica integridade SHA-256 quando o artefato .sha256 / SHA256SUMS está publicado na release
+    if let Some(sha_url) = info.sha256_url.as_deref() {
+        if !sha_url.starts_with("https://") {
+            return Err("URL de checksum deve usar HTTPS".to_string());
+        }
+        let sha_resp = client
+            .get(sha_url)
+            .header("User-Agent", format!("pulso/{CURRENT_VERSION}"))
+            .send()
+            .await
+            .map_err(|e| format!("falha ao baixar checksum SHA-256: {e}"))?;
+        if !sha_resp.status().is_success() {
+            return Err(format!(
+                "download do checksum retornou HTTP {}",
+                sha_resp.status().as_u16()
+            ));
+        }
+        let sha_text = sha_resp
+            .text()
+            .await
+            .map_err(|e| format!("erro lendo checksum: {e}"))?;
+        let expected = parse_expected_sha256(&sha_text, asset_name)
+            .ok_or_else(|| "checksum SHA-256 não encontrado para este artefato".to_string())?;
+        let actual = sha256_hex(&bytes);
+        if actual != expected {
+            return Err(format!(
+                "checksum SHA-256 inválido (esperado {expected}, obtido {actual})"
+            ));
+        }
+    }
 
-    let downloaded = tmp_dir.join(asset_name);
+    // Diretório temporário privado (0700) no mesmo filesystem do alvo (evita corrida em /tmp)
+    let tmp_dir = tempfile::Builder::new()
+        .prefix(".pulso-update-")
+        .tempdir_in(parent)
+        .map_err(|e| {
+            format!(
+                "sem permissão de escrita em {} — baixe manualmente pela página da release ({e})",
+                parent.display()
+            )
+        })?;
+    let _ = std::fs::set_permissions(tmp_dir.path(), std::fs::Permissions::from_mode(0o700));
+
+    let downloaded = tmp_dir.path().join(asset_name);
     std::fs::write(&downloaded, &bytes)
         .map_err(|e| format!("erro gravando arquivo baixado: {e}"))?;
 
     let new_binary = if asset_name.ends_with(".tar.gz") || asset_name.ends_with(".tgz") {
-        extract_binary_from_tar_gz(&downloaded, &tmp_dir)?
+        extract_binary_from_tar_gz(&downloaded, tmp_dir.path())?
     } else {
         downloaded
     };
@@ -179,55 +236,80 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
     std::fs::set_permissions(&new_binary, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("erro ajustando permissão executável: {e}"))?;
 
-    let staged = parent.join(format!(".pulso-update-{}.tmp", std::process::id()));
-    if std::fs::copy(&new_binary, &staged).is_err() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        return Err(format!(
-            "sem permissão de escrita em {} — baixe manualmente pela página da release",
-            parent.display()
-        ));
-    }
-    let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
-
-    // Em Linux, rename sobre o executável/AppImage em execução é atômico e seguro
-    if let Err(e) = std::fs::rename(&staged, &target) {
-        let _ = std::fs::remove_file(&staged);
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+    // Em Linux, rename no mesmo filesystem sobre o executável/AppImage em execução é atômico
+    if let Err(e) = std::fs::rename(&new_binary, &target) {
         return Err(format!("falha ao substituir {}: {e}", target.display()));
     }
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(target)
 }
 
-fn extract_binary_from_tar_gz(archive: &Path, dest: &Path) -> Result<PathBuf, String> {
-    let status = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(dest)
-        .status()
-        .map_err(|e| format!("erro executando tar: {e}"))?;
-    if !status.success() {
-        return Err("falha ao extrair arquivo .tar.gz".to_string());
-    }
-    for candidate in ["pulso", "rz-app"] {
-        let p = dest.join(candidate);
-        if p.is_file() {
-            return Ok(p);
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn parse_expected_sha256(content: &str, asset_name: &str) -> Option<String> {
+    let mut first_valid: Option<String> = None;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let hash_lower = hash.to_ascii_lowercase();
+        if let Some(name) = parts.next() {
+            let clean = name.trim_start_matches('*');
+            let base = Path::new(clean)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(clean);
+            if base == asset_name {
+                return Some(hash_lower);
+            }
+        } else if first_valid.is_none() {
+            first_valid = Some(hash_lower);
         }
     }
-    // Procura em um nível de subdiretório
-    if let Ok(entries) = std::fs::read_dir(dest) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                for candidate in ["pulso", "rz-app"] {
-                    let p = entry.path().join(candidate);
-                    if p.is_file() {
-                        return Ok(p);
-                    }
-                }
-            }
+    first_valid
+}
+
+fn extract_binary_from_tar_gz(archive_path: &Path, dest: &Path) -> Result<PathBuf, String> {
+    let file =
+        std::fs::File::open(archive_path).map_err(|e| format!("erro abrindo arquivo: {e}"))?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("falha ao ler tar.gz: {e}"))?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("entrada tar inválida: {e}"))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|e| format!("caminho tar inválido: {e}"))?;
+        // Rejeita paths absolutos ou com '..' (tar-slip)
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if matches!(fname, "pulso" | "rz-app") {
+            let out_path = dest.join(fname);
+            let mut out = std::fs::File::create(&out_path)
+                .map_err(|e| format!("erro criando binário extraído: {e}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("erro extraindo binário: {e}"))?;
+            return Ok(out_path);
         }
     }
     Err("binário 'pulso' ou 'rz-app' não encontrado dentro do pacote".to_string())

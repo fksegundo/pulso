@@ -22,6 +22,10 @@ pub enum BinaryError {
     PackedTooLong(usize),
     #[error("caractere inválido para codificação compactada: {0:?}")]
     PackedInvalidChar(char),
+    #[error("profundidade máxima de aninhamento excedida")]
+    MaxDepthExceeded,
+    #[error("payload zlib excede limite máximo de descompressão")]
+    DecompressedTooLarge,
 }
 
 pub type Result<T> = std::result::Result<T, BinaryError>;

@@ -125,7 +125,7 @@ fn decode_mutation(
     let operation_set = mutation.operation.unwrap_or(0) == 0;
 
     let expected = generate_content_mac(operation_set, content, &key_id, &keys.value_mac);
-    if expected[..] != value_mac[..] {
+    if !bool::from(subtle::ConstantTimeEq::ct_eq(&expected[..], value_mac)) {
         return Err(ClientError::Internal("value MAC não confere".into()));
     }
 
@@ -143,7 +143,10 @@ fn decode_mutation(
     if let Some(index_bytes) = &action_data.index {
         if let Some(index_mac) = record.index.as_ref().and_then(|i| i.blob.clone()) {
             let expected_index = hmac_sha256(&keys.index, &[index_bytes]);
-            if expected_index[..] != index_mac[..] {
+            if !bool::from(subtle::ConstantTimeEq::ct_eq(
+                &expected_index[..],
+                &index_mac[..],
+            )) {
                 return Err(ClientError::Internal("index MAC não confere".into()));
             }
         }

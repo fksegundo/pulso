@@ -32,13 +32,20 @@ pub async fn handle_history_sync_notification(
         .await?
     };
 
-    // o blob é zlib
-    let mut decoder = flate2::read::ZlibDecoder::new(data.as_slice());
+    // o blob é zlib (limitado a 64 MiB contra zip bombs)
+    const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+    let decoder = flate2::read::ZlibDecoder::new(data.as_slice());
     let mut raw = Vec::new();
     use std::io::Read;
     decoder
+        .take((MAX_HISTORY_BYTES as u64) + 1)
         .read_to_end(&mut raw)
         .map_err(|e| ClientError::Internal(format!("zlib history: {e}")))?;
+    if raw.len() > MAX_HISTORY_BYTES {
+        return Err(ClientError::Internal(
+            "history sync excede limite de descompressão".into(),
+        ));
+    }
     let history = wa::HistorySync::decode(raw.as_slice()).map_err(|_| ClientError::ProtoDecode)?;
 
     let chunk = history.chunk_order.unwrap_or(0);
@@ -100,11 +107,7 @@ async fn import_history(client: &Client, history: &wa::HistorySync) {
             let _ = store.kv_set(&format!("tctoken:{lid_user}"), token);
             let _ = store.kv_set(&format!("tctoken_ts:{lid_user}"), ts.to_string().as_bytes());
         }
-        tracing::info!(
-            "importando conversa {chat_jid}: {} msgs, nome={:?}",
-            conv.messages.len(),
-            conv.display_name.as_deref().or(conv.name.as_deref())
-        );
+        tracing::debug!("importando conversa: {} msgs", conv.messages.len());
         let name = conv.display_name.as_deref().or(conv.name.as_deref());
         let last_ts = conv.last_msg_timestamp.unwrap_or(0) as i64;
         let _ = store.upsert_chat(chat_jid, name, last_ts);

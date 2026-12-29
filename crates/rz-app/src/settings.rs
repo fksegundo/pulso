@@ -27,6 +27,8 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     /// Idioma da interface: 0 = Português, 1 = English, 2 = Español.
     pub language: i32,
+    /// Baixa mídias recebidas automaticamente em segundo plano.
+    pub auto_download_media: bool,
 }
 
 impl Default for AppSettings {
@@ -43,6 +45,7 @@ impl Default for AppSettings {
             reopen_last_chat: true,
             minimize_to_tray: true,
             language: detect_system_language(),
+            auto_download_media: true,
         }
     }
 }
@@ -99,6 +102,9 @@ impl AppSettings {
         if let Some(v) = get_i32(store, "cfg:language") {
             s.language = v.clamp(0, 2);
         }
+        if let Some(v) = get_bool(store, "cfg:auto_download_media") {
+            s.auto_download_media = v;
+        }
         s
     }
 
@@ -114,6 +120,7 @@ impl AppSettings {
             "compact_chat_list" => self.compact_chat_list = value,
             "reopen_last_chat" => self.reopen_last_chat = value,
             "minimize_to_tray" => self.minimize_to_tray = value,
+            "auto_download_media" => self.auto_download_media = value,
             _ => return,
         }
         set_bool(store, &format!("cfg:{key}"), value);
