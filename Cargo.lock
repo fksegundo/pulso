@@ -4378,7 +4378,6 @@ dependencies = [
  "hkdf",
  "hmac",
  "prost",
- "rand 0.9.5",
  "rz-proto",
  "sha2",
  "subtle",

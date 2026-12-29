@@ -79,7 +79,7 @@ pub(crate) async fn handle_message_node(shared: Arc<Shared>, node: Node) {
     }
 }
 
-struct MessageMeta {
+pub(crate) struct MessageMeta {
     chat: Jid,
     sender: Jid,
     sender_alt: Option<Jid>,
@@ -391,10 +391,8 @@ async fn handle_plaintext(
 
     // 2) SKDM depois do peel de DSM — pode vir sozinho ou piggyback,
     //    inclusive dentro de cópias nossas de mensagens de grupo
-    let mut only_skdm = false;
     if let Some(skdm) = msg.sender_key_distribution_message.clone() {
         handle_skdm(client, meta, &skdm).await?;
-        only_skdm = true;
     }
 
     // 3) edições chegam embrulhadas em edited_message com o protocolo dentro

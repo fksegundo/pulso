@@ -19,6 +19,7 @@ pub const MAX_ARCHIVED_SESSIONS: usize = 20;
 pub const PEER_FUTURE_LIMIT: u32 = 2000;
 pub const SELF_FUTURE_LIMIT: u32 = 25000;
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChainKey {
     pub index: u32,
@@ -117,6 +118,7 @@ impl Chain {
 
     /// Obtém a semente para `index`, avançando a cadeia se necessário e
     /// guardando chaves puladas; consome a pulada se já existir.
+    #[allow(dead_code)]
     fn take(&mut self, index: u32, future_limit: u32) -> Result<(u32, [u8; 32])> {
         if index < self.index {
             if let Some(pos) = self.skipped.iter().position(|k| k.index == index) {

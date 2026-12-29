@@ -42,8 +42,6 @@ pub const WA_CERT_PUB_KEY: [u8; 32] = [
     0xc4, 0xa2, 0x8b, 0x73, 0xe3, 0x69, 0x5c, 0x6c, 0xe1, 0xf7, 0xf9, 0x54, 0x5d, 0xa8, 0xee, 0x6b,
 ];
 
-const WA_CERT_ISSUER_SERIAL: i64 = 0;
-
 fn generate_iv(counter: u32) -> [u8; 12] {
     let mut iv = [0u8; 12];
     iv[8..].copy_from_slice(&counter.to_be_bytes());

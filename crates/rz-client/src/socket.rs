@@ -17,6 +17,7 @@ pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub async fn connect_ws() -> Result<WsStream> {
     // rustls exige um provedor criptográfico de processo; ring é o padrão.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut request = WS_URL
         .into_client_request()
@@ -78,6 +79,7 @@ impl FrameReader {
         frames
     }
 
+    #[allow(dead_code)]
     pub fn has_partial(&self) -> bool {
         !self.buffer.is_empty()
     }

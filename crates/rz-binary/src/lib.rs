@@ -13,10 +13,10 @@ mod tokens_generated;
 pub use decoder::Decoder;
 pub use encoder::Encoder;
 pub use error::{BinaryError, Result};
-pub use jid::Jid;
 pub use jid::{
-    SERVER_BOT, SERVER_BROADCAST, SERVER_GROUP, SERVER_HOSTED, SERVER_HOSTED_LID, SERVER_INTEROP,
-    SERVER_LEGACY_USER, SERVER_LID, SERVER_MESSENGER, SERVER_NEWSLETTER, SERVER_USER,
+    server_jid, status_broadcast_jid, Jid, SERVER_BOT, SERVER_BROADCAST, SERVER_GROUP,
+    SERVER_HOSTED, SERVER_HOSTED_LID, SERVER_INTEROP, SERVER_LEGACY_USER, SERVER_LID,
+    SERVER_MESSENGER, SERVER_NEWSLETTER, SERVER_USER,
 };
 pub use node::{Node, NodeContent, NodeValue};
 

@@ -72,7 +72,7 @@ fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
 /// MAC do conteúdo da mutação: HMAC-SHA512 truncado sobre
 /// operação+1 | keyID | dados | tamanho(keyID)+1 em 8 bytes big-endian.
 fn generate_content_mac(
-    operation_set: bool,
+    #[allow(dead_code)] operation_set: bool,
     data: &[u8],
     key_id: &[u8],
     key: &[u8; 32],
@@ -89,6 +89,7 @@ fn generate_content_mac(
 struct DecodedMutation {
     index: Vec<String>,
     value: wa::SyncActionValue,
+    #[allow(dead_code)]
     operation_set: bool,
 }
 

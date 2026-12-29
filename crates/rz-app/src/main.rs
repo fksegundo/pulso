@@ -85,9 +85,12 @@ fn now_ts() -> i64 {
 
 /// `tm` local do timestamp — localtime_r é thread-safe ao contrário de
 /// localtime, que compartilha buffer estático entre threads
+#[allow(unsafe_code)]
 fn local_tm(ts: i64) -> libc::tm {
     let t = ts as libc::time_t;
+    // SAFETY: libc::tm é POD e será totalmente preenchido por localtime_r.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: ponteiros válidos e thread-safe (localtime_r).
     unsafe { libc::localtime_r(&t, &mut tm) };
     tm
 }

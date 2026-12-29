@@ -4,7 +4,6 @@ use prost::Message;
 use rz_noise::{NoiseCiphers, NoiseHandshake, WA_CERT_PUB_KEY};
 use rz_proto::whatsapp as wa;
 use rz_store::Device;
-use sha2::Sha256;
 
 use crate::error::{ClientError, Result};
 
@@ -300,9 +299,6 @@ impl Handshake {
 /// Verifica a cadeia de certificados Noise do servidor: raiz WA → intermediário
 /// → folha, e a folha deve corresponder à chave estática decifrada.
 pub fn verify_server_cert(cert_bytes: &[u8], server_static: &[u8; 32]) -> Result<()> {
-    use hmac::{Hmac, Mac};
-    type HmacSha256 = Hmac<Sha256>;
-
     let chain = wa::CertChain::decode(cert_bytes).map_err(|_| ClientError::ProtoDecode)?;
     let intermediate = chain
         .intermediate

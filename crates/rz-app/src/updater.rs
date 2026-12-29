@@ -15,6 +15,7 @@ pub struct ReleaseInfo {
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub sha256_url: Option<String>,
+    #[allow(dead_code)]
     pub install_kind: InstallKind,
 }
 

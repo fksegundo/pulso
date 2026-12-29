@@ -218,6 +218,7 @@ img{background:#fff;padding:24px;border-radius:12px}</style></head>
     println!("(link: {data})");
 }
 
+#[allow(dead_code)]
 fn render_qr_terminal(data: &str) {
     use qrcode::QrCode;
     match QrCode::new(data) {
