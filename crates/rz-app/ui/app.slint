@@ -1000,6 +1000,8 @@ component MessageBubble inherits Rectangle {
     in property <bool> is-highlighted: false;
     callback message-action(string, string, string);
     callback play-media(string, string);
+    callback open-document(string, string);
+    callback save-document(string, string, string);
     callback toggle-select(string);
     callback open-contact(string, string);
 
@@ -1256,6 +1258,112 @@ component MessageBubble inherits Rectangle {
                             vertical-alignment: center;
                         }
                     }
+                    // Cartão interativo de documento (PDF, CSV, OFX, etc.)
+                    if msg.kind == "document": Rectangle {
+                        min-width: 248px;
+                        border-radius: 10px;
+                        background: #00000026;
+                        border-width: 1px;
+                        border-color: doc-open-ta.has-hover ? Theme.purple : Theme.border;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+                                Rectangle {
+                                    width: 38px;
+                                    height: 38px;
+                                    border-radius: 9px;
+                                    background: Theme.purple-dim;
+                                    Text {
+                                        text: "📄";
+                                        font-size: 18px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    doc-open-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-document(msg.msg-id, msg.media-path); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    horizontal-stretch: 1;
+                                    Rectangle {
+                                        background: transparent;
+                                        height: doc-title.preferred-height;
+                                        doc-title := Text {
+                                            width: parent.width;
+                                            text: msg.text != "" ? msg.text : "Documento";
+                                            color: Theme.fg;
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-document(msg.msg-id, msg.media-path); }
+                                        }
+                                    }
+                                    Text {
+                                        text: msg.media-path != "" ? "Clique para abrir" : "Clique para baixar";
+                                        color: Theme.fg-secondary;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.border;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    border-radius: 7px;
+                                    background: doc-btn-open.has-hover ? Theme.purple-dim : transparent;
+                                    doc-btn-open := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-document(msg.msg-id, msg.media-path); }
+                                    }
+                                    Text {
+                                        text: msg.media-path != "" ? "Abrir" : "Baixar";
+                                        color: Theme.fg;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Rectangle {
+                                    width: 1px;
+                                    background: Theme.border;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    border-radius: 7px;
+                                    background: doc-btn-save.has-hover ? Theme.purple-dim : transparent;
+                                    doc-btn-save := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.save-document(msg.msg-id, msg.media-path, msg.text); }
+                                    }
+                                    Text {
+                                        text: "⬇ Salvar";
+                                        color: Theme.cyan;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Cartão interativo de contato compartilhado
                     if msg.kind == "contact" && msg.contact-name != "": Rectangle {
                         min-width: 248px;
@@ -1315,7 +1423,7 @@ component MessageBubble inherits Rectangle {
                             }
                         }
                     }
-                    if msg.kind != "text" && msg.kind != "contact" && msg.text == "" && !msg.has-media && !(msg.media-path != "" && (msg.kind == "audio" || msg.kind == "ptt" || msg.kind == "video")): Text {
+                    if msg.kind != "text" && msg.kind != "contact" && msg.kind != "document" && msg.text == "" && !msg.has-media && !(msg.media-path != "" && (msg.kind == "audio" || msg.kind == "ptt" || msg.kind == "video")): Text {
                         text: msg.kind-label;
                         color: Theme.fg-secondary;
                         font-size: 12.5px;
@@ -1328,7 +1436,7 @@ component MessageBubble inherits Rectangle {
                         font-italic: true;
                         wrap: word-wrap;
                     }
-                    if msg.text != "" && !root.has-audio-player && msg.kind != "revoked" && !(msg.kind == "contact" && msg.contact-name != ""): TextInput {
+                    if msg.text != "" && !root.has-audio-player && msg.kind != "revoked" && msg.kind != "document" && !(msg.kind == "contact" && msg.contact-name != ""): TextInput {
                         text: msg.text;
                         read-only: true;
                         single-line: false;
@@ -1537,6 +1645,14 @@ component MessageBubble inherits Rectangle {
                         popup.close();
                     }
                 }
+                if (msg.kind == "document" || msg.media-path != "") && msg.kind != "revoked": MenuItem {
+                    label: "Salvar arquivo…";
+                    activated => {
+                        root.more-reactions = false;
+                        root.save-document(msg.msg-id, msg.media-path, msg.text);
+                        popup.close();
+                    }
+                }
                 if msg.text != "" && msg.kind != "revoked": MenuItem {
                     label: I18n.act-copy;
                     activated => {
@@ -1725,6 +1841,8 @@ export component AppWindow inherits Window {
     callback send-message(string);
     callback message-action(string, string, string);
     callback play-media(string, string);
+    callback open-document(string, string);
+    callback save-document(string, string, string);
     callback clear-reply();
     callback composing();
     callback attach-typed(string); // "image" | "audio" | "video" | "document"
@@ -3876,6 +3994,8 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                             play-media(id, path) => { root.play-media(id, path); }
+                                            open-document(id, path) => { root.open-document(id, path); }
+                                            save-document(id, path, name) => { root.save-document(id, path, name); }
                                             toggle-select(id) => { root.toggle-forward-select(id); }
                                             open-contact(phone, name) => { root.open-contact-chat(phone, name); }
                                         }

@@ -928,6 +928,126 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
+    // 📄 abrir documento (ou baixar sob demanda se ainda não estiver em disco)
+    let rt_doc_open = rt_handle.clone();
+    let client_doc_open = client.clone();
+    let store_doc_open = Arc::clone(&store);
+    let notice_doc_open = notice_tx.clone();
+    let cc_doc_open = Arc::clone(&current_chat);
+    let weak_doc_open = weak.clone();
+    app.on_open_document(move |msg_id, path| {
+        let path_str = path.to_string();
+        if !path_str.is_empty() && std::path::Path::new(&path_str).exists() {
+            let _ = std::process::Command::new("xdg-open")
+                .arg("--")
+                .arg(&path_str)
+                .spawn();
+            return;
+        }
+        let msg_id = msg_id.to_string();
+        let client = client_doc_open.clone();
+        let store = Arc::clone(&store_doc_open);
+        let notice = notice_doc_open.clone();
+        let cc = Arc::clone(&cc_doc_open);
+        let weak = weak_doc_open.clone();
+        let _ = notice.send("Baixando arquivo…".into());
+        rt_doc_open.spawn(async move {
+            match ensure_local_media(&client, &store, &msg_id, &path_str).await {
+                Ok(local_path) => {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg("--")
+                        .arg(&local_path)
+                        .spawn();
+                    let cur = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let store_ui = Arc::clone(&store);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak.upgrade() {
+                            if !cur.is_empty() {
+                                load_messages_into(&app, &store_ui, &cur);
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("abrir documento {msg_id}: {e}");
+                    let _ = notice.send(format!("Falha ao baixar arquivo: {e}"));
+                }
+            }
+        });
+    });
+
+    // ⬇ salvar documento/mídia em disco via diálogo nativo
+    let rt_doc_save = rt_handle.clone();
+    let client_doc_save = client.clone();
+    let store_doc_save = Arc::clone(&store);
+    let notice_doc_save = notice_tx.clone();
+    let cc_doc_save = Arc::clone(&current_chat);
+    let weak_doc_save = weak.clone();
+    app.on_save_document(move |msg_id, path, suggested_name| {
+        let msg_id = msg_id.to_string();
+        let path_str = path.to_string();
+        let suggested = suggested_name.to_string();
+        let client = client_doc_save.clone();
+        let store = Arc::clone(&store_doc_save);
+        let notice = notice_doc_save.clone();
+        let cc = Arc::clone(&cc_doc_save);
+        let weak = weak_doc_save.clone();
+        rt_doc_save.spawn(async move {
+            let need_download = path_str.is_empty() || !std::path::Path::new(&path_str).exists();
+            if need_download {
+                let _ = notice.send("Baixando arquivo…".into());
+            }
+            let local_path = match ensure_local_media(&client, &store, &msg_id, &path_str).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("baixar documento {msg_id}: {e}");
+                    let _ = notice.send(format!("Falha ao baixar arquivo: {e}"));
+                    return;
+                }
+            };
+            if need_download {
+                let cur = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let store_ui = Arc::clone(&store);
+                let weak_ui = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_ui.upgrade() {
+                        if !cur.is_empty() {
+                            load_messages_into(&app, &store_ui, &cur);
+                        }
+                    }
+                });
+            }
+            let file_name = suggest_document_filename(&suggested, &local_path);
+            let saved = tokio::task::spawn_blocking(move || {
+                let Some(dest) = rfd::FileDialog::new()
+                    .set_title("Salvar arquivo")
+                    .set_file_name(&file_name)
+                    .save_file()
+                else {
+                    return Ok(None);
+                };
+                std::fs::copy(&local_path, &dest)
+                    .map(|_| Some(dest))
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            match saved {
+                Ok(Ok(Some(dest))) => {
+                    let fname = dest
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("arquivo");
+                    let _ = notice.send(format!("Salvo: {fname}"));
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    let _ = notice.send(format!("Erro ao salvar: {e}"));
+                }
+                Err(_) => {}
+            }
+        });
+    });
+
     // gravação de mensagem de voz (PTT) pelo microfone
     let recorder: Arc<std::sync::Mutex<Option<media_io::AudioRecorder>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -3312,9 +3432,101 @@ fn sync_selected_flags(app: &AppWindow, selected_ids: &[String]) {
     }
 }
 
+/// Garante que o arquivo de mídia/documento exista localmente; se `current_path`
+/// estiver vazio ou não existir em disco, baixa sob demanda a partir do `raw`
+/// armazenado no SQLite e atualiza `media_path`.
+async fn ensure_local_media(
+    client: &Client,
+    store: &Store,
+    msg_id: &str,
+    current_path: &str,
+) -> Result<String, String> {
+    if !current_path.is_empty() && std::path::Path::new(current_path).exists() {
+        return Ok(current_path.to_string());
+    }
+    let stored = store
+        .message_by_id(msg_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "mensagem não encontrada".to_string())?;
+    if let Some(p) = stored.media_path.as_deref() {
+        if !p.is_empty() && std::path::Path::new(p).exists() {
+            return Ok(p.to_string());
+        }
+    }
+    let raw = stored
+        .raw
+        .ok_or_else(|| "arquivo indisponível para download".to_string())?;
+    let downloaded = rz_client::debug_download_media(client, &raw, msg_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = store.message_set_media_path(msg_id, &downloaded);
+    Ok(downloaded)
+}
+
+/// Gera um nome de arquivo limpo para o diálogo "Salvar arquivo", preservando
+/// a extensão do nome original ou do arquivo baixado em disco.
+fn suggest_document_filename(suggested: &str, local_path: &str) -> String {
+    let raw = suggested
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .replace(['/', '\\', '\0'], "_");
+    let disk_ext = std::path::Path::new(local_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if raw.is_empty() {
+        return std::path::Path::new(local_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("documento")
+            .to_string();
+    }
+    if std::path::Path::new(&raw).extension().is_some() {
+        return raw;
+    }
+    // WhatsApp às vezes guarda "Bb pdf" / "Bb csv" / "Bb ofx" sem o ponto no título
+    if let Some((stem, tail)) = raw.rsplit_once(' ') {
+        let lower = tail.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "pdf" | "csv" | "ofx" | "txt" | "docx" | "xlsx" | "pptx" | "zip" | "json" | "xml"
+        ) && !stem.trim().is_empty()
+        {
+            return format!("{}.{lower}", stem.trim());
+        }
+    }
+    if !disk_ext.is_empty() && disk_ext != "bin" {
+        format!("{raw}.{disk_ext}")
+    } else {
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sugere_nome_de_documento_com_extensao() {
+        assert_eq!(
+            suggest_document_filename("Caixa pdf", "/tmp/abc.pdf"),
+            "Caixa.pdf"
+        );
+        assert_eq!(
+            suggest_document_filename("Bb ofx", "/tmp/abc.bin"),
+            "Bb.ofx"
+        );
+        assert_eq!(
+            suggest_document_filename("relatorio.csv", "/tmp/abc.csv"),
+            "relatorio.csv"
+        );
+        assert_eq!(
+            suggest_document_filename("fatura", "/tmp/abc.pdf"),
+            "fatura.pdf"
+        );
+    }
 
     #[test]
     fn mesmo_dia_local() {
