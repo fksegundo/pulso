@@ -209,6 +209,21 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
         .filter(|c| c.tag == "enc")
         .collect();
     if enc_children.is_empty() {
+        // Canais do WhatsApp (@newsletter) chegam em <plaintext> sem criptografia E2E
+        if meta.chat.server == "newsletter" {
+            if let Some(pt) = node.get_child("plaintext").and_then(Node::content_bytes) {
+                if let Err(e) = ingest_newsletter_message(
+                    client,
+                    &meta.chat.to_string(),
+                    &meta.id,
+                    meta.timestamp,
+                    pt,
+                    true,
+                ) {
+                    tracing::debug!("falha ao ingerir mensagem de canal {}: {e}", meta.id);
+                }
+            }
+        }
         // mensagem/status sem conteúdo cifrado (unavailable, revogação, etc.):
         // sempre enviar ack para não travar a fila offline do servidor
         tracing::debug!(
@@ -367,6 +382,83 @@ async fn send_message_ack(client: &Client, node: &Node, meta: &MessageMeta) {
         }
     }
     let _ = client.send_node(&ack).await;
+}
+
+/// Ingere uma mensagem de canal do `WhatsApp` (`@newsletter`), recebida em
+/// `<plaintext>` (ao vivo ou via histórico `GetNewsletterMessages`).
+pub(crate) fn ingest_newsletter_message(
+    client: &Client,
+    chat_jid: &str,
+    msg_id: &str,
+    ts: u64,
+    plaintext: &[u8],
+    emit_event: bool,
+) -> Result<bool> {
+    let msg = wa::Message::decode(plaintext)
+        .or_else(|_| {
+            unpad_message(plaintext, 2)
+                .ok()
+                .and_then(|u| wa::Message::decode(u.as_slice()).ok())
+                .ok_or(ClientError::ProtoDecode)
+        })
+        .map_err(|_| ClientError::ProtoDecode)?;
+    let text = extract_text(&msg);
+    let content_type = detect_content_type(&msg);
+    let media = extract_media_info(&msg);
+    if text.is_none() && media.is_none() && matches!(content_type.as_str(), "other" | "text") {
+        return Ok(false);
+    }
+    let raw_bytes = msg.encode_to_vec();
+    let (quoted_id, quoted_body) = extract_quote(&msg);
+    let stored = rz_store::StoredMessage {
+        chat_jid: chat_jid.to_string(),
+        msg_id: msg_id.to_string(),
+        sender: chat_jid.to_string(),
+        ts: ts as i64,
+        from_me: false,
+        kind: content_type.clone(),
+        body: text.clone(),
+        raw: Some(raw_bytes),
+        media_path: None,
+        status: String::new(),
+        quoted_id,
+        quoted_body,
+        reactions: None,
+    };
+    let _ = client.store().insert_message(&stored);
+    let _ = client.store().upsert_chat(chat_jid, None, ts as i64);
+
+    if client.auto_download_media() {
+        if let Some(info) = media {
+            let client2 = client.clone();
+            let id_owned = msg_id.to_string();
+            let chat_owned = chat_jid.to_string();
+            tokio::spawn(async move {
+                if let Ok(path) = download_message_media(&client2, &info, &id_owned).await {
+                    let _ = client2.store().message_set_media_path(&id_owned, &path);
+                    client2.emit(Event::MediaReady {
+                        chat: chat_owned,
+                        id: id_owned,
+                        path,
+                    });
+                }
+            });
+        }
+    }
+
+    if emit_event {
+        client.emit(Event::Message(Box::new(IncomingMessage {
+            chat: chat_jid.to_string(),
+            sender: chat_jid.to_string(),
+            id: msg_id.to_string(),
+            timestamp: ts,
+            from_me: false,
+            text,
+            content_type,
+            raw: msg,
+        })));
+    }
+    Ok(true)
 }
 
 /// Descriptografa o conteúdo e despacha conforme o tipo de mensagem.
