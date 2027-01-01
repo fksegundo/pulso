@@ -328,7 +328,9 @@ fn load_chats_one(
     let mut total_unread = 0i32;
     let mut has_more = false;
     let needle = filter.trim().to_lowercase();
-    let max_items = if needle.is_empty() {
+    let max_items = if chat_filter == 1 {
+        usize::MAX
+    } else if needle.is_empty() {
         CHAT_PAGE_LIMIT
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(80)
@@ -341,10 +343,10 @@ fn load_chats_one(
             if jid == "status@broadcast" {
                 continue;
             }
-            if needle.is_empty() && last_ts == 0 {
+            if needle.is_empty() && chat_filter != 1 && last_ts == 0 {
                 continue;
             }
-            if last_ts > 0 {
+            if unread > 0 {
                 total_unread = total_unread.saturating_add(unread as i32);
             }
             if chat_filter == 1 && unread == 0 {
@@ -451,8 +453,8 @@ fn load_chats(
             // soma não lidas globais mesmo quando outra aba está ativa, para
             // que o badge "Todas" nunca fique menor que a soma das contas
             if let Ok(chats) = store.chats() {
-                for (jid, _, last_ts, unread) in chats {
-                    if jid != "status@broadcast" && last_ts > 0 {
+                for (jid, _, _last_ts, unread) in chats {
+                    if jid != "status@broadcast" && unread > 0 {
                         total_unread = total_unread.saturating_add(unread as i32);
                     }
                 }
@@ -476,7 +478,7 @@ fn load_chats(
         has_more |= acc_more;
     }
     out.sort_by_key(|c| -c.ts);
-    if out.len() > page_limit {
+    if chat_filter != 1 && out.len() > page_limit {
         out.truncate(page_limit);
         has_more = true;
     }
@@ -1661,11 +1663,39 @@ fn main() -> anyhow::Result<()> {
     let media_player = Arc::new(std::sync::Mutex::new(media_io::MediaPlayer::default()));
     let mp_play = Arc::clone(&media_player);
     let weak_play = weak.clone();
+    // player inline de vídeo compartilhado entre Status e modal de vídeos no chat
+    let story_video = video_player::VideoPlayer::new();
+
+    let sv_chat_play = story_video.clone();
     app.on_play_media(move |msg_id, path| {
+        let path_str = path.to_string();
+        let is_video_file = std::path::Path::new(&path_str)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("mp4")
+                    || ext.eq_ignore_ascii_case("mov")
+                    || ext.eq_ignore_ascii_case("mkv")
+                    || ext.eq_ignore_ascii_case("webm")
+            });
+        if is_video_file && std::path::Path::new(&path_str).exists() {
+            // para qualquer áudio em reprodução e abre o vídeo inline no app
+            mp_play
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stop();
+            if let Some(app) = weak_play.upgrade() {
+                app.set_playing_msg_id(SharedString::from(""));
+                app.set_playing_progress(0.0);
+                app.set_playing_time(SharedString::from(""));
+            }
+            sv_chat_play.play_modal(weak_play.clone(), path_str, 0.0, false);
+            return;
+        }
         let now_playing = mp_play
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .toggle(msg_id.as_str(), path.as_str());
+            .toggle(msg_id.as_str(), path_str.as_str());
         if let Some(app) = weak_play.upgrade() {
             app.set_playing_msg_id(SharedString::from(now_playing.as_str()));
             if now_playing.is_empty() {
@@ -1673,6 +1703,27 @@ fn main() -> anyhow::Result<()> {
                 app.set_playing_time(SharedString::from(""));
             }
         }
+    });
+
+    let sv_vm_close = story_video.clone();
+    let weak_vm_close = weak.clone();
+    app.on_video_modal_close(move || {
+        sv_vm_close.stop(Some(&weak_vm_close));
+    });
+    let sv_vm_mute = story_video.clone();
+    let weak_vm_mute = weak.clone();
+    app.on_video_modal_toggle_mute(move || {
+        sv_vm_mute.toggle_mute(weak_vm_mute.clone());
+    });
+    let sv_vm_pause = story_video.clone();
+    let weak_vm_pause = weak.clone();
+    app.on_video_modal_toggle_pause(move || {
+        sv_vm_pause.toggle_pause(weak_vm_pause.clone());
+    });
+    let sv_vm_seek = story_video.clone();
+    let weak_vm_seek = weak.clone();
+    app.on_video_modal_seek(move |frac| {
+        sv_vm_seek.seek(weak_vm_seek.clone(), frac);
     });
 
     // 📄 abrir documento (ou baixar sob demanda se ainda não estiver em disco)
@@ -2550,8 +2601,6 @@ fn main() -> anyhow::Result<()> {
     });
 
     // stories / status do whatsapp (status@broadcast) + player inline de vídeo
-    let story_video = video_player::VideoPlayer::new();
-
     let acc_st = Arc::clone(&accounts);
     let weak_stories = weak.clone();
     let rt_st = rt_handle.clone();
@@ -5212,7 +5261,7 @@ async fn download_missing_tg_media(
         }
         if !matches!(
             m.kind.as_str(),
-            "image" | "video" | "gif" | "audio" | "ptt" | "sticker"
+            "image" | "video" | "gif" | "audio" | "ptt" | "sticker" | "media"
         ) {
             continue;
         }
@@ -6055,7 +6104,7 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
             .map_or(0, |chats| {
                 chats
                     .iter()
-                    .filter(|(jid, _, last_ts, _)| jid != "status@broadcast" && *last_ts > 0)
+                    .filter(|(jid, _, _, u)| jid != "status@broadcast" && *u > 0)
                     .map(|(_, _, _, u)| *u as i32)
                     .fold(0i32, i32::saturating_add)
             });
@@ -6401,6 +6450,25 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             }
         } else if m.kind == "image" {
             m.media_path.clone()
+        } else if m.kind == "media" {
+            m.media_path.as_deref().and_then(|p| {
+                let ext = std::path::Path::new(p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                if ext.eq_ignore_ascii_case("jpg")
+                    || ext.eq_ignore_ascii_case("jpeg")
+                    || ext.eq_ignore_ascii_case("png")
+                    || ext.eq_ignore_ascii_case("gif")
+                {
+                    Some(p.to_string())
+                } else if ext.eq_ignore_ascii_case("webp") {
+                    let png = std::path::Path::new(p).with_extension("png");
+                    png.exists().then(|| png.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };

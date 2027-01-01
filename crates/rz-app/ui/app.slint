@@ -1982,6 +1982,13 @@ export component AppWindow inherits Window {
     in-out property <bool> story-video-paused: false;
     in-out property <float> story-video-progress: 0.0;
     in-out property <string> story-video-time: "";
+    // Player de vídeo inline modal (para vídeos no chat)
+    in-out property <bool> video-modal-open: false;
+    in-out property <image> video-modal-frame;
+    in-out property <bool> video-modal-muted: false;
+    in-out property <bool> video-modal-paused: false;
+    in-out property <float> video-modal-progress: 0.0;
+    in-out property <string> video-modal-time: "";
 
     // Paginação / infinite-scroll da lista de conversas e do histórico da conversa
     in-out property <bool> chat-has-more: false;
@@ -2135,6 +2142,10 @@ export component AppWindow inherits Window {
     callback story-video-toggle-pause();
     callback story-video-seek(float);
     callback story-video-stop();
+    callback video-modal-close();
+    callback video-modal-toggle-mute();
+    callback video-modal-toggle-pause();
+    callback video-modal-seek(float);
 
     property <length> message-font-size:
         cfg-font-size-level == 0 ? 13px :
@@ -8053,6 +8064,144 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Player modal inline de vídeo no chat (sem player externo)
+            if root.video-modal-open: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #000000de;
+                TouchArea {
+                    clicked => { root.video-modal-close(); }
+                }
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: min(parent.width - 80px, 780px);
+                    height: min(parent.height - 80px, 600px);
+                    border-radius: 14px;
+                    background: Theme.rail;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    Image {
+                        source: root.video-modal-frame;
+                        width: 100%;
+                        height: 100%;
+                        image-fit: contain;
+                    }
+                    TouchArea {
+                        y: 0px;
+                        width: 100%;
+                        height: parent.height - 52px;
+                        mouse-cursor: pointer;
+                        clicked => { root.video-modal-toggle-pause(); }
+                        if root.video-modal-paused: Rectangle {
+                            width: 64px;
+                            height: 64px;
+                            border-radius: 32px;
+                            background: #00000099;
+                            border-width: 2px;
+                            border-color: #ffffffcc;
+                            Text {
+                                text: "▶";
+                                color: #ffffff;
+                                font-size: 26px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        x: 12px;
+                        y: parent.height - 44px;
+                        width: parent.width - 24px;
+                        height: 34px;
+                        border-radius: 10px;
+                        background: #000000aa;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            alignment: center;
+                            Rectangle {
+                                width: 28px;
+                                height: 24px;
+                                y: 5px;
+                                border-radius: 6px;
+                                background: vm-mute.has-hover ? #ffffff26 : transparent;
+                                vm-mute := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.video-modal-toggle-mute(); }
+                                }
+                                Text {
+                                    text: root.video-modal-muted ? "🔇" : "🔊";
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 24px;
+                                y: 5px;
+                                background: transparent;
+                                vm-seek := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        if (self.width > 0px) {
+                                            root.video-modal-seek(self.mouse-x / self.width);
+                                        }
+                                    }
+                                }
+                                Rectangle {
+                                    y: 9px;
+                                    width: 100%;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #ffffff33;
+                                    Rectangle {
+                                        x: 0px;
+                                        width: parent.width * clamp(root.video-modal-progress, 0.0, 1.0);
+                                        height: 100%;
+                                        border-radius: 3px;
+                                        background: Theme.purple;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: root.video-modal-time;
+                                color: #ffffffdd;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    x: parent.width - 52px;
+                    y: 16px;
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 18px;
+                    background: vm-close.has-hover ? Theme.elevated : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    vm-close := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.video-modal-close(); }
+                    }
+                    Text {
+                        text: "✕";
+                        color: Theme.fg;
+                        font-size: 15px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }

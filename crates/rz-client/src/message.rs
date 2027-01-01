@@ -127,11 +127,13 @@ fn parse_meta(client: &Client, node: &Node) -> Result<MessageMeta> {
         .jid
         .as_deref()
         .and_then(|j| j.split('@').next())
+        .and_then(|u| u.split(':').next())
         .unwrap_or_default();
     let own_lid_user = device
         .lid
         .as_deref()
         .and_then(|j| j.split('@').next())
+        .and_then(|u| u.split(':').next())
         .unwrap_or_default();
     let from_user = from.user.clone();
     let sender_user = sender.user.clone();

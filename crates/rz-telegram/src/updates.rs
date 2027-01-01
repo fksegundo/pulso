@@ -225,7 +225,7 @@ fn process_short_message(client: &TgClient, obj: &Object) {
         text: obj.get_str("message").map(str::to_string),
         has_media: false,
     };
-    persist_message_event(client, &event);
+    persist_message_event(client, &event, "text");
     client.emit(TgEvent::Message(event));
 }
 
@@ -253,6 +253,8 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
         return;
     }
     let from = msg.get_object("from_id").map(peer_key_of);
+    let media_obj = msg.get("media").and_then(Value::as_object);
+    let media_kind = classify_tg_media(media_obj);
     let event = TgMessageEvent {
         chat,
         msg_id: msg.get_i32("id").unwrap_or(0),
@@ -260,11 +262,9 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
         ts: msg.get_i64("date").unwrap_or(0),
         from_me: msg.bool_field("out"),
         text: msg.get_str("message").map(str::to_string),
-        has_media: msg
-            .get("media")
-            .is_some_and(|m| m.as_object().is_some_and(|o| o.name != "messageMediaEmpty")),
+        has_media: media_kind != "text",
     };
-    if let Some(Value::Object(media)) = msg.get("media") {
+    if let Some(media) = media_obj {
         crate::media::capture_media_meta(client, &event.chat, event.msg_id, media);
     }
     if edited {
@@ -276,7 +276,7 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
             );
         }
     } else {
-        persist_message_event(client, &event);
+        persist_message_event(client, &event, media_kind);
     }
     client.emit(TgEvent::Message(event));
 }
@@ -295,14 +295,42 @@ pub fn peer_key_of(peer: &Object) -> String {
     .unwrap_or_default()
 }
 
-fn persist_message_event(client: &TgClient, event: &TgMessageEvent) {
+fn classify_tg_media(media: Option<&Object>) -> &'static str {
+    let Some(m) = media else {
+        return "text";
+    };
+    match m.name.as_str() {
+        "messageMediaEmpty" | "messageMediaWebPage" => "text",
+        "messageMediaPhoto" => "image",
+        "messageMediaDocument" => {
+            let mime = m
+                .get_object("document")
+                .and_then(|d| d.get_str("mime_type"))
+                .unwrap_or("");
+            if mime == "image/webp" || mime == "application/x-tgsticker" {
+                "sticker"
+            } else if mime.starts_with("image/") {
+                "image"
+            } else if mime.starts_with("video/") {
+                "video"
+            } else if mime.starts_with("audio/") {
+                "audio"
+            } else {
+                "document"
+            }
+        }
+        _ => "media",
+    }
+}
+
+fn persist_message_event(client: &TgClient, event: &TgMessageEvent, kind: &str) {
     let stored = StoredMessage {
         chat_jid: event.chat.clone(),
         msg_id: event.msg_id.to_string(),
         sender: event.sender.clone(),
         ts: event.ts,
         from_me: event.from_me,
-        kind: if event.has_media { "media" } else { "text" }.to_string(),
+        kind: kind.to_string(),
         body: event.text.clone(),
         raw: None,
         media_path: None,

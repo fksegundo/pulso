@@ -1,4 +1,4 @@
-//! Player de vídeo inline para Status (e pré-visualizações) usando `ffprobe`,
+//! Player de vídeo inline para Status e vídeos no chat usando `ffprobe`,
 //! `ffmpeg` (decodificação de frames RGBA em pipe) e `ffplay` (áudio
 //! sincronizado). Degrada graciosamente se `ffmpeg`/`ffprobe` não estiverem
 //! instalados.
@@ -14,10 +14,19 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer, SharedString, Weak};
 use crate::AppWindow;
 
 const TARGET_FPS: f64 = 20.0;
-const MAX_W: u32 = 440;
-const MAX_H: u32 = 520;
+const STORY_MAX_W: u32 = 440;
+const STORY_MAX_H: u32 = 520;
+const MODAL_MAX_W: u32 = 720;
+const MODAL_MAX_H: u32 = 540;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VideoTarget {
+    Story,
+    Modal,
+}
 
 struct ActivePlayback {
+    target: VideoTarget,
     cancel: Arc<AtomicBool>,
     video_child: Arc<Mutex<Option<Child>>>,
     audio_child: Arc<Mutex<Option<Child>>>,
@@ -44,6 +53,7 @@ impl VideoPlayer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let target = prev.as_ref().map(|p| p.target);
         if let Some(p) = prev {
             p.cancel.store(true, Ordering::SeqCst);
             kill_child(&p.video_child);
@@ -52,16 +62,39 @@ impl VideoPlayer {
         if let Some(w) = weak.cloned() {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = w.upgrade() {
-                    app.set_story_video_active(false);
-                    app.set_story_video_paused(false);
-                    app.set_story_video_progress(0.0);
-                    app.set_story_video_time(SharedString::from(""));
+                    if target != Some(VideoTarget::Modal) {
+                        app.set_story_video_active(false);
+                        app.set_story_video_paused(false);
+                        app.set_story_video_progress(0.0);
+                        app.set_story_video_time(SharedString::from(""));
+                    }
+                    if target != Some(VideoTarget::Story) {
+                        app.set_video_modal_open(false);
+                        app.set_video_modal_paused(false);
+                        app.set_video_modal_progress(0.0);
+                        app.set_video_modal_time(SharedString::from(""));
+                    }
                 }
             });
         }
     }
 
     pub fn play(&self, weak: Weak<AppWindow>, path: String, start_secs: f64, muted: bool) {
+        self.play_in(VideoTarget::Story, weak, path, start_secs, muted);
+    }
+
+    pub fn play_modal(&self, weak: Weak<AppWindow>, path: String, start_secs: f64, muted: bool) {
+        self.play_in(VideoTarget::Modal, weak, path, start_secs, muted);
+    }
+
+    fn play_in(
+        &self,
+        target: VideoTarget,
+        weak: Weak<AppWindow>,
+        path: String,
+        start_secs: f64,
+        muted: bool,
+    ) {
         self.stop(None);
         if path.is_empty() || !std::path::Path::new(&path).exists() {
             return;
@@ -69,7 +102,11 @@ impl VideoPlayer {
         let Some((src_w, src_h, duration)) = probe_video(&path) else {
             return;
         };
-        let (w, h) = fit_even_dimensions(src_w, src_h, MAX_W, MAX_H);
+        let (max_w, max_h) = match target {
+            VideoTarget::Story => (STORY_MAX_W, STORY_MAX_H),
+            VideoTarget::Modal => (MODAL_MAX_W, MODAL_MAX_H),
+        };
+        let (w, h) = fit_even_dimensions(src_w, src_h, max_w, max_h);
         let start = start_secs.clamp(0.0, (duration - 0.1).max(0.0));
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -83,6 +120,7 @@ impl VideoPlayer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *guard = Some(ActivePlayback {
+                target,
                 cancel: Arc::clone(&cancel),
                 video_child: Arc::clone(&video_child),
                 audio_child: Arc::clone(&audio_child),
@@ -104,13 +142,23 @@ impl VideoPlayer {
         };
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak_ui.upgrade() {
-                app.set_story_video_active(true);
-                app.set_story_video_muted(muted);
-                app.set_story_video_paused(false);
-                app.set_story_video_progress(init_prog);
-                app.set_story_video_time(SharedString::from(format!(
-                    "{start_label} / {dur_label}"
-                )));
+                let time_s = SharedString::from(format!("{start_label} / {dur_label}"));
+                match target {
+                    VideoTarget::Story => {
+                        app.set_story_video_active(true);
+                        app.set_story_video_muted(muted);
+                        app.set_story_video_paused(false);
+                        app.set_story_video_progress(init_prog);
+                        app.set_story_video_time(time_s);
+                    }
+                    VideoTarget::Modal => {
+                        app.set_video_modal_open(true);
+                        app.set_video_modal_muted(muted);
+                        app.set_video_modal_paused(false);
+                        app.set_video_modal_progress(init_prog);
+                        app.set_video_modal_time(time_s);
+                    }
+                }
             }
         });
 
@@ -199,9 +247,19 @@ impl VideoPlayer {
                     if let Some(app) = weak_frame.upgrade() {
                         let px =
                             SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&frame_copy, w, h);
-                        app.set_story_video_frame(Image::from_rgba8(px));
-                        app.set_story_video_progress(progress);
-                        app.set_story_video_time(SharedString::from(time_str));
+                        let img = Image::from_rgba8(px);
+                        match target {
+                            VideoTarget::Story => {
+                                app.set_story_video_frame(img);
+                                app.set_story_video_progress(progress);
+                                app.set_story_video_time(SharedString::from(time_str));
+                            }
+                            VideoTarget::Modal => {
+                                app.set_video_modal_frame(img);
+                                app.set_video_modal_progress(progress);
+                                app.set_video_modal_time(SharedString::from(time_str));
+                            }
+                        }
                     }
                 });
 
@@ -216,9 +274,8 @@ impl VideoPlayer {
             kill_child(&video_child);
             kill_child(&audio_child);
 
-            // se terminou naturalmente (sem cancelamento), reinicia em loop
             if !cancel.load(Ordering::Relaxed) {
-                player_clone.play(weak, path, 0.0, muted);
+                player_clone.play_in(target, weak, path, 0.0, muted);
             }
         });
     }
@@ -232,31 +289,40 @@ impl VideoPlayer {
             let Some(p) = guard.as_mut() else {
                 return;
             };
+            let target = p.target;
             p.muted = !p.muted;
             if p.muted {
                 kill_child(&p.audio_child);
                 let w = weak;
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = w.upgrade() {
-                        app.set_story_video_muted(true);
+                        match target {
+                            VideoTarget::Story => app.set_story_video_muted(true),
+                            VideoTarget::Modal => app.set_video_modal_muted(true),
+                        }
                     }
                 });
                 return;
             }
             (
+                target,
                 p.path.clone(),
                 p.pos_ms.load(Ordering::Relaxed) as f64 / 1000.0,
                 p.paused,
             )
         };
-        if info.2 {
+        if info.3 {
+            let target = info.0;
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
-                    app.set_story_video_muted(false);
+                    match target {
+                        VideoTarget::Story => app.set_story_video_muted(false),
+                        VideoTarget::Modal => app.set_video_modal_muted(false),
+                    }
                 }
             });
         } else {
-            self.play(weak, info.0, info.1, false);
+            self.play_in(info.0, weak, info.1, info.2, false);
         }
     }
 
@@ -269,8 +335,10 @@ impl VideoPlayer {
             let Some(p) = guard.as_mut() else {
                 return;
             };
+            let target = p.target;
             if p.paused {
-                Some((
+                Ok((
+                    target,
                     p.path.clone(),
                     p.pos_ms.load(Ordering::Relaxed) as f64 / 1000.0,
                     p.muted,
@@ -280,17 +348,21 @@ impl VideoPlayer {
                 p.cancel.store(true, Ordering::SeqCst);
                 kill_child(&p.video_child);
                 kill_child(&p.audio_child);
-                None
+                Err(target)
             }
         };
-        if let Some((path, pos, muted)) = action {
-            self.play(weak, path, pos, muted);
-        } else {
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    app.set_story_video_paused(true);
-                }
-            });
+        match action {
+            Ok((target, path, pos, muted)) => self.play_in(target, weak, path, pos, muted),
+            Err(target) => {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        match target {
+                            VideoTarget::Story => app.set_story_video_paused(true),
+                            VideoTarget::Modal => app.set_video_modal_paused(true),
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -304,12 +376,13 @@ impl VideoPlayer {
                 return;
             };
             (
+                p.target,
                 p.path.clone(),
                 p.duration_secs * f64::from(fraction.clamp(0.0, 1.0)),
                 p.muted,
             )
         };
-        self.play(weak, info.0, info.1, info.2);
+        self.play_in(info.0, weak, info.1, info.2, info.3);
     }
 }
 
