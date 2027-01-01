@@ -280,6 +280,56 @@ export struct StickerItem {
     img: image,
 }
 
+export struct ProfileMediaItem {
+    thumb: image,
+    path: string,
+    caption: string,
+    kind: string,
+}
+
+export struct GalleryMediaItem {
+    msg-id: string,
+    kind: string,
+    caption: string,
+    date-label: string,
+    path: string,
+    thumb: image,
+    has-thumb: bool,
+}
+
+export struct SlashCmdItem {
+    command: string,
+    template: string,
+    description: string,
+    badge: string,
+}
+
+export struct ScheduledMsgItem {
+    id: int,
+    chat-name: string,
+    body: string,
+    send-at-label: string,
+    status: string,
+}
+
+export struct ScheduledJobItem {
+    id: int,
+    name: string,
+    schedule: string,
+    prompt: string,
+    read-label: string,
+    write-label: string,
+    next-run-label: string,
+    last-status: string,
+    enabled: bool,
+}
+
+export struct AiTargetChatItem {
+    account: string,
+    jid: string,
+    name: string,
+}
+
 export struct StoryAuthor {
     jid: string,
     name: string,
@@ -2165,7 +2215,7 @@ export component AppWindow inherits Window {
     in-out property <string> profile-phone: "";
     in-out property <int> profile-msg-count: 0;
     in-out property <int> profile-media-count: 0;
-    in-out property <[image]> profile-media: [];
+    in-out property <[ProfileMediaItem]> profile-media: [];
     in-out property <[string]> group-members: [];
     in-out property <string> group-members-preview: "";
     in-out property <string> group-edit-name: "";
@@ -2234,6 +2284,7 @@ export component AppWindow inherits Window {
     // Configurações parametrizáveis
     in-out property <bool> cfg-notifications-enabled: true;
     in-out property <bool> cfg-notifications-preview: true;
+    in-out property <bool> cfg-notify-status: false;
     in-out property <bool> cfg-show-delivery-status: true;
     in-out property <bool> cfg-send-read-receipts: true;
     in-out property <bool> cfg-send-typing-indicator: true;
@@ -2248,8 +2299,58 @@ export component AppWindow inherits Window {
     in-out property <string> cfg-stt-api-key: "";
     in-out property <string> cfg-stt-api-model: "whisper-large-v3-turbo";
     in-out property <string> cfg-stt-language: "pt";
+    in-out property <string> cfg-stt-hybrid-order: "telegram,api,local";
+    in-out property <string> cfg-ai-default-provider: "openrouter";
+    in-out property <string> cfg-ai-default-model: "openrouter/free";
+    in-out property <string> cfg-ai-image-model: "";
+    in-out property <string> cfg-ai-openrouter-key: "";
+    in-out property <string> cfg-ai-gemini-key: "";
+    in-out property <string> cfg-ai-openai-key: "";
+    in-out property <string> cfg-ai-groq-key: "";
+    in-out property <string> cfg-ai-custom-url: "";
+    in-out property <string> cfg-ai-custom-key: "";
+    in-out property <bool> ai-image-available: false;
+
     in-out property <bool> current-chat-pinned: false;
     in-out property <bool> current-chat-muted: false;
+    in-out property <bool> current-chat-read-only: false;
+
+    // Paleta de comandos `/` (estilo Slack) e painel efêmero de resultado de IA
+    in-out property <bool> slash-palette-open: false;
+    in-out property <[SlashCmdItem]> slash-commands: [];
+    in-out property <bool> ai-panel-open: false;
+    in-out property <bool> ai-loading: false;
+    in-out property <string> ai-provider-label: "";
+    in-out property <string> ai-result-text: "";
+    in-out property <string> ai-result-error: "";
+    in-out property <bool> ai-result-has-image: false;
+    in-out property <image> ai-result-image;
+    in-out property <string> ai-refine-draft: "";
+    in-out property <bool> ai-target-modal-open: false;
+    in-out property <[AiTargetChatItem]> ai-target-chats: [];
+
+    // Galeria de mídia da conversa
+    in-out property <bool> media-gallery-open: false;
+    in-out property <string> media-gallery-filter: "";
+    in-out property <string> media-gallery-query: "";
+    in-out property <[GalleryMediaItem]> media-gallery-items: [];
+
+    // Mensagens agendadas e Scheduler de automações de IA
+    in-out property <bool> sched-msg-modal-open: false;
+    in-out property <string> sched-msg-when: "+30m";
+    in-out property <string> sched-msg-body: "";
+    in-out property <string> sched-msg-error: "";
+    in-out property <[ScheduledMsgItem]> sched-msg-items: [];
+    in-out property <bool> scheduler-modal-open: false;
+    in-out property <[ScheduledJobItem]> scheduler-jobs: [];
+    in-out property <string> sched-job-name: "";
+    in-out property <string> sched-job-interval: "diario";
+    in-out property <string> sched-job-prompt: "";
+    in-out property <string> sched-job-provider: "";
+    in-out property <string> sched-job-model: "";
+    in-out property <string> sched-job-read-chats: "";
+    in-out property <string> sched-job-write-chats: "";
+    in-out property <string> sched-job-feedback: "";
     in-out property <int> scroll-to-msg-index: -1;
     in-out property <int> scroll-to-msg-seq: 0;
 
@@ -2319,6 +2420,28 @@ export component AppWindow inherits Window {
     callback add-auth-bot(string);
     callback add-auth-qr();
     callback send-message(string);
+    callback draft-edited(string);
+    callback setting-stt-hybrid-order-changed(string);
+    callback setting-ai-saved(string, string, string, string, string, string, string, string, string);
+    callback ai-refine(string);
+    callback ai-send-here();
+    callback ai-open-send-other();
+    callback ai-send-to-chat(string, string);
+    callback ai-copy-result();
+    callback ai-dismiss();
+    callback open-profile-media(string, string);
+    callback open-media-gallery();
+    callback filter-media-gallery(string, string);
+    callback gallery-open-item(string, string, string);
+    callback gallery-save-item(string, string, string);
+    callback open-sched-msg-modal();
+    callback create-sched-msg(string, string);
+    callback cancel-sched-msg(int);
+    callback open-scheduler-modal();
+    callback create-scheduled-job(string, string, string, string, string, string, string);
+    callback toggle-scheduled-job(int, bool);
+    callback run-scheduled-job-now(int);
+    callback delete-scheduled-job(int);
     callback message-action(string, string, string);
     callback play-media(string, string);
     callback open-document(string, string);
@@ -3278,8 +3401,15 @@ export component AppWindow inherits Window {
                                                 description: I18n.cfg-preview-desc;
                                                 checked <=> root.cfg-notifications-preview;
                                                 enabled: root.cfg-notifications-enabled;
-                                                show-divider: false;
                                                 toggled(v) => { root.setting-bool-changed("notifications_preview", v); }
+                                            }
+                                            SettingToggleRow {
+                                                title: "Notificar novos Status";
+                                                description: "Exibe alertas desktop quando contatos publicam novos Status (desativado por padrão)";
+                                                checked <=> root.cfg-notify-status;
+                                                enabled: root.cfg-notifications-enabled;
+                                                show-divider: false;
+                                                toggled(v) => { root.setting-bool-changed("notify_status", v); }
                                             }
                                         }
                                     }
@@ -3589,13 +3719,54 @@ export component AppWindow inherits Window {
                                                         }
                                                     }
                                                 }
+                                                // Ordem de execução no modo híbrido
+                                                if root.cfg-stt-mode == 0: VerticalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: "Ordem de execução no modo híbrido";
+                                                        color: Theme.fg-secondary;
+                                                        font-size: 11.5px;
+                                                        font-weight: 600;
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        for hopt in [
+                                                            { val: "telegram,api,local", label: "TG → API → Local" },
+                                                            { val: "api,telegram,local", label: "API → TG → Local" },
+                                                            { val: "api,local,telegram", label: "API → Local → TG" },
+                                                            { val: "local,api,telegram", label: "Local → API → TG" },
+                                                        ]: Rectangle {
+                                                            height: 26px;
+                                                            horizontal-stretch: 1;
+                                                            border-radius: 6px;
+                                                            background: root.cfg-stt-hybrid-order == hopt.val ? Theme.purple : (hord-ta.has-hover ? Theme.selection : Theme.canvas);
+                                                            border-width: 1px;
+                                                            border-color: root.cfg-stt-hybrid-order == hopt.val ? Theme.purple : Theme.border;
+                                                            hord-ta := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => {
+                                                                    root.cfg-stt-hybrid-order = hopt.val;
+                                                                    root.setting-stt-hybrid-order-changed(hopt.val);
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: hopt.label;
+                                                                color: root.cfg-stt-hybrid-order == hopt.val ? Theme.rail : Theme.fg-secondary;
+                                                                font-size: 10.5px;
+                                                                font-weight: root.cfg-stt-hybrid-order == hopt.val ? 700 : 500;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 if root.cfg-stt-mode != 1: VerticalLayout {
                                                     spacing: 8px;
                                                     HorizontalLayout {
                                                         spacing: 6px;
                                                         Rectangle {
                                                             height: 26px;
-                                                            width: 118px;
+                                                            width: 112px;
                                                             border-radius: 6px;
                                                             background: pr-or-free.has-hover ? Theme.selection : Theme.canvas;
                                                             border-width: 1px;
@@ -3610,6 +3781,29 @@ export component AppWindow inherits Window {
                                                             Text {
                                                                 text: "OpenRouter Free";
                                                                 color: Theme.green;
+                                                                font-size: 11px;
+                                                                font-weight: 700;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                        Rectangle {
+                                                            height: 26px;
+                                                            width: 120px;
+                                                            border-radius: 6px;
+                                                            background: pr-gem-ai.has-hover ? Theme.selection : Theme.canvas;
+                                                            border-width: 1px;
+                                                            border-color: Theme.border;
+                                                            pr-gem-ai := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => {
+                                                                    root.cfg-stt-api-url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+                                                                    root.cfg-stt-api-model = "gemini-2.5-flash";
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: "Gemini (AI Studio)";
+                                                                color: Theme.purple;
                                                                 font-size: 11px;
                                                                 font-weight: 700;
                                                                 horizontal-alignment: center;
@@ -3773,6 +3967,320 @@ export component AppWindow inherits Window {
                                                                 horizontal-alignment: center;
                                                                 vertical-alignment: center;
                                                             }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Seção: Assistente de IA (/ai, /ai-image-create) e Scheduler
+                                    VerticalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "ASSISTENTE DE IA (/AI) E AUTOMAÇÕES";
+                                            color: Theme.purple;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.9px;
+                                        }
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            border-radius: 12px;
+                                            VerticalLayout {
+                                                padding: 16px;
+                                                spacing: 10px;
+                                                Text {
+                                                    text: "Configure chaves do OpenRouter, Gemini (Google AI Studio), OpenAI, Groq ou endpoint customizado para usar /ai, /ai-model:..., /ai-image-create e o /schedule.";
+                                                    color: Theme.fg-muted;
+                                                    font-size: 12px;
+                                                    wrap: word-wrap;
+                                                }
+                                                Text {
+                                                    text: "Provedor padrão para /ai";
+                                                    color: Theme.fg-secondary;
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    for prov in [
+                                                        { id: "openrouter", label: "OpenRouter", defm: "openrouter/free" },
+                                                        { id: "gemini", label: "Gemini", defm: "gemini-2.5-flash" },
+                                                        { id: "openai", label: "OpenAI", defm: "gpt-4o-mini" },
+                                                        { id: "groq", label: "Groq", defm: "llama-3.3-70b-versatile" },
+                                                        { id: "custom", label: "Custom", defm: "llama3.2" },
+                                                    ]: Rectangle {
+                                                        height: 28px;
+                                                        horizontal-stretch: 1;
+                                                        border-radius: 6px;
+                                                        background: root.cfg-ai-default-provider == prov.id ? Theme.purple : (aip-ta.has-hover ? Theme.selection : Theme.canvas);
+                                                        border-width: 1px;
+                                                        border-color: root.cfg-ai-default-provider == prov.id ? Theme.purple : Theme.border;
+                                                        aip-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.cfg-ai-default-provider = prov.id;
+                                                                root.cfg-ai-default-model = prov.defm;
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: prov.label;
+                                                            color: root.cfg-ai-default-provider == prov.id ? Theme.rail : Theme.fg-secondary;
+                                                            font-size: 11.5px;
+                                                            font-weight: root.cfg-ai-default-provider == prov.id ? 700 : 500;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: Theme.canvas;
+                                                        border-width: 1px;
+                                                        border-color: Theme.border;
+                                                        TextInput {
+                                                            x: 10px;
+                                                            width: parent.width - 20px;
+                                                            text <=> root.cfg-ai-default-model;
+                                                            color: Theme.fg;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        if root.cfg-ai-default-model == "": Text {
+                                                            x: 10px;
+                                                            text: "Modelo padrão texto (ex.: openrouter/free, gemini-2.5-flash)";
+                                                            color: Theme.fg-muted;
+                                                            font-size: 11px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: Theme.canvas;
+                                                        border-width: 1px;
+                                                        border-color: Theme.border;
+                                                        TextInput {
+                                                            x: 10px;
+                                                            width: parent.width - 20px;
+                                                            text <=> root.cfg-ai-image-model;
+                                                            color: Theme.fg;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        if root.cfg-ai-image-model == "": Text {
+                                                            x: 10px;
+                                                            text: "Modelo imagem (/ai-image-create, opcional)";
+                                                            color: Theme.fg-muted;
+                                                            font-size: 11px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    height: 34px;
+                                                    border-radius: 8px;
+                                                    background: Theme.canvas;
+                                                    border-width: 1px;
+                                                    border-color: Theme.border;
+                                                    TextInput {
+                                                        x: 10px;
+                                                        width: parent.width - 20px;
+                                                        text <=> root.cfg-ai-openrouter-key;
+                                                        input-type: password;
+                                                        color: Theme.fg;
+                                                        font-size: 12px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if root.cfg-ai-openrouter-key == "": Text {
+                                                        x: 10px;
+                                                        text: "OpenRouter API Key (sk-or-...)";
+                                                        color: Theme.fg-muted;
+                                                        font-size: 11.5px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    height: 34px;
+                                                    border-radius: 8px;
+                                                    background: Theme.canvas;
+                                                    border-width: 1px;
+                                                    border-color: Theme.border;
+                                                    TextInput {
+                                                        x: 10px;
+                                                        width: parent.width - 20px;
+                                                        text <=> root.cfg-ai-gemini-key;
+                                                        input-type: password;
+                                                        color: Theme.fg;
+                                                        font-size: 12px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if root.cfg-ai-gemini-key == "": Text {
+                                                        x: 10px;
+                                                        text: "Gemini / Google AI Studio API Key (AIza...) — também usado no STT";
+                                                        color: Theme.fg-muted;
+                                                        font-size: 11.5px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: Theme.canvas;
+                                                        border-width: 1px;
+                                                        border-color: Theme.border;
+                                                        TextInput {
+                                                            x: 10px;
+                                                            width: parent.width - 20px;
+                                                            text <=> root.cfg-ai-openai-key;
+                                                            input-type: password;
+                                                            color: Theme.fg;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        if root.cfg-ai-openai-key == "": Text {
+                                                            x: 10px;
+                                                            text: "OpenAI API Key (sk-...)";
+                                                            color: Theme.fg-muted;
+                                                            font-size: 11.5px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: Theme.canvas;
+                                                        border-width: 1px;
+                                                        border-color: Theme.border;
+                                                        TextInput {
+                                                            x: 10px;
+                                                            width: parent.width - 20px;
+                                                            text <=> root.cfg-ai-groq-key;
+                                                            input-type: password;
+                                                            color: Theme.fg;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        if root.cfg-ai-groq-key == "": Text {
+                                                            x: 10px;
+                                                            text: "Groq API Key (gsk_...)";
+                                                            color: Theme.fg-muted;
+                                                            font-size: 11.5px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                if root.cfg-ai-default-provider == "custom": HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: Theme.canvas;
+                                                        border-width: 1px;
+                                                        border-color: Theme.border;
+                                                        TextInput {
+                                                            x: 10px;
+                                                            width: parent.width - 20px;
+                                                            text <=> root.cfg-ai-custom-url;
+                                                            color: Theme.fg;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        if root.cfg-ai-custom-url == "": Text {
+                                                            x: 10px;
+                                                            text: "URL Custom (ex.: http://127.0.0.1:11434/v1/chat/completions)";
+                                                            color: Theme.fg-muted;
+                                                            font-size: 11px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        width: 180px;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: Theme.canvas;
+                                                        border-width: 1px;
+                                                        border-color: Theme.border;
+                                                        TextInput {
+                                                            x: 10px;
+                                                            width: parent.width - 20px;
+                                                            text <=> root.cfg-ai-custom-key;
+                                                            input-type: password;
+                                                            color: Theme.fg;
+                                                            font-size: 12px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        if root.cfg-ai-custom-key == "": Text {
+                                                            x: 10px;
+                                                            text: "Custom Key (opcional)";
+                                                            color: Theme.fg-muted;
+                                                            font-size: 11px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Rectangle {
+                                                        horizontal-stretch: 1;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: sched-open-ta.has-hover ? Theme.elevated : Theme.canvas;
+                                                        border-width: 1px;
+                                                        border-color: Theme.border;
+                                                        sched-open-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.open-scheduler-modal(); }
+                                                        }
+                                                        Text {
+                                                            text: "⏱ Gerenciar Scheduler de Automações";
+                                                            color: Theme.cyan;
+                                                            font-size: 12px;
+                                                            font-weight: 600;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        width: 140px;
+                                                        height: 34px;
+                                                        border-radius: 8px;
+                                                        background: ai-save-ta.has-hover ? Theme.purple-hover : Theme.purple;
+                                                        ai-save-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.setting-ai-saved(
+                                                                    root.cfg-ai-default-provider,
+                                                                    root.cfg-ai-default-model,
+                                                                    root.cfg-ai-image-model,
+                                                                    root.cfg-ai-openrouter-key,
+                                                                    root.cfg-ai-gemini-key,
+                                                                    root.cfg-ai-openai-key,
+                                                                    root.cfg-ai-groq-key,
+                                                                    root.cfg-ai-custom-url,
+                                                                    root.cfg-ai-custom-key
+                                                                );
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: "Salvar IA";
+                                                            color: Theme.rail;
+                                                            font-size: 12px;
+                                                            font-weight: 700;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
                                                         }
                                                     }
                                                 }
@@ -6418,6 +6926,259 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            // Painel efêmero de resultado de IA (visível APENAS para você)
+                            if root.ai-panel-open: Rectangle {
+                                background: Theme.sidebar;
+                                border-width: 1px;
+                                border-color: Theme.purple;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "✦ IA (somente você vê)" + (root.ai-provider-label != "" ? " · " + root.ai-provider-label : "");
+                                            color: Theme.purple;
+                                            font-size: 11.5px;
+                                            font-weight: 700;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle {
+                                            width: 24px;
+                                            height: 24px;
+                                            border-radius: 12px;
+                                            background: ai-x.has-hover ? Theme.elevated : transparent;
+                                            ai-x := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.ai-dismiss(); }
+                                            }
+                                            Text {
+                                                text: "✕";
+                                                color: Theme.fg-muted;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if root.ai-loading: Text {
+                                        text: "Consultando IA…";
+                                        color: Theme.cyan;
+                                        font-size: 12.5px;
+                                    }
+                                    if root.ai-result-error != "": Text {
+                                        text: root.ai-result-error;
+                                        color: Theme.red;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if root.ai-result-has-image: Rectangle {
+                                        height: 240px;
+                                        border-radius: 10px;
+                                        background: Theme.canvas;
+                                        clip: true;
+                                        Image {
+                                            source: root.ai-result-image;
+                                            width: 100%;
+                                            height: 100%;
+                                            image-fit: contain;
+                                        }
+                                    }
+                                    if root.ai-result-text != "": Flickable {
+                                        height: min(190px, max(44px, ai-out-t.preferred-height + 8px));
+                                        viewport-height: ai-out-t.preferred-height + 8px;
+                                        ai-out-t := Text {
+                                            width: parent.width;
+                                            text: root.ai-result-text;
+                                            color: Theme.fg;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    if !root.ai-loading && (root.ai-result-text != "" || root.ai-result-has-image): VerticalLayout {
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: 32px;
+                                                border-radius: 8px;
+                                                background: Theme.canvas;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                ai-ref-in := TextInput {
+                                                    x: 10px;
+                                                    width: parent.width - 20px;
+                                                    text <=> root.ai-refine-draft;
+                                                    color: Theme.fg;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    accepted => {
+                                                        if (root.ai-refine-draft != "") {
+                                                            root.ai-refine(root.ai-refine-draft);
+                                                            root.ai-refine-draft = "";
+                                                        }
+                                                    }
+                                                }
+                                                if root.ai-refine-draft == "": Text {
+                                                    x: 10px;
+                                                    text: "Continuar prompt ou pedir ajuste (ex.: deixe mais curto)…";
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11.5px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 78px;
+                                                height: 32px;
+                                                border-radius: 8px;
+                                                background: ai-ref-btn.has-hover ? Theme.elevated : Theme.surface;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                ai-ref-btn := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        if (root.ai-refine-draft != "") {
+                                                            root.ai-refine(root.ai-refine-draft);
+                                                            root.ai-refine-draft = "";
+                                                        }
+                                                    }
+                                                }
+                                                Text {
+                                                    text: "Refinar";
+                                                    color: Theme.cyan;
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            if !root.current-chat-read-only: Rectangle {
+                                                height: 30px;
+                                                width: 116px;
+                                                border-radius: 8px;
+                                                background: ai-sh.has-hover ? Theme.purple-hover : Theme.purple;
+                                                ai-sh := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.ai-send-here(); }
+                                                }
+                                                Text {
+                                                    text: "Enviar aqui";
+                                                    color: Theme.rail;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: 30px;
+                                                width: 148px;
+                                                border-radius: 8px;
+                                                background: ai-so.has-hover ? Theme.elevated : Theme.surface;
+                                                border-width: 1px;
+                                                border-color: Theme.purple;
+                                                ai-so := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.ai-open-send-other(); }
+                                                }
+                                                Text {
+                                                    text: "Enviar para outro chat…";
+                                                    color: Theme.purple;
+                                                    font-size: 11.5px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            if root.ai-result-text != "": Rectangle {
+                                                height: 30px;
+                                                width: 72px;
+                                                border-radius: 8px;
+                                                background: ai-cp.has-hover ? Theme.elevated : Theme.surface;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                ai-cp := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.ai-copy-result(); }
+                                                }
+                                                Text {
+                                                    text: "Copiar";
+                                                    color: Theme.fg-secondary;
+                                                    font-size: 11.5px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Paleta de comandos `/` estilo Slack
+                            if root.slash-palette-open && root.slash-commands.length > 0: Rectangle {
+                                background: Theme.sidebar;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 6px;
+                                    spacing: 3px;
+                                    for sc in root.slash-commands: Rectangle {
+                                        height: 36px;
+                                        border-radius: 8px;
+                                        background: slash-cmd-ta.has-hover ? Theme.selection : transparent;
+                                        slash-cmd-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.draft-text = sc.template;
+                                                root.slash-palette-open = false;
+                                                root.focus-composer-seq += 1;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 10px;
+                                            Text {
+                                                text: sc.command;
+                                                color: Theme.purple;
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: sc.description;
+                                                color: Theme.fg-secondary;
+                                                font-size: 12px;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
+                                            if sc.badge != "": Rectangle {
+                                                height: 20px;
+                                                width: sc-b.preferred-width + 12px;
+                                                y: 8px;
+                                                border-radius: 10px;
+                                                background: Theme.purple-dim;
+                                                sc-b := Text {
+                                                    text: sc.badge;
+                                                    color: Theme.cyan;
+                                                    font-size: 10px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // Modo normal de texto
                             if !root.recording-audio: Rectangle {
                                 height: max(62px, min(124px, input.preferred-height) + 22px);
@@ -6429,8 +7190,8 @@ export component AppWindow inherits Window {
                                     padding-bottom: 10px;
                                     spacing: 8px;
 
-                                    // Botão anexar (abre menu tipado)
-                                    Rectangle {
+                                    // Botão anexar (oculto em canais somente leitura)
+                                    if !root.current-chat-read-only: Rectangle {
                                         width: 40px;
                                         height: 40px;
                                         border-radius: 20px;
@@ -6454,8 +7215,8 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Botão emojis
-                                    Rectangle {
+                                    // Botão emojis (oculto em canais somente leitura)
+                                    if !root.current-chat-read-only: Rectangle {
                                         width: 40px;
                                         height: 40px;
                                         border-radius: 20px;
@@ -6501,6 +7262,7 @@ export component AppWindow inherits Window {
                                             font-size: root.message-font-size;
                                             edited => {
                                                 root.composing();
+                                                root.draft-edited(self.text);
                                             }
                                             key-pressed(event) => {
                                                 if (event.text == Key.Escape && (root.reply-text != "" || root.is-editing || root.forward-select-mode)) {
@@ -6528,11 +7290,13 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         Text {
-                                            text: root.forward-select-mode
-                                                ? I18n.composer-placeholder-forward
-                                                : (root.is-editing
-                                                    ? I18n.composer-placeholder-edit
-                                                    : (root.cfg-enter-to-send ? I18n.composer-placeholder-enter : I18n.composer-placeholder-ctrl));
+                                            text: root.current-chat-read-only
+                                                ? "Canal somente leitura — use /ai para resumir ou buscar ofertas"
+                                                : (root.forward-select-mode
+                                                    ? I18n.composer-placeholder-forward
+                                                    : (root.is-editing
+                                                        ? I18n.composer-placeholder-edit
+                                                        : (root.cfg-enter-to-send ? I18n.composer-placeholder-enter : I18n.composer-placeholder-ctrl)));
                                             color: Theme.fg-muted;
                                             font-size: 14px;
                                             x: 14px;
@@ -6541,8 +7305,26 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Botão microfone vetorial (quando vazio) ou enviar/confirmar edição/encaminhar
-                                    if input.text == "" && !root.is-editing && !root.forward-select-mode: Rectangle {
+                                    // Botão agendar mensagem (oculto em canais somente leitura)
+                                    if !root.current-chat-read-only && !root.is-editing && !root.forward-select-mode: Rectangle {
+                                        width: 36px;
+                                        height: 40px;
+                                        border-radius: 18px;
+                                        background: sched-btn-ta.has-hover ? Theme.elevated : transparent;
+                                        sched-btn-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-sched-msg-modal(); }
+                                        }
+                                        Text {
+                                            text: "⏰";
+                                            font-size: 16px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    // Botão microfone vetorial (quando vazio e conversa gravável)
+                                    if input.text == "" && !root.is-editing && !root.forward-select-mode && !root.current-chat-read-only: Rectangle {
                                         width: 40px;
                                         height: 40px;
                                         border-radius: 20px;
@@ -6794,35 +7576,61 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    // Mídias recentes compartilhadas
-                                    if root.profile-media.length > 0: VerticalLayout {
+                                    // Mídias recentes compartilhadas (clicáveis + botão para Galeria completa)
+                                    if root.profile-media.length > 0 || root.profile-media-count > 0: VerticalLayout {
                                         spacing: 8px;
-                                        Text {
-                                            text: "MÍDIAS RECENTES";
-                                            color: Theme.purple;
-                                            font-size: 11px;
-                                            font-weight: 700;
-                                            letter-spacing: 0.8px;
+                                        HorizontalLayout {
+                                            Text {
+                                                text: "MÍDIAS RECENTES";
+                                                color: Theme.purple;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                letter-spacing: 0.8px;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle {
+                                                height: 22px;
+                                                width: 108px;
+                                                border-radius: 6px;
+                                                background: gal-btn.has-hover ? Theme.selection : transparent;
+                                                gal-btn := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.open-media-gallery(); }
+                                                }
+                                                Text {
+                                                    text: "Ver galeria →";
+                                                    color: Theme.cyan;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
                                         }
-                                        Flickable {
+                                        if root.profile-media.length > 0: Flickable {
                                             height: 84px;
                                             viewport-width: pm-row.preferred-width;
                                             pm-row := HorizontalLayout {
                                                 spacing: 6px;
                                                 alignment: start;
-                                                for img in root.profile-media: Rectangle {
+                                                for pm in root.profile-media: Rectangle {
                                                     width: 80px;
                                                     height: 80px;
                                                     border-radius: 8px;
                                                     background: Theme.surface;
                                                     border-width: 1px;
-                                                    border-color: Theme.border;
+                                                    border-color: pm-ta.has-hover ? Theme.purple : Theme.border;
                                                     clip: true;
                                                     Image {
-                                                        source: img;
+                                                        source: pm.thumb;
                                                         width: 100%;
                                                         height: 100%;
                                                         image-fit: cover;
+                                                    }
+                                                    pm-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.open-profile-media(pm.kind, pm.path); }
                                                     }
                                                 }
                                             }
@@ -8921,6 +9729,846 @@ export component AppWindow inherits Window {
                                     font-weight: 700;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Modal: Galeria de mídia da conversa (filtros, busca, preview e download)
+            if root.media-gallery-open: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #000000a8;
+                TouchArea { clicked => { root.media-gallery-open = false; } }
+                Rectangle {
+                    width: min(760px, parent.width - 48px);
+                    height: min(600px, parent.height - 64px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    TouchArea {}
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            Text {
+                                text: "Galeria de mídia · " + root.current-chat-name;
+                                color: Theme.fg;
+                                font-size: 16px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                width: 30px;
+                                height: 30px;
+                                border-radius: 15px;
+                                background: mg-x.has-hover ? Theme.elevated : transparent;
+                                mg-x := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.media-gallery-open = false; }
+                                }
+                                Text {
+                                    text: "✕";
+                                    color: Theme.fg-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for fopt in [
+                                { k: "", l: "Todas" },
+                                { k: "image", l: "Fotos" },
+                                { k: "video", l: "Vídeos" },
+                                { k: "audio", l: "Áudios" },
+                                { k: "document", l: "Docs" },
+                                { k: "sticker", l: "Figurinhas" },
+                            ]: Rectangle {
+                                height: 28px;
+                                width: mgf-t.preferred-width + 18px;
+                                border-radius: 14px;
+                                background: root.media-gallery-filter == fopt.k ? Theme.purple : (mgf-ta.has-hover ? Theme.elevated : Theme.canvas);
+                                border-width: 1px;
+                                border-color: root.media-gallery-filter == fopt.k ? Theme.purple : Theme.border;
+                                mgf-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.media-gallery-filter = fopt.k;
+                                        root.filter-media-gallery(fopt.k, root.media-gallery-query);
+                                    }
+                                }
+                                mgf-t := Text {
+                                    text: fopt.l;
+                                    color: root.media-gallery-filter == fopt.k ? Theme.rail : Theme.fg-secondary;
+                                    font-size: 11.5px;
+                                    font-weight: root.media-gallery-filter == fopt.k ? 700 : 500;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 8px;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            TextInput {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                text <=> root.media-gallery-query;
+                                color: Theme.fg;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                edited => {
+                                    root.filter-media-gallery(root.media-gallery-filter, self.text);
+                                }
+                            }
+                            if root.media-gallery-query == "": Text {
+                                x: 10px;
+                                text: "Buscar por legenda ou nome do arquivo…";
+                                color: Theme.fg-muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Flickable {
+                            vertical-stretch: 1;
+                            viewport-height: mg-list.preferred-height;
+                            mg-list := VerticalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                if root.media-gallery-items.length == 0: Text {
+                                    text: "Nenhuma mídia encontrada com os filtros atuais.";
+                                    color: Theme.fg-muted;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                }
+                                for gm in root.media-gallery-items: Rectangle {
+                                    height: 68px;
+                                    border-radius: 10px;
+                                    background: Theme.canvas;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 12px;
+                                        Rectangle {
+                                            width: 52px;
+                                            height: 52px;
+                                            border-radius: 8px;
+                                            background: Theme.elevated;
+                                            clip: true;
+                                            if gm.has-thumb: Image {
+                                                source: gm.thumb;
+                                                width: 100%;
+                                                height: 100%;
+                                                image-fit: cover;
+                                            }
+                                            if !gm.has-thumb: Text {
+                                                text: gm.kind == "video" ? "🎬" : (gm.kind == "audio" || gm.kind == "ptt" ? "🎵" : (gm.kind == "document" ? "📄" : "🖼"));
+                                                font-size: 20px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.gallery-open-item(gm.msg-id, gm.kind, gm.path); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 3px;
+                                            Text {
+                                                text: gm.caption != "" ? gm.caption : gm.kind;
+                                                color: Theme.fg;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: gm.kind + " · " + gm.date-label + (gm.path == "" ? " · (não baixado)" : "");
+                                                color: Theme.fg-muted;
+                                                font-size: 11px;
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 68px;
+                                            height: 30px;
+                                            y: 11px;
+                                            border-radius: 7px;
+                                            background: gm-open.has-hover ? Theme.elevated : Theme.surface;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            gm-open := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.gallery-open-item(gm.msg-id, gm.kind, gm.path); }
+                                            }
+                                            Text {
+                                                text: "Abrir";
+                                                color: Theme.fg;
+                                                font-size: 11.5px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 74px;
+                                            height: 30px;
+                                            y: 11px;
+                                            border-radius: 7px;
+                                            background: gm-dl.has-hover ? Theme.purple-hover : Theme.purple;
+                                            gm-dl := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.gallery-save-item(gm.msg-id, gm.kind, gm.path); }
+                                            }
+                                            Text {
+                                                text: "Baixar";
+                                                color: Theme.rail;
+                                                font-size: 11.5px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Modal: Enviar resultado da IA para outro chat
+            if root.ai-target-modal-open: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #000000a8;
+                TouchArea { clicked => { root.ai-target-modal-open = false; } }
+                Rectangle {
+                    width: 420px;
+                    height: min(480px, parent.height - 80px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    TouchArea {}
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            Text {
+                                text: "Enviar resultado da IA para…";
+                                color: Theme.fg;
+                                font-size: 15px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                            }
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 13px;
+                                background: ait-x.has-hover ? Theme.elevated : transparent;
+                                ait-x := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.ai-target-modal-open = false; }
+                                }
+                                Text {
+                                    text: "✕";
+                                    color: Theme.fg-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Flickable {
+                            vertical-stretch: 1;
+                            viewport-height: ait-list.preferred-height;
+                            ait-list := VerticalLayout {
+                                spacing: 4px;
+                                alignment: start;
+                                for tc in root.ai-target-chats: Rectangle {
+                                    height: 40px;
+                                    border-radius: 8px;
+                                    background: tc-ta.has-hover ? Theme.selection : Theme.canvas;
+                                    tc-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.ai-target-modal-open = false;
+                                            root.ai-send-to-chat(tc.account, tc.jid);
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        Text {
+                                            text: tc.name;
+                                            color: Theme.fg;
+                                            font-size: 13px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Modal: Agendar mensagem (horário específico + lista pendente)
+            if root.sched-msg-modal-open: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #000000a8;
+                TouchArea { clicked => { root.sched-msg-modal-open = false; } }
+                Rectangle {
+                    width: 480px;
+                    height: min(520px, parent.height - 64px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    TouchArea {}
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            Text {
+                                text: "⏰ Agendar mensagem · " + root.current-chat-name;
+                                color: Theme.fg;
+                                font-size: 15px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: sm-x.has-hover ? Theme.elevated : transparent;
+                                sm-x := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.sched-msg-modal-open = false; }
+                                }
+                                Text {
+                                    text: "✕";
+                                    color: Theme.fg-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 8px;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            TextInput {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                text <=> root.sched-msg-when;
+                                color: Theme.fg;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                            }
+                            if root.sched-msg-when == "": Text {
+                                x: 10px;
+                                text: "Quando? (ex.: +30m, +2h, 18:30 ou 2027-01-15 09:00)";
+                                color: Theme.fg-muted;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            height: 68px;
+                            border-radius: 8px;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            TextInput {
+                                x: 10px;
+                                y: 8px;
+                                width: parent.width - 20px;
+                                height: parent.height - 16px;
+                                single-line: false;
+                                wrap: word-wrap;
+                                text <=> root.sched-msg-body;
+                                color: Theme.fg;
+                                font-size: 12.5px;
+                            }
+                            if root.sched-msg-body == "": Text {
+                                x: 10px;
+                                y: 8px;
+                                text: "Mensagem a enviar…";
+                                color: Theme.fg-muted;
+                                font-size: 12px;
+                            }
+                        }
+                        if root.sched-msg-error != "": Text {
+                            text: root.sched-msg-error;
+                            color: Theme.red;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 8px;
+                            background: sm-add.has-hover ? Theme.purple-hover : Theme.purple;
+                            sm-add := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.create-sched-msg(root.sched-msg-when, root.sched-msg-body); }
+                            }
+                            Text {
+                                text: "Agendar envio";
+                                color: Theme.rail;
+                                font-size: 12.5px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            text: "AGENDADAS NESTA CONTA";
+                            color: Theme.purple;
+                            font-size: 10.5px;
+                            font-weight: 700;
+                        }
+                        Flickable {
+                            vertical-stretch: 1;
+                            viewport-height: sm-list.preferred-height;
+                            sm-list := VerticalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                if root.sched-msg-items.length == 0: Text {
+                                    text: "Nenhuma mensagem agendada.";
+                                    color: Theme.fg-muted;
+                                    font-size: 12px;
+                                }
+                                for item in root.sched-msg-items: Rectangle {
+                                    height: 54px;
+                                    border-radius: 8px;
+                                    background: Theme.canvas;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 2px;
+                                            Text {
+                                                text: item.send-at-label + " · " + item.chat-name + " [" + item.status + "]";
+                                                color: Theme.cyan;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: item.body;
+                                                color: Theme.fg;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 68px;
+                                            height: 28px;
+                                            y: 5px;
+                                            border-radius: 6px;
+                                            background: sm-del.has-hover ? Theme.red : Theme.surface;
+                                            sm-del := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.cancel-sched-msg(item.id); }
+                                            }
+                                            Text {
+                                                text: "Remover";
+                                                color: Theme.fg;
+                                                font-size: 11px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Modal: Scheduler de automações de IA (com permissões explícitas de leitura/escrita)
+            if root.scheduler-modal-open: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #000000a8;
+                TouchArea { clicked => { root.scheduler-modal-open = false; } }
+                Rectangle {
+                    width: min(680px, parent.width - 48px);
+                    height: min(620px, parent.height - 56px);
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 14px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    TouchArea {}
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            Text {
+                                text: "⏱ Scheduler de Comandos & IA (com permissões)";
+                                color: Theme.fg;
+                                font-size: 15.5px;
+                                font-weight: 700;
+                                horizontal-stretch: 1;
+                            }
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                border-radius: 14px;
+                                background: sj-x.has-hover ? Theme.elevated : transparent;
+                                sj-x := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.scheduler-modal-open = false; }
+                                }
+                                Text {
+                                    text: "✕";
+                                    color: Theme.fg-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Cada automação só pode ler os chats listados em 'Leitura' e só pode enviar nos chats listados em 'Escrita' (canais somente leitura são sempre bloqueados para escrita).";
+                            color: Theme.fg-muted;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text <=> root.sched-job-name;
+                                    color: Theme.fg;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                if root.sched-job-name == "": Text {
+                                    x: 10px;
+                                    text: "Nome (ex.: Resumo diário do grupo)";
+                                    color: Theme.fg-muted;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                width: 130px;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text <=> root.sched-job-interval;
+                                    color: Theme.fg;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                if root.sched-job-interval == "": Text {
+                                    x: 10px;
+                                    text: "diario / 6h / 30m";
+                                    color: Theme.fg-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 8px;
+                            background: Theme.canvas;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            TextInput {
+                                x: 10px;
+                                width: parent.width - 20px;
+                                text <=> root.sched-job-prompt;
+                                color: Theme.fg;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                            if root.sched-job-prompt == "": Text {
+                                x: 10px;
+                                text: "Prompt (ex.: Resuma as mensagens de hoje e destaque ofertas/decisões)";
+                                color: Theme.fg-muted;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text <=> root.sched-job-read-chats;
+                                    color: Theme.fg;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+                                if root.sched-job-read-chats == "": Text {
+                                    x: 10px;
+                                    text: "Permissão LEITURA (JIDs separados por vírgula)";
+                                    color: Theme.fg-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text <=> root.sched-job-write-chats;
+                                    color: Theme.fg;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+                                if root.sched-job-write-chats == "": Text {
+                                    x: 10px;
+                                    text: "Permissão ESCRITA (JIDs separados por vírgula)";
+                                    color: Theme.fg-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text <=> root.sched-job-provider;
+                                    color: Theme.fg;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+                                if root.sched-job-provider == "": Text {
+                                    x: 10px;
+                                    text: "Provedor (opcional: vazio = padrão)";
+                                    color: Theme.fg-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    text <=> root.sched-job-model;
+                                    color: Theme.fg;
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                }
+                                if root.sched-job-model == "": Text {
+                                    x: 10px;
+                                    text: "Modelo (opcional: vazio = padrão)";
+                                    color: Theme.fg-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                width: 124px;
+                                height: 32px;
+                                border-radius: 8px;
+                                background: sj-add.has-hover ? Theme.purple-hover : Theme.purple;
+                                sj-add := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.create-scheduled-job(
+                                            root.sched-job-name,
+                                            root.sched-job-interval,
+                                            root.sched-job-prompt,
+                                            root.sched-job-provider,
+                                            root.sched-job-model,
+                                            root.sched-job-read-chats,
+                                            root.sched-job-write-chats
+                                        );
+                                    }
+                                }
+                                Text {
+                                    text: "Criar tarefa";
+                                    color: Theme.rail;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                        if root.sched-job-feedback != "": Text {
+                            text: root.sched-job-feedback;
+                            color: Theme.cyan;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                        Flickable {
+                            vertical-stretch: 1;
+                            viewport-height: sj-list.preferred-height;
+                            sj-list := VerticalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                if root.scheduler-jobs.length == 0: Text {
+                                    text: "Nenhuma automação configurada.";
+                                    color: Theme.fg-muted;
+                                    font-size: 12px;
+                                }
+                                for job in root.scheduler-jobs: Rectangle {
+                                    height: 82px;
+                                    border-radius: 10px;
+                                    background: Theme.canvas;
+                                    border-width: 1px;
+                                    border-color: job.enabled ? Theme.border : Theme.elevated;
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 3px;
+                                            Text {
+                                                text: job.name + " · " + job.schedule + " · Próx: " + job.next-run-label;
+                                                color: job.enabled ? Theme.fg : Theme.fg-muted;
+                                                font-size: 12.5px;
+                                                font-weight: 700;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: job.prompt;
+                                                color: Theme.fg-secondary;
+                                                font-size: 11.5px;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: "Lê: " + job.read-label + " | Escreve: " + job.write-label + (job.last-status != "" ? " · " + job.last-status : "");
+                                                color: Theme.cyan;
+                                                font-size: 10.5px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            alignment: center;
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Rectangle {
+                                                    width: 64px;
+                                                    height: 26px;
+                                                    border-radius: 6px;
+                                                    background: sj-run.has-hover ? Theme.purple-hover : Theme.purple;
+                                                    sj-run := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.run-scheduled-job-now(job.id); }
+                                                    }
+                                                    Text {
+                                                        text: "Rodar";
+                                                        color: Theme.rail;
+                                                        font-size: 11px;
+                                                        font-weight: 700;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    width: 64px;
+                                                    height: 26px;
+                                                    border-radius: 6px;
+                                                    background: sj-tog.has-hover ? Theme.elevated : Theme.surface;
+                                                    border-width: 1px;
+                                                    border-color: Theme.border;
+                                                    sj-tog := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.toggle-scheduled-job(job.id, !job.enabled); }
+                                                    }
+                                                    Text {
+                                                        text: job.enabled ? "Pausar" : "Ativar";
+                                                        color: Theme.fg;
+                                                        font-size: 11px;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: 24px;
+                                                border-radius: 6px;
+                                                background: sj-del.has-hover ? Theme.red : Theme.surface;
+                                                sj-del := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.delete-scheduled-job(job.id); }
+                                                }
+                                                Text {
+                                                    text: "Excluir";
+                                                    color: Theme.fg;
+                                                    font-size: 10.5px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
