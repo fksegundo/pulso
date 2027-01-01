@@ -1,4 +1,4 @@
-name: Release Linux & Windows
+name: Release Linux, Windows & macOS
 
 on:
   push:
@@ -203,3 +203,93 @@ jobs:
             dist/Pulso-*-x86_64-setup.exe
             dist/pulso-*-windows-x86_64.zip
             dist/SHA256SUMS-windows.txt
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install protoc
+        run: brew install protobuf
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [ -n "${{ github.event.inputs.tag }}" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binaries
+        run: cargo build --release -p rz-app -p pulso-cli
+
+      - name: Package macOS .app bundle, DMG and tarball
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          mkdir -p dist/mac "dist/Pulso.app/Contents/MacOS" "dist/Pulso.app/Contents/Resources"
+          cp target/release/rz-app dist/mac/pulso
+          cp target/release/pulso-cli dist/mac/pulso-cli
+          chmod +x dist/mac/pulso dist/mac/pulso-cli
+          tar -C dist/mac -czf "dist/pulso-${VERSION}-macos-arm64.tar.gz" pulso pulso-cli
+
+          cp target/release/rz-app "dist/Pulso.app/Contents/MacOS/pulso"
+          cp crates/rz-app/assets/pulso-icon.svg "dist/Pulso.app/Contents/Resources/pulso-icon.svg"
+          cat > "dist/Pulso.app/Contents/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Pulso</string>
+            <key>CFBundleDisplayName</key><string>Pulso</string>
+            <key>CFBundleIdentifier</key><string>io.github.fksegundo.pulso</string>
+            <key>CFBundleVersion</key><string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+            <key>CFBundleExecutable</key><string>pulso</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+
+          mkdir -p dist/dmg-root
+          cp -R dist/Pulso.app dist/dmg-root/
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create -volname "Pulso ${VERSION}" -srcfolder dist/dmg-root -ov -format UDZO "dist/Pulso-${VERSION}-macos-arm64.dmg"
+
+      - name: Generate macOS SHA256 checksums
+        run: |
+          cd dist
+          shasum -a 256 Pulso-*-macos-arm64.dmg pulso-*-macos-arm64.tar.gz > SHA256SUMS-macos.txt
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pulso-macos-arm64
+          path: |
+            dist/Pulso-*-macos-arm64.dmg
+            dist/pulso-*-macos-arm64.tar.gz
+            dist/SHA256SUMS-macos.txt
+
+      - name: Attach macOS artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: |
+            dist/Pulso-*-macos-arm64.dmg
+            dist/pulso-*-macos-arm64.tar.gz
+            dist/SHA256SUMS-macos.txt

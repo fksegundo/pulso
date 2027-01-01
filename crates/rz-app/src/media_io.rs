@@ -35,7 +35,11 @@ pub fn open_with_os(target: &str) {
             .args(["/C", "start", "", target])
             .spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(target).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = Command::new("xdg-open").arg(target).spawn();
     }
@@ -342,7 +346,9 @@ impl AudioRecorder {
         cmd.args(["-y", "-loglevel", "quiet"]);
         #[cfg(windows)]
         cmd.args(["-f", "dshow", "-i", "audio=default"]);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        cmd.args(["-f", "avfoundation", "-i", ":0"]);
+        #[cfg(not(any(windows, target_os = "macos")))]
         cmd.args(["-f", "pulse", "-i", "default"]);
         let child = cmd
             .args(["-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k"])

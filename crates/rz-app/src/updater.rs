@@ -385,6 +385,16 @@ pub fn select_asset(
                     .or_else(|| assets.iter().find(|(n, _)| ends_with_ci(n, ".exe")))
                     .cloned();
             }
+            if cfg!(target_os = "macos") {
+                return assets
+                    .iter()
+                    .find(|(n, _)| {
+                        (ends_with_ci(n, ".dmg") || n.to_lowercase().contains("macos"))
+                            && matches_arch(n)
+                    })
+                    .or_else(|| assets.iter().find(|(n, _)| ends_with_ci(n, ".dmg")))
+                    .cloned();
+            }
             assets
                 .iter()
                 .find(|(n, _)| {
@@ -433,18 +443,24 @@ mod tests {
                 "Pulso-0.2.0-x86_64-setup.exe".to_string(),
                 "https://example/setup.exe".to_string(),
             ),
+            (
+                "Pulso-0.2.0-macos-arm64.dmg".to_string(),
+                "https://example/macos.dmg".to_string(),
+            ),
         ];
         assert_eq!(
             select_asset(&assets, InstallKind::AppImage, "x86_64").map(|(n, _)| n),
             Some("Pulso-0.2.0-x86_64.AppImage".to_string())
         );
-        let expected_bin = if cfg!(windows) {
-            "Pulso-0.2.0-x86_64-setup.exe"
+        let (arch, expected_bin) = if cfg!(windows) {
+            ("x86_64", "Pulso-0.2.0-x86_64-setup.exe")
+        } else if cfg!(target_os = "macos") {
+            ("aarch64", "Pulso-0.2.0-macos-arm64.dmg")
         } else {
-            "pulso-0.2.0-linux-x86_64.tar.gz"
+            ("x86_64", "pulso-0.2.0-linux-x86_64.tar.gz")
         };
         assert_eq!(
-            select_asset(&assets, InstallKind::Binary, "x86_64").map(|(n, _)| n),
+            select_asset(&assets, InstallKind::Binary, arch).map(|(n, _)| n),
             Some(expected_bin.to_string())
         );
     }

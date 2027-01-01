@@ -5479,7 +5479,13 @@ fn copy_to_clipboard(text: &str) {
                 tracing::warn!("não foi possível copiar para a área de transferência (clip)");
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            if !try_one("pbcopy", &[]) {
+                tracing::warn!("não foi possível copiar para a área de transferência (pbcopy)");
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         if !try_one("wl-copy", &[])
             && !try_one("xclip", &["-selection", "clipboard"])
             && !try_one("xsel", &["--clipboard", "--input"])
