@@ -166,6 +166,60 @@ fn import_history(client: &Client, history: &wa::HistorySync) {
         }
     }
 
+    // status / stories ativos vindos no HistorySync (statusV3Messages)
+    if !history.status_v3_messages.is_empty() {
+        tracing::info!(
+            "history sync: importando {} status(es)",
+            history.status_v3_messages.len()
+        );
+        for wmi in &history.status_v3_messages {
+            let Some(key) = &wmi.key else { continue };
+            let msg_id = key.id.clone().unwrap_or_default();
+            if msg_id.is_empty() {
+                continue;
+            }
+            let from_me = key.from_me.unwrap_or(false);
+            let sender = if from_me {
+                client.device().jid.unwrap_or_else(|| "me".into())
+            } else {
+                key.participant
+                    .clone()
+                    .or_else(|| wmi.participant.clone())
+                    .unwrap_or_default()
+            };
+            let ts = wmi.message_timestamp.unwrap_or(0) as i64;
+            let (kind, body) = wmi.message.as_ref().map_or_else(
+                || ("other".into(), None),
+                |m| {
+                    let kind = crate::message::detect_content_type(m);
+                    let body = crate::message::extract_text(m);
+                    (kind, body)
+                },
+            );
+            let raw = wmi.message.as_ref().map(prost::Message::encode_to_vec);
+            let stored = StoredMessage {
+                chat_jid: "status@broadcast".into(),
+                msg_id,
+                sender,
+                ts,
+                from_me,
+                kind,
+                body,
+                raw,
+                media_path: None,
+                status: if from_me {
+                    "sent".into()
+                } else {
+                    String::new()
+                },
+                quoted_id: None,
+                quoted_body: None,
+                reactions: None,
+            };
+            let _ = store.insert_message(&stored);
+        }
+    }
+
     // pushnames alimentam os nomes dos contatos — indexados por usuário
     // para a resolução de remetentes, não só pelo chat
     for push in &history.pushnames {

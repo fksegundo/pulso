@@ -34,7 +34,7 @@ use crate::socket::{connect_ws, encode_frame, exchange_handshake, FrameReader};
 
 /// Nome exibido nas telas "aparelhos conectados" — aparece como navegador
 /// desktop genérico para reduzir atrito de pareamento.
-pub const OS_NAME: &str = "Rustzap";
+pub const OS_NAME: &str = "Pulso";
 
 /// Eventos emitidos pelo cliente para a interface.
 #[derive(Clone, Debug)]
@@ -130,6 +130,8 @@ pub(crate) struct Shared {
     session_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     media_conn: StdMutex<Option<media::MediaConn>>,
     reconnect_tx: mpsc::UnboundedSender<()>,
+    reconnect_rx: StdMutex<Option<mpsc::UnboundedReceiver<()>>>,
+    qr_rotator: StdMutex<Option<tokio::task::AbortHandle>>,
     logged_in: AtomicBool,
     expect_disconnect: AtomicBool,
     os_name: String,
@@ -137,6 +139,7 @@ pub(crate) struct Shared {
     last_ref_at: StdMutex<Option<std::time::Instant>>,
     retry_counts: StdMutex<HashMap<String, u32>>,
     auto_download_media: AtomicBool,
+    require_full_sync: AtomicBool,
     media_dir: std::path::PathBuf,
 }
 
@@ -192,17 +195,29 @@ impl Client {
                 server_time_offset: std::sync::atomic::AtomicI64::new(0),
                 auto_reconnect: AtomicBool::new(true),
                 reconnect_tx,
+                reconnect_rx: StdMutex::new(Some(reconnect_rx)),
+                qr_rotator: StdMutex::new(None),
                 last_ref_at: StdMutex::new(None),
                 retry_counts: StdMutex::new(HashMap::new()),
                 auto_download_media: AtomicBool::new(true),
+                require_full_sync: AtomicBool::new(true),
                 media_dir,
             }),
             shutdown: StdMutex::new(None),
         };
-        // driver de reconexão: fora do connect para não fechar ciclo de tipos
+        // driver de reconexão: quando instanciado dentro de runtime nasce já;
+        // fora (thread do Slint) fica guardado e nasce no primeiro connect()
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let shared = Arc::clone(&client.shared);
-            handle.spawn(reconnect_driver(shared, reconnect_rx));
+            let rx = client
+                .shared
+                .reconnect_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(rx) = rx {
+                let shared = Arc::clone(&client.shared);
+                handle.spawn(reconnect_driver(shared, rx));
+            }
         }
         Ok(client)
     }
@@ -294,7 +309,29 @@ impl Client {
     ///
     /// Se o dispositivo está pareado, faz login; senão entra em modo de
     /// pareamento e o servidor enviará refs de QR.
+    /// Controla se o primeiro pareamento pede sincronização completa de histórico.
+    pub fn set_require_full_sync(&self, enabled: bool) {
+        self.shared
+            .require_full_sync
+            .store(enabled, Ordering::Relaxed);
+    }
+
     pub async fn connect(&self) -> Result<()> {
+        // garante o driver de reconexão caso Client::new tenha rodado fora de runtime
+        let rx = self
+            .shared
+            .reconnect_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(rx) = rx {
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(reconnect_driver(shared, rx));
+        }
+        self.connect_inner().await
+    }
+
+    async fn connect_inner(&self) -> Result<()> {
         // desliga sessão anterior se houver
         self.disconnect_now();
 
@@ -310,7 +347,8 @@ impl Client {
         let payload = if paired {
             handshake::login_payload(&device)?
         } else {
-            handshake::registration_payload(&device, &self.shared.os_name)
+            let full_sync = self.shared.require_full_sync.load(Ordering::Relaxed);
+            handshake::registration_payload(&device, &self.shared.os_name, full_sync)
         };
 
         let hs = Handshake::new();
@@ -511,7 +549,7 @@ async fn reconnect_driver(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<(
                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
                 tracing::info!("tentando reconectar…");
                 let client = Client::from_shared(Arc::clone(&shared));
-                match client.connect().await {
+                match client.connect_inner().await {
                     Ok(()) => backoff = 3,
                     Err(e) => {
                         tracing::warn!("reconexão falhou: {e}");
@@ -545,7 +583,7 @@ async fn reconnect_driver(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<(
                 {
                     tracing::info!("refs de QR secaram há {stale_secs}s — renovando conexão");
                     let client = Client::from_shared(Arc::clone(&shared));
-                    match client.connect().await {
+                    match client.connect_inner().await {
                         Ok(()) => backoff = 3,
                         Err(e) => tracing::warn!("renovação de QR falhou: {e}"),
                     }
@@ -999,20 +1037,60 @@ fn handle_iq(shared: &Arc<Shared>, node: Node) {
     };
     match child.tag.as_str() {
         "pair-device" => {
-            // refs de QR para pareamento
-            for ref_node in child.child_nodes() {
-                if ref_node.tag != "ref" {
-                    continue;
+            // WhatsApp envia até 6 refs no mesmo pair-device: o 1º vale 60s e
+            // os seguintes valem 20s cada em sequência. Emitir todos de uma vez
+            // fazia a UI pular direto para o último (inválido/expirado).
+            let refs: Vec<Vec<u8>> = child
+                .child_nodes()
+                .iter()
+                .filter(|n| n.tag == "ref")
+                .filter_map(|n| n.content_bytes().map(<[u8]>::to_vec))
+                .collect();
+            if !refs.is_empty() {
+                let prev = shared
+                    .qr_rotator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(prev) = prev {
+                    prev.abort();
                 }
-                if let Some(bytes) = ref_node.content_bytes() {
-                    *shared
-                        .last_ref_at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(std::time::Instant::now());
-                    let qr = pairing::make_qr_data(shared, bytes);
-                    let _ = shared.events.send(Event::QrCode(qr));
-                }
+                let shared_qr = Arc::clone(shared);
+                let handle = tokio::spawn(async move {
+                    for (idx, bytes) in refs.into_iter().enumerate() {
+                        let paired = shared_qr
+                            .device
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .jid
+                            .is_some();
+                        if paired {
+                            return;
+                        }
+                        *shared_qr
+                            .last_ref_at
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(std::time::Instant::now());
+                        let qr = pairing::make_qr_data(&shared_qr, &bytes);
+                        let _ = shared_qr.events.send(Event::QrCode(qr));
+                        let wait_secs = if idx == 0 { 60 } else { 20 };
+                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                        if shared_qr
+                            .write_tx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_none()
+                        {
+                            return;
+                        }
+                    }
+                });
+                *shared
+                    .qr_rotator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(handle.abort_handle());
             }
             // confirma recebimento do pair-device
             let shared2 = Arc::clone(shared);
@@ -1030,6 +1108,14 @@ fn handle_iq(shared: &Arc<Shared>, node: Node) {
             });
         }
         "pair-success" => {
+            let prev = shared
+                .qr_rotator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(prev) = prev {
+                prev.abort();
+            }
             let shared2 = Arc::clone(shared);
             tokio::spawn(async move {
                 let client = Client::from_shared(shared2);

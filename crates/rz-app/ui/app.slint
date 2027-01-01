@@ -65,6 +65,8 @@ export global I18n {
     out property <string> onb-continue: lang == 1 ? "Continue" : (lang == 2 ? "Continuar" : "Continuar");
     out property <string> filter-unread: lang == 1 ? "Unread" : (lang == 2 ? "No leídos" : "Não lidas");
     out property <string> filter-groups: lang == 1 ? "Groups" : (lang == 2 ? "Grupos" : "Grupos");
+    out property <string> filter-channels: lang == 1 ? "Channels" : (lang == 2 ? "Canales" : "Canais");
+    out property <string> add-sync-history: lang == 1 ? "Sync message history" : (lang == 2 ? "Sincronizar historial de mensajes" : "Sincronizar histórico de mensagens");
 
     // Pareamento
     out property <string> pair-subtitle: lang == 1 ? "Scan the code in WhatsApp on your phone" : (lang == 2 ? "Escanea el código en WhatsApp desde tu teléfono" : "Escaneie o código no WhatsApp do celular");
@@ -179,6 +181,8 @@ export struct ChatItem {
     account: string,
     platform: string,
     account-label: string,
+    badge-color: color,
+    badge-bg: color,
     name: string,
     initial: string,
     preview: string,
@@ -217,11 +221,29 @@ export struct MessageItem {
 }
 
 export struct ContactItem {
+    account: string,
     jid: string,
     name: string,
     phone: string,
     initial: string,
     color-index: int,
+    badge-1: string,
+    badge-1-color: color,
+    badge-1-bg: color,
+    badge-2: string,
+    badge-2-color: color,
+    badge-2-bg: color,
+    extra-accounts: int,
+    has-diff: bool,
+}
+
+export struct ProfileAccountEntry {
+    account-label: string,
+    platform: string,
+    badge-color: color,
+    badge-bg: color,
+    saved-name: string,
+    differs: bool,
 }
 
 export struct SearchMsgItem {
@@ -265,6 +287,12 @@ export struct AccountTabItem {
     connected: bool,
     state: string,
     is-default: bool,
+    badge-color: color,
+    badge-bg: color,
+    color-hex: string,
+    send-read-receipts: bool,
+    send-typing-indicator: bool,
+    show-delivery-status: bool,
 }
 
 export struct StoryEntry {
@@ -882,18 +910,20 @@ component ChatListItem inherits Rectangle {
                     spacing: 6px;
                     if root.show-account-badge && chat.account-label != "": Rectangle {
                         border-radius: 5px;
-                        background: chat.platform == "telegram" ? #8be9fd22 : #50fa7b1e;
+                        background: chat.badge-bg;
                         height: 16px;
+                        width: badge-pill-text.preferred-width + 10px;
+                        horizontal-stretch: 0;
                         badge-pill-text := Text {
                             text: (chat.platform == "telegram" ? "TG" : "WA") + " · " + chat.account-label;
-                            color: chat.platform == "telegram" ? Theme.cyan : Theme.green;
+                            color: chat.badge-color;
                             font-size: 8.5px;
                             font-weight: 700;
-                            x: 0px;
+                            width: parent.width;
+                            height: parent.height;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
-                        min-width: badge-pill-text.preferred-width + 10px;
                     }
                     Text {
                         text: chat.name == "" ? chat.jid : chat.name;
@@ -1068,6 +1098,7 @@ component MessageBubble inherits Rectangle {
     callback save-document(string, string, string);
     callback toggle-select(string);
     callback open-contact(string, string);
+    callback open-image(image);
 
     property <bool> is-playing: playing-msg-id != "" && playing-msg-id == msg.msg-id;
     property <bool> has-audio-player: (msg.kind == "audio" || msg.kind == "ptt") && msg.media-path != "";
@@ -1186,13 +1217,20 @@ component MessageBubble inherits Rectangle {
                         }
                     }
                     if msg.has-media: Rectangle {
-                        border-radius: 8px;
+                        border-radius: 10px;
                         clip: true;
-                        max-width: 380px;
+                        max-width: 280px;
+                        max-height: 260px;
+                        background: #00000028;
                         Image {
                             source: msg.media;
-                            max-width: 380px;
+                            max-width: 280px;
+                            max-height: 260px;
                             image-fit: contain;
+                        }
+                        if msg.kind != "video": TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-image(msg.media); }
                         }
                         if msg.kind == "video" && msg.media-path != "": Rectangle {
                             x: parent.width / 2 - 22px;
@@ -1786,6 +1824,7 @@ export component AppWindow inherits Window {
     in-out property <bool> add-has-qr: false;
     in-out property <string> add-status: "";
     in-out property <string> add-password-hint: "";
+    in-out property <bool> add-sync-history: true;
     in-out property <string> current-chat-name: "";
     in-out property <string> current-chat-jid: "";
     in-out property <image> current-chat-avatar;
@@ -1931,8 +1970,14 @@ export component AppWindow inherits Window {
     callback account-toggle-connection(string);
     callback account-remove(string);
     callback account-rename(string, string);
+    callback account-set-color(string, string);
+    callback account-set-setting(string, string, bool);
     in-out property <string> account-editing: "";
     in-out property <string> account-confirm-remove: "";
+    in-out property <string> account-expanded: "";
+    in-out property <bool> lightbox-open: false;
+    in-out property <image> lightbox-image;
+    in-out property <[ProfileAccountEntry]> profile-other-accounts: [];
     callback add-account(string);
     callback add-account-close();
     callback onboarding-lang-selected(int);
@@ -1991,7 +2036,7 @@ export component AppWindow inherits Window {
     callback update-install();
     callback update-open-release();
     callback update-dismiss();
-    callback open-contact-chat(string, string);
+    callback open-contact-chat(string, string, string);
     callback open-search-message(string, string, string);
     callback chat-search-changed(string);
     callback chat-search-step(int);
@@ -2468,12 +2513,11 @@ export component AppWindow inherits Window {
                                                     padding-bottom: 10px;
                                                     spacing: 10px;
                                                     Rectangle {
-                                                        width: 9px;
-                                                        height: 9px;
-                                                        border-radius: 4.5px;
+                                                        width: 10px;
+                                                        height: 10px;
+                                                        border-radius: 5px;
                                                         y: 16px;
-                                                        background: !acc.connected ? Theme.fg-muted :
-                                                            acc.platform == "telegram" ? Theme.cyan : Theme.green;
+                                                        background: acc.badge-color;
                                                     }
                                                     VerticalLayout {
                                                         alignment: center;
@@ -2485,7 +2529,7 @@ export component AppWindow inherits Window {
                                                             // modo edição: campo inline substitui o rótulo
                                                             if root.account-editing != acc.id: Text {
                                                                 text: acc.label;
-                                                                color: Theme.fg;
+                                                                color: acc.connected ? Theme.fg : Theme.red;
                                                                 font-size: 13.5px;
                                                                 font-weight: 600;
                                                                 vertical-alignment: center;
@@ -2539,7 +2583,27 @@ export component AppWindow inherits Window {
                                                             font-size: 10.5px;
                                                         }
                                                     }
-                                                    // ações: renomear/salvar, padrão, conexão, remover
+                                                    // ações: detalhes/cor/privacidade, renomear, padrão, conexão, remover
+                                                    Rectangle {
+                                                        width: 30px;
+                                                        height: 26px;
+                                                        border-radius: 7px;
+                                                        y: 8px;
+                                                        background: root.account-expanded == acc.id ? Theme.purple-dim : (det-ta.has-hover ? Theme.elevated : transparent);
+                                                        det-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.account-expanded = root.account-expanded == acc.id ? "" : acc.id;
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: "⚙";
+                                                            color: root.account-expanded == acc.id ? Theme.purple : Theme.fg-secondary;
+                                                            font-size: 13px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
                                                     Rectangle {
                                                         width: 30px;
                                                         height: 26px;
@@ -2626,6 +2690,80 @@ export component AppWindow inherits Window {
                                                         }
                                                     }
                                                 }
+                                                // detalhes expandidos da conta: cor da badge + privacidade por conta
+                                                if root.account-expanded == acc.id: Rectangle {
+                                                    background: Theme.canvas;
+                                                    border-radius: 10px;
+                                                    VerticalLayout {
+                                                        padding: 14px;
+                                                        spacing: 10px;
+                                                        // Seletor de cor da badge (paleta Dracula + hex livre)
+                                                        HorizontalLayout {
+                                                            spacing: 8px;
+                                                            alignment: start;
+                                                            Text {
+                                                                text: "Cor da badge:";
+                                                                color: Theme.fg-secondary;
+                                                                font-size: 12px;
+                                                                vertical-alignment: center;
+                                                            }
+                                                            for hex in ["#50fa7b", "#8be9fd", "#bd93f9", "#ffb86c", "#ff5555", "#ff79c6", "#f1fa8c"]: Rectangle {
+                                                                width: 22px;
+                                                                height: 22px;
+                                                                border-radius: 11px;
+                                                                background: hex == "#50fa7b" ? #50fa7b :
+                                                                            hex == "#8be9fd" ? #8be9fd :
+                                                                            hex == "#bd93f9" ? #bd93f9 :
+                                                                            hex == "#ffb86c" ? #ffb86c :
+                                                                            hex == "#ff5555" ? #ff5555 :
+                                                                            hex == "#ff79c6" ? #ff79c6 : #f1fa8c;
+                                                                border-width: acc.color-hex == hex ? 2px : 1px;
+                                                                border-color: acc.color-hex == hex ? Theme.fg : #00000044;
+                                                                TouchArea {
+                                                                    mouse-cursor: pointer;
+                                                                    clicked => { root.account-set-color(acc.id, hex); }
+                                                                }
+                                                            }
+                                                            Rectangle {
+                                                                width: 82px;
+                                                                height: 24px;
+                                                                border-radius: 6px;
+                                                                background: Theme.surface;
+                                                                border-width: 1px;
+                                                                border-color: custom-hex.has-focus ? Theme.purple : Theme.border;
+                                                                custom-hex := TextInput {
+                                                                    x: 6px;
+                                                                    width: parent.width - 12px;
+                                                                    text: acc.color-hex;
+                                                                    color: Theme.fg;
+                                                                    font-size: 11.5px;
+                                                                    vertical-alignment: center;
+                                                                    accepted => { root.account-set-color(acc.id, self.text); }
+                                                                }
+                                                            }
+                                                        }
+                                                        Rectangle { height: 1px; background: Theme.border; }
+                                                        SettingToggleRow {
+                                                            title: I18n.cfg-ticks-title;
+                                                            description: I18n.cfg-ticks-desc;
+                                                            checked: acc.show-delivery-status;
+                                                            toggled(v) => { root.account-set-setting(acc.id, "show_delivery_status", v); }
+                                                        }
+                                                        SettingToggleRow {
+                                                            title: I18n.cfg-read-title;
+                                                            description: I18n.cfg-read-desc;
+                                                            checked: acc.send-read-receipts;
+                                                            toggled(v) => { root.account-set-setting(acc.id, "send_read_receipts", v); }
+                                                        }
+                                                        SettingToggleRow {
+                                                            title: I18n.cfg-typing-title;
+                                                            description: I18n.cfg-typing-desc;
+                                                            checked: acc.send-typing-indicator;
+                                                            show-divider: false;
+                                                            toggled(v) => { root.account-set-setting(acc.id, "send_typing_indicator", v); }
+                                                        }
+                                                    }
+                                                }
                                                 Rectangle {
                                                     height: 1px;
                                                     background: Theme.border;
@@ -2706,51 +2844,6 @@ export component AppWindow inherits Window {
                                                 enabled: root.cfg-notifications-enabled;
                                                 show-divider: false;
                                                 toggled(v) => { root.setting-bool-changed("notifications_preview", v); }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Seção: Privacidade e Confirmações
-                            HorizontalLayout {
-                                alignment: center;
-                                VerticalLayout {
-                                    max-width: 680px;
-                                    horizontal-stretch: 1;
-                                    spacing: 8px;
-
-                                    Text {
-                                        text: I18n.sec-privacy;
-                                        color: Theme.purple;
-                                        font-size: 11px;
-                                        font-weight: 700;
-                                        letter-spacing: 1px;
-                                    }
-                                    Rectangle {
-                                        background: Theme.surface;
-                                        border-width: 1px;
-                                        border-color: Theme.border;
-                                        border-radius: 14px;
-                                        VerticalLayout {
-                                            SettingToggleRow {
-                                                title: I18n.cfg-ticks-title;
-                                                description: I18n.cfg-ticks-desc;
-                                                checked <=> root.cfg-show-delivery-status;
-                                                toggled(v) => { root.setting-bool-changed("show_delivery_status", v); }
-                                            }
-                                            SettingToggleRow {
-                                                title: I18n.cfg-read-title;
-                                                description: I18n.cfg-read-desc;
-                                                checked <=> root.cfg-send-read-receipts;
-                                                toggled(v) => { root.setting-bool-changed("send_read_receipts", v); }
-                                            }
-                                            SettingToggleRow {
-                                                title: I18n.cfg-typing-title;
-                                                description: I18n.cfg-typing-desc;
-                                                checked <=> root.cfg-send-typing-indicator;
-                                                show-divider: false;
-                                                toggled(v) => { root.setting-bool-changed("send_typing_indicator", v); }
                                             }
                                         }
                                     }
@@ -3819,24 +3912,24 @@ export component AppWindow inherits Window {
 
                                     // Aba "Todas" — caixa unificada (Ctrl+0)
                                     Rectangle {
-                                        border-radius: 9px;
-                                        height: 30px;
-                                        background: root.active-account == "" ? Theme.selection : (tab-all-ta.has-hover ? Theme.surface : transparent);
-                                        border-width: root.active-account == "" ? 1px : 0px;
-                                        border-color: #bd93f944;
+                                        border-radius: 14px;
+                                        height: 28px;
+                                        background: root.active-account == "" ? Theme.purple-dim : (tab-all-ta.has-hover ? Theme.elevated : Theme.surface);
+                                        border-width: 1px;
+                                        border-color: root.active-account == "" ? Theme.purple : Theme.border;
                                         tab-all-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.account-tab-selected(""); }
                                         }
                                         HorizontalLayout {
-                                            padding-left: 10px;
-                                            padding-right: 10px;
+                                            padding-left: 11px;
+                                            padding-right: 11px;
                                             spacing: 5px;
                                             Text {
                                                 text: I18n.tab-all;
-                                                color: root.active-account == "" ? Theme.fg : Theme.fg-secondary;
+                                                color: root.active-account == "" ? Theme.purple : Theme.fg-secondary;
                                                 font-size: 12px;
-                                                font-weight: root.active-account == "" ? 700 : 500;
+                                                font-weight: root.active-account == "" ? 600 : 500;
                                                 vertical-alignment: center;
                                             }
                                             if root.total-unread > 0: Rectangle {
@@ -3857,35 +3950,27 @@ export component AppWindow inherits Window {
                                     }
 
                                     // Uma aba por conta (Ctrl+1..9 na ordem)
+                                    // Sem bolinha verde: usa cor personalizada da badge na borda ativa
+                                    // e deixa o nome em vermelho se a conta estiver offline
                                     for acc in root.accounts: Rectangle {
-                                        border-radius: 9px;
-                                        height: 30px;
-                                        background: root.active-account == acc.id ? Theme.selection : (acc-tab-ta.has-hover ? Theme.surface : transparent);
-                                        border-width: root.active-account == acc.id ? 1px : 0px;
-                                        border-color: #bd93f944;
+                                        border-radius: 14px;
+                                        height: 28px;
+                                        background: root.active-account == acc.id ? acc.badge-bg : (acc-tab-ta.has-hover ? Theme.elevated : Theme.surface);
+                                        border-width: 1px;
+                                        border-color: root.active-account == acc.id ? acc.badge-color : Theme.border;
                                         acc-tab-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.account-tab-selected(acc.id); }
                                         }
                                         HorizontalLayout {
-                                            padding-left: 9px;
-                                            padding-right: 9px;
+                                            padding-left: 11px;
+                                            padding-right: 11px;
                                             spacing: 5px;
-                                            // bolinha da plataforma: verde whatsapp, ciano telegram;
-                                            // apagada quando desconectada
-                                            Rectangle {
-                                                width: 8px;
-                                                height: 8px;
-                                                border-radius: 4px;
-                                                y: 11px;
-                                                background: !acc.connected ? Theme.fg-muted :
-                                                    acc.platform == "telegram" ? Theme.cyan : Theme.green;
-                                            }
                                             Text {
                                                 text: acc.label;
-                                                color: root.active-account == acc.id ? Theme.fg : Theme.fg-secondary;
+                                                color: !acc.connected ? Theme.red : (root.active-account == acc.id ? acc.badge-color : Theme.fg-secondary);
                                                 font-size: 12px;
-                                                font-weight: root.active-account == acc.id ? 700 : 500;
+                                                font-weight: root.active-account == acc.id ? 600 : 500;
                                                 vertical-alignment: center;
                                             }
                                             if acc.unread > 0: Rectangle {
@@ -3910,9 +3995,11 @@ export component AppWindow inherits Window {
                                     // "+" — adicionar conta
                                     Rectangle {
                                         width: 28px;
-                                        height: 30px;
-                                        border-radius: 9px;
-                                        background: add-acc-ta.has-hover ? Theme.surface : transparent;
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: add-acc-ta.has-hover ? Theme.elevated : Theme.surface;
+                                        border-width: 1px;
+                                        border-color: add-acc-ta.has-hover ? Theme.purple : Theme.border;
                                         add-acc-ta := TouchArea {
                                             mouse-cursor: pointer;
                                             clicked => { root.add-account-open = true; }
@@ -4029,6 +4116,14 @@ export component AppWindow inherits Window {
                                             root.filter-changed(2);
                                         }
                                     }
+                                    FilterChip {
+                                        label: I18n.filter-channels;
+                                        active: root.chat-filter == 3;
+                                        clicked => {
+                                            root.chat-filter = 3;
+                                            root.filter-changed(3);
+                                        }
+                                    }
                                 }
                             }
 
@@ -4070,13 +4165,13 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                             for c in root.search-contacts: Rectangle {
-                                                height: 50px;
+                                                height: 54px;
                                                 background: sc-ta.has-hover ? Theme.elevated : transparent;
                                                 sc-ta := TouchArea {
                                                     mouse-cursor: pointer;
                                                     clicked => {
                                                         new-chat-input.text = "";
-                                                        root.open-contact-chat(c.jid, c.name);
+                                                        root.open-contact-chat(c.account, c.jid, c.name);
                                                     }
                                                 }
                                                 HorizontalLayout {
@@ -4093,17 +4188,62 @@ export component AppWindow inherits Window {
                                                     }
                                                     VerticalLayout {
                                                         alignment: center;
-                                                        spacing: 2px;
+                                                        spacing: 3px;
                                                         horizontal-stretch: 1;
-                                                        Text {
-                                                            text: c.name;
-                                                            color: Theme.fg;
-                                                            font-size: 13px;
-                                                            font-weight: 600;
-                                                            overflow: elide;
+                                                        HorizontalLayout {
+                                                            spacing: 5px;
+                                                            alignment: start;
+                                                            Text {
+                                                                text: c.name;
+                                                                color: Theme.fg;
+                                                                font-size: 13px;
+                                                                font-weight: 600;
+                                                                overflow: elide;
+                                                                horizontal-stretch: 1;
+                                                            }
+                                                            if c.badge-1 != "": Rectangle {
+                                                                height: 15px;
+                                                                border-radius: 4px;
+                                                                background: c.badge-1-bg;
+                                                                width: sc-b1.preferred-width + 8px;
+                                                                horizontal-stretch: 0;
+                                                                sc-b1 := Text {
+                                                                    text: c.badge-1;
+                                                                    color: c.badge-1-color;
+                                                                    font-size: 8.5px;
+                                                                    font-weight: 700;
+                                                                    width: parent.width;
+                                                                    height: parent.height;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                            if c.badge-2 != "": Rectangle {
+                                                                height: 15px;
+                                                                border-radius: 4px;
+                                                                background: c.badge-2-bg;
+                                                                width: sc-b2.preferred-width + 8px;
+                                                                horizontal-stretch: 0;
+                                                                sc-b2 := Text {
+                                                                    text: c.badge-2;
+                                                                    color: c.badge-2-color;
+                                                                    font-size: 8.5px;
+                                                                    font-weight: 700;
+                                                                    width: parent.width;
+                                                                    height: parent.height;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                            if c.extra-accounts > 0: Text {
+                                                                text: "+" + c.extra-accounts;
+                                                                color: Theme.fg-muted;
+                                                                font-size: 9px;
+                                                                vertical-alignment: center;
+                                                            }
                                                         }
                                                         if c.phone != "": Text {
-                                                            text: c.phone;
+                                                            text: c.phone + (c.has-diff ? " · nomes diferentes" : "");
                                                             color: Theme.fg-muted;
                                                             font-size: 11px;
                                                             overflow: elide;
@@ -4530,7 +4670,11 @@ export component AppWindow inherits Window {
                                             open-document(id, path) => { root.open-document(id, path); }
                                             save-document(id, path, name) => { root.save-document(id, path, name); }
                                             toggle-select(id) => { root.toggle-forward-select(id); }
-                                            open-contact(phone, name) => { root.open-contact-chat(phone, name); }
+                                            open-contact(phone, name) => { root.open-contact-chat("", phone, name); }
+                                            open-image(img) => {
+                                                root.lightbox-image = img;
+                                                root.lightbox-open = true;
+                                            }
                                         }
                                     }
                                 }
@@ -5578,6 +5722,58 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
+                                    // Dados do mesmo contato em outras contas (destaca diferenças de nome)
+                                    if root.profile-other-accounts.length > 0: VerticalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "EM OUTRAS CONTAS";
+                                            color: Theme.purple;
+                                            font-size: 11px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.8px;
+                                        }
+                                        Rectangle {
+                                            background: Theme.surface;
+                                            border-width: 1px;
+                                            border-color: Theme.border;
+                                            border-radius: 12px;
+                                            VerticalLayout {
+                                                padding: 10px;
+                                                spacing: 8px;
+                                                for oa in root.profile-other-accounts: HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    Rectangle {
+                                                        height: 18px;
+                                                        border-radius: 5px;
+                                                        background: oa.badge-bg;
+                                                        width: oa-b.preferred-width + 10px;
+                                                        horizontal-stretch: 0;
+                                                        oa-b := Text {
+                                                            text: (oa.platform == "telegram" ? "TG" : "WA") + " · " + oa.account-label;
+                                                            color: oa.badge-color;
+                                                            font-size: 9px;
+                                                            font-weight: 700;
+                                                            width: parent.width;
+                                                            height: parent.height;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    Text {
+                                                        text: oa.saved-name;
+                                                        color: oa.differs ? Theme.yellow : Theme.fg;
+                                                        font-size: 12.5px;
+                                                        font-weight: oa.differs ? 600 : 400;
+                                                        overflow: elide;
+                                                        horizontal-stretch: 1;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // Mídias recentes compartilhadas
                                     if root.profile-media.length > 0: VerticalLayout {
                                         spacing: 8px;
@@ -5851,6 +6047,44 @@ export component AppWindow inherits Window {
                                                     color: Theme.fg-muted;
                                                     font-size: 11.5px;
                                                 }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 38px;
+                                        border-radius: 9px;
+                                        background: sync-opt-ta.has-hover ? Theme.elevated : transparent;
+                                        sync-opt-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.add-sync-history = !root.add-sync-history; }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 10px;
+                                            alignment: start;
+                                            Rectangle {
+                                                width: 18px;
+                                                height: 18px;
+                                                y: 10px;
+                                                border-radius: 5px;
+                                                background: root.add-sync-history ? Theme.purple : Theme.canvas;
+                                                border-width: 1px;
+                                                border-color: root.add-sync-history ? Theme.purple : Theme.border;
+                                                if root.add-sync-history: Text {
+                                                    text: "✓";
+                                                    color: Theme.rail;
+                                                    font-size: 11px;
+                                                    font-weight: 800;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: I18n.add-sync-history;
+                                                color: Theme.fg-secondary;
+                                                font-size: 12.5px;
+                                                vertical-alignment: center;
                                             }
                                         }
                                     }
@@ -7430,6 +7664,46 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            // Lightbox de imagem em alta resolução (adequa-se à janela)
+            if root.lightbox-open: Rectangle {
+                width: 100%;
+                height: 100%;
+                background: #000000d8;
+                TouchArea {
+                    clicked => { root.lightbox-open = false; }
+                }
+                Image {
+                    source: root.lightbox-image;
+                    x: 40px;
+                    y: 40px;
+                    width: parent.width - 80px;
+                    height: parent.height - 80px;
+                    image-fit: contain;
+                }
+                Rectangle {
+                    x: parent.width - 52px;
+                    y: 16px;
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 18px;
+                    background: lb-close.has-hover ? Theme.elevated : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    lb-close := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.lightbox-open = false; }
+                    }
+                    Text {
+                        text: "✕";
+                        color: Theme.fg;
+                        font-size: 15px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
                     }
                 }
             }

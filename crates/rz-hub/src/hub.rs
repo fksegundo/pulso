@@ -152,6 +152,14 @@ impl AccountHub {
         Ok(entry)
     }
 
+    pub fn set_account_color(&self, id_or_label: &str, color: &str) -> Result<()> {
+        self.inner
+            .registry
+            .write()
+            .map_err(|e| HubError::Internal(format!("lock: {e}")))?
+            .set_color(id_or_label, color)
+    }
+
     pub fn rename_account(&self, id_or_label: &str, new_label: &str) -> Result<()> {
         self.inner
             .registry

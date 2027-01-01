@@ -22,7 +22,7 @@ pub use error::{HubError, Result};
 pub use event::{AccountEvent, UnifiedChat, UnifiedMessage};
 pub use forward::{forward_between, ForwardOutcome};
 pub use hub::{translate_tg_event, translate_wa_event, AccountHub};
-pub use registry::{AccountEntry, AccountRegistry};
+pub use registry::{suggest_color, AccountEntry, AccountRegistry};
 
 /// Plataforma de uma conta/instância.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

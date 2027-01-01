@@ -155,6 +155,7 @@ impl AccountRegistry {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
+        let suggested = suggest_color(platform, self.entries.len());
         let entry = AccountEntry {
             id: id.clone(),
             label: label.to_string(),
@@ -163,7 +164,7 @@ impl AccountRegistry {
             media_dir: dir.join("media"),
             tg_api_id,
             tg_api_hash,
-            color: None,
+            color: Some(suggested.to_string()),
             created_at: now(),
         };
         self.entries.push(entry.clone());
@@ -224,6 +225,26 @@ impl AccountRegistry {
         Ok(entry)
     }
 
+    /// Atualiza a cor da badge da conta (`#rrggbb`).
+    pub fn set_color(&mut self, id_or_label: &str, color: &str) -> Result<()> {
+        let trimmed = color.trim();
+        let valid = trimmed.len() == 7
+            && trimmed.starts_with('#')
+            && trimmed[1..].chars().all(|c| c.is_ascii_hexdigit());
+        if !valid {
+            return Err(HubError::InvalidInput(
+                "cor inválida — use formato #RRGGBB".into(),
+            ));
+        }
+        let target = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id_or_label || e.label.eq_ignore_ascii_case(id_or_label))
+            .ok_or_else(|| HubError::AccountNotFound(id_or_label.into()))?;
+        target.color = Some(trimmed.to_ascii_lowercase());
+        self.save()
+    }
+
     pub fn rename(&mut self, id_or_label: &str, new_label: &str) -> Result<()> {
         let entry = self
             .entries
@@ -246,6 +267,32 @@ impl AccountRegistry {
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
     }
+}
+
+/// Paleta sugerida baseada no tema Dracula para diferenciar contas na UI.
+#[must_use]
+pub fn suggest_color(platform: Platform, index: usize) -> &'static str {
+    const WA_PALETTE: &[&str] = &[
+        "#50fa7b", // verde
+        "#bd93f9", // roxo
+        "#ffb86c", // laranja
+        "#ff5555", // vermelho
+        "#f1fa8c", // amarelo
+        "#ff79c6", // rosa
+    ];
+    const TG_PALETTE: &[&str] = &[
+        "#8be9fd", // ciano
+        "#ff79c6", // rosa
+        "#bd93f9", // roxo
+        "#ffb86c", // laranja
+        "#50fa7b", // verde
+        "#f1fa8c", // amarelo
+    ];
+    let pal = match platform {
+        Platform::WhatsApp => WA_PALETTE,
+        Platform::Telegram => TG_PALETTE,
+    };
+    pal[index % pal.len()]
 }
 
 fn generate_id() -> String {

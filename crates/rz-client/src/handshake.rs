@@ -229,9 +229,13 @@ pub fn device_props(os_name: &str, require_full_sync: bool) -> wa::DeviceProps {
 }
 
 /// Payload de registro: primeiro pareamento (sem usuário ainda).
-pub fn registration_payload(device: &Device, os_name: &str) -> wa::ClientPayload {
+pub fn registration_payload(
+    device: &Device,
+    os_name: &str,
+    require_full_sync: bool,
+) -> wa::ClientPayload {
     let mut payload = base_payload();
-    let props = device_props(os_name, false).encode_to_vec();
+    let props = device_props(os_name, require_full_sync).encode_to_vec();
     payload.device_pairing_data = Some(wa::client_payload::DevicePairingRegistrationData {
         e_regid: Some(device.registration_id.to_be_bytes().to_vec()),
         e_keytype: Some(vec![5]),

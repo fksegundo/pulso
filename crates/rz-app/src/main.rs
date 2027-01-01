@@ -324,20 +324,25 @@ fn load_chats_one(
             if jid == "status@broadcast" {
                 continue;
             }
-            total_unread = total_unread.saturating_add(unread as i32);
             // contatos sincronizados do appstate sem nenhuma interação não
-            // poluem a lista — aparecem ao buscar ou quando há mensagem
+            // poluem a lista nem inflam o contador de não lidas — aparecem
+            // ao buscar ou quando há mensagem
             if needle.is_empty() && last_ts == 0 {
                 continue;
+            }
+            if last_ts > 0 {
+                total_unread = total_unread.saturating_add(unread as i32);
             }
             if chat_filter == 1 && unread == 0 {
                 continue;
             }
-            // grupos: whatsapp usa @g.us; telegram usa prefixo tg:chat/tg:channel
-            let is_group = jid.ends_with("@g.us")
-                || jid.starts_with("tg:chat:")
-                || jid.starts_with("tg:channel:");
+            // grupos: whatsapp @g.us / telegram tg:chat:; canais: @newsletter / tg:channel:
+            let is_group = jid.ends_with("@g.us") || jid.starts_with("tg:chat:");
+            let is_channel = jid.ends_with("@newsletter") || jid.starts_with("tg:channel:");
             if chat_filter == 2 && !is_group {
+                continue;
+            }
+            if chat_filter == 3 && !is_channel {
                 continue;
             }
             let display = name
@@ -544,11 +549,13 @@ fn finish_add_modal(app: &AppWindow, account: &str, pending: &PendingAdd) {
 fn start_account_auth(
     platform_str: &str,
     accounts: &Accounts,
-    hub: &Arc<rz_hub::AccountHub>,
+    bridged: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    ev_tx: &std_mpsc::Sender<UiEvent>,
     pending: &PendingAdd,
     weak: &slint::Weak<AppWindow>,
     rt: &tokio::runtime::Handle,
 ) -> Option<String> {
+    let hub = &accounts.hub;
     let parsed = match platform_str {
         "telegram" => rz_hub::Platform::Telegram,
         _ => rz_hub::Platform::WhatsApp,
@@ -606,9 +613,14 @@ fn start_account_auth(
             },
         ));
     }
-    // instancia o backend antes de disparar o connect assíncrono para evitar
-    // corrida de flock com a thread do Slint ao ler o store logo em seguida
-    let _ = hub.backend(Some(&entry.id));
+    // instancia o backend e liga a ponte de eventos ANTES de disparar o
+    // connect assíncrono: evita corrida de flock e garante que o primeiro
+    // Event::QrCode(ref0) não se perca antes do timer de 400ms
+    let sync_history = weak.upgrade().is_none_or(|a| a.get_add_sync_history());
+    if let Ok(rz_hub::AccountBackend::WhatsApp(wa)) = hub.backend(Some(&entry.id)) {
+        wa.set_require_full_sync(sync_history);
+    }
+    spawn_account_bridges(hub, bridged, ev_tx);
     let hub2 = Arc::clone(hub);
     let id = entry.id.clone();
     rt.spawn(async move {
@@ -1042,7 +1054,6 @@ fn main() -> anyhow::Result<()> {
     let weak2 = weak.clone();
     let acc_sel = Arc::clone(&accounts);
     let rt_read = rt_handle.clone();
-    let cfg_sel = Arc::clone(&settings);
     let gm_sel = Arc::clone(&group_members_cache);
     let notice_sel = notice_tx.clone();
     let md_sel = media_dir.clone();
@@ -1093,11 +1104,10 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = weak2.upgrade() {
             let active = app.get_active_account().to_string();
             reload_chats(&app, &acc_sel, &active, &ui_filter());
+            let cur_name = chat_display_name(&store, &jid);
+            populate_profile_other_accounts(&app, &acc_sel, &account, &jid, &cur_name);
         }
-        let send_receipts = cfg_sel
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send_read_receipts;
+        let send_receipts = settings::AppSettings::load(&store).send_read_receipts;
         let backend = acc_sel.backend(&account);
         let wa = acc_sel.wa(&account);
         let store2 = Arc::clone(&store);
@@ -1375,18 +1385,23 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(std::time::Instant::now),
     ));
     app.on_composing(move || {
-        if !cfg_ty
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send_typing_indicator
-        {
-            return;
-        }
         let (cur_acc, jid) = cc_ty
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if jid.is_empty() {
+            return;
+        }
+        let send_typing = acc_ty.store(&cur_acc).map_or_else(
+            || {
+                cfg_ty
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .send_typing_indicator
+            },
+            |st| settings::AppSettings::load(&st).send_typing_indicator,
+        );
+        if !send_typing {
             return;
         }
         {
@@ -1862,9 +1877,9 @@ fn main() -> anyhow::Result<()> {
     let cc_oc = Arc::clone(&current_chat);
     let weak_oc = weak.clone();
     let acc_oc = Arc::clone(&accounts);
-    app.on_open_contact_chat(move |jid_or_phone, display_name| {
+    app.on_open_contact_chat(move |target_acc, jid_or_phone, display_name| {
         let raw = jid_or_phone.trim();
-        let jid = if raw.contains('@') {
+        let jid = if raw.contains('@') || raw.starts_with("tg:") {
             raw.to_string()
         } else {
             let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
@@ -1873,20 +1888,22 @@ fn main() -> anyhow::Result<()> {
             }
             format!("{digits}@s.whatsapp.net")
         };
-        // contatos sincronizados são whatsapp — a conversa abre na conta da
-        // aba ativa se for whatsapp, senão na conta whatsapp padrão
         let Some(app) = weak_oc.upgrade() else { return };
         let active = app.get_active_account().to_string();
-        let account = acc_oc
-            .compose_account(&active)
-            .filter(|a| acc_oc.wa(a).is_some())
-            .or_else(|| {
-                acc_oc
-                    .entries()
-                    .into_iter()
-                    .find(|e| e.platform == rz_hub::Platform::WhatsApp)
-                    .map(|e| e.id)
-            });
+        let account = if !target_acc.is_empty() && acc_oc.entry(target_acc.as_str()).is_some() {
+            Some(target_acc.to_string())
+        } else {
+            acc_oc
+                .compose_account(&active)
+                .filter(|a| acc_oc.wa(a).is_some())
+                .or_else(|| {
+                    acc_oc
+                        .entries()
+                        .into_iter()
+                        .find(|e| e.platform == rz_hub::Platform::WhatsApp)
+                        .map(|e| e.id)
+                })
+        };
         let Some(account) = account else { return };
         let Some(store) = acc_oc.store(&account) else {
             return;
@@ -1917,6 +1934,8 @@ fn main() -> anyhow::Result<()> {
         reload_chats(&app, &acc2, &active, "");
         load_messages_into(&app, &store, &md, &jid);
         set_current_chat_header(&app, &store, &jid);
+        let cur_name = chat_display_name(&store, &jid);
+        populate_profile_other_accounts(&app, &acc2, &account, &jid, &cur_name);
         app.set_current_chat_account(SharedString::from(account.as_str()));
         app.set_current_chat_via(SharedString::from(via_label(&acc2, &account)));
     });
@@ -2389,9 +2408,7 @@ fn main() -> anyhow::Result<()> {
     let weak_stories = weak.clone();
     app.on_stories_load(move || {
         if let Some(app) = weak_stories.upgrade() {
-            if let Some((cl, st)) = default_wa(&acc_st) {
-                reload_stories(&app, &cl, &st, None);
-            }
+            reload_stories(&app, &acc_st, None);
         }
     });
 
@@ -2399,9 +2416,7 @@ fn main() -> anyhow::Result<()> {
     let weak_stories2 = weak.clone();
     app.on_story_select_author(move |author_jid| {
         if let Some(app) = weak_stories2.upgrade() {
-            if let Some((cl, st)) = default_wa(&acc_st2) {
-                reload_stories(&app, &cl, &st, Some(author_jid.as_str()));
-            }
+            reload_stories(&app, &acc_st2, Some(author_jid.as_str()));
         }
     });
 
@@ -3375,14 +3390,16 @@ fn main() -> anyhow::Result<()> {
     // modal pelo estado — whatsapp cai direto no QR; telegram escolhe o fluxo
     let weak_add = weak.clone();
     let acc_add = Arc::clone(&accounts);
-    let hub_add = Arc::clone(&hub);
+    let bridged_add = Arc::clone(&bridged);
+    let ev_tx_add = ev_tx.clone();
     let rt_add = rt_handle.clone();
     let pending_add_cb = Arc::clone(&pending_add);
     app.on_add_account(move |platform| {
         let _ = start_account_auth(
             platform.as_ref(),
             &acc_add,
-            &hub_add,
+            &bridged_add,
+            &ev_tx_add,
             &pending_add_cb,
             &weak_add,
             &rt_add,
@@ -3431,6 +3448,8 @@ fn main() -> anyhow::Result<()> {
     let weak_onb = weak.clone();
     let acc_onb = Arc::clone(&accounts);
     let hub_onb = Arc::clone(&hub);
+    let bridged_onb = Arc::clone(&bridged);
+    let ev_tx_onb = ev_tx.clone();
     let rt_onb = rt_handle.clone();
     let pending_onb = Arc::clone(&pending_add);
     let cfg_onb = Arc::clone(&settings);
@@ -3447,7 +3466,8 @@ fn main() -> anyhow::Result<()> {
             let created = start_account_auth(
                 &platform_str,
                 &acc_onb,
-                &hub_onb,
+                &bridged_onb,
+                &ev_tx_onb,
                 &pending_onb,
                 &weak_onb,
                 &rt_onb,
@@ -3797,6 +3817,59 @@ fn main() -> anyhow::Result<()> {
         }
         if let Some(app) = weak_rn.upgrade() {
             reload_account_tabs(&app, &acc_rn);
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_rn, &active, &ui_filter());
+        }
+    });
+
+    let hub_col = Arc::clone(&hub);
+    let acc_col = Arc::clone(&accounts);
+    let weak_col = weak.clone();
+    app.on_account_set_color(move |id, hex| {
+        if let Err(e) = hub_col.set_account_color(&id, &hex) {
+            tracing::warn!("cor da conta {id}: {e}");
+            return;
+        }
+        if let Some(app) = weak_col.upgrade() {
+            reload_account_tabs(&app, &acc_col);
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_col, &active, &ui_filter());
+        }
+    });
+
+    let acc_cfg = Arc::clone(&accounts);
+    let weak_acfg = weak.clone();
+    let cfg_def_sync = Arc::clone(&settings);
+    app.on_account_set_setting(move |id, key, val| {
+        let Some(st) = acc_cfg.store(&id) else {
+            return;
+        };
+        let mut s = settings::AppSettings::load(&st);
+        if matches!(
+            key.as_str(),
+            "show_delivery_status" | "send_read_receipts" | "send_typing_indicator"
+        ) {
+            s.set_bool_key(&st, key.as_str(), val);
+        } else {
+            return;
+        }
+        if acc_cfg.default_id().as_deref() == Some(id.as_str()) {
+            let mut g = cfg_def_sync
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match key.as_str() {
+                "show_delivery_status" => g.show_delivery_status = val,
+                "send_read_receipts" => g.send_read_receipts = val,
+                "send_typing_indicator" => g.send_typing_indicator = val,
+                _ => {}
+            }
+        }
+        if let Some(app) = weak_acfg.upgrade() {
+            if key == "show_delivery_status" && acc_cfg.default_id().as_deref() == Some(id.as_str())
+            {
+                app.set_cfg_show_delivery_status(val);
+            }
+            reload_account_tabs(&app, &acc_cfg);
         }
     });
 
@@ -3989,9 +4062,7 @@ fn main() -> anyhow::Result<()> {
                     app.set_group_feedback(SharedString::from("Nome do grupo atualizado!"));
                     dirty_chats = true;
                 } else if note == "reload-stories" {
-                    if let Some((cl, st)) = default_wa(&acc_timer) {
-                        reload_stories(&app, &cl, &st, None);
-                    }
+                    reload_stories(&app, &acc_timer, None);
                 } else if note == "update-found" {
                     app.set_update_busy(false);
                     let rel_cloned = pr_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -4160,7 +4231,7 @@ fn main() -> anyhow::Result<()> {
                                     // conversa aberta: não vira badge e já sai lida (se habilitado)
                                     if !msg.from_me {
                                         let _ = store_ev.chat_set_unread(&cur, 0);
-                                        if cfg_snap.send_read_receipts {
+                                        if settings::AppSettings::load(&store_ev).send_read_receipts {
                                             if let Some(client) = acc_timer.wa(&account) {
                                                 let chat = cur;
                                                 let mid = msg.id.clone();
@@ -4303,8 +4374,8 @@ fn main() -> anyhow::Result<()> {
     // principal; a lista já nasce agregando todas as contas ("Todas")
     if let Some((cl, st)) = default_wa(&accounts) {
         load_my_profile(&app, &cl, &st);
-        reload_stories(&app, &cl, &st, None);
     }
+    reload_stories(&app, &accounts, None);
     let reopen_last = settings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4783,44 +4854,72 @@ fn is_story_active(ts: i64, kind: &str, now_ts: i64) -> bool {
     now_ts.saturating_sub(ts) < STORY_TTL_SECS
 }
 
-/// carrega Status / Stories recebidos (`status@broadcast`) agrupados por autor
-fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_author: Option<&str>) {
+/// carrega Status / Stories recebidos (`status@broadcast`) agregando todas as
+/// contas `WhatsApp` (ou só a conta selecionada na aba ativa)
+fn reload_stories(app: &AppWindow, accounts: &Accounts, selected_author: Option<&str>) {
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let own_jid = client.device().jid.map_or_else(
-        || "me@s.whatsapp.net".into(),
-        |j| {
-            j.parse::<rz_client::Jid>()
-                .map(|p| p.to_non_ad().to_string())
-                .unwrap_or(j)
-        },
-    );
+    let active_acc = app.get_active_account().to_string();
+    let own_jid = default_wa(accounts)
+        .and_then(|(cl, _)| cl.device().jid)
+        .map_or_else(
+            || "me@s.whatsapp.net".into(),
+            |j| {
+                j.parse::<rz_client::Jid>()
+                    .map(|p| p.to_non_ad().to_string())
+                    .unwrap_or(j)
+            },
+        );
     app.set_my_story_jid(SharedString::from(own_jid.as_str()));
 
-    let msgs = store
-        .messages_for_chat("status@broadcast", 200, None)
-        .unwrap_or_default();
-    let mut grouped: std::collections::BTreeMap<String, Vec<rz_store::StoredMessage>> =
-        std::collections::BTreeMap::new();
+    let mut grouped: std::collections::BTreeMap<
+        String,
+        Vec<(rz_store::StoredMessage, Arc<Store>, std::path::PathBuf)>,
+    > = std::collections::BTreeMap::new();
     let mut latest_ts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
-    for m in msgs {
-        if !is_story_active(m.ts, &m.kind, now_ts) {
+    let mut author_store: std::collections::HashMap<String, Arc<Store>> =
+        std::collections::HashMap::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for entry in accounts.entries() {
+        if entry.platform != rz_hub::Platform::WhatsApp {
             continue;
         }
-        let canonical = if m.from_me {
-            own_jid.clone()
-        } else {
-            match m.sender.split_once('@') {
-                Some((u, s)) => format!("{}@{}", u.split(':').next().unwrap_or(u), s),
-                None => m.sender.clone(),
-            }
-        };
-        let entry = latest_ts.entry(canonical.clone()).or_insert(0);
-        if m.ts > *entry {
-            *entry = m.ts;
+        if !active_acc.is_empty() && entry.id != active_acc {
+            continue;
         }
-        grouped.entry(canonical).or_default().push(m);
+        let Some(store) = accounts.store(&entry.id) else {
+            continue;
+        };
+        let media_dir = accounts.media_dir(&entry.id).unwrap_or_default();
+        let msgs = store
+            .messages_for_chat("status@broadcast", 200, None)
+            .unwrap_or_default();
+        for m in msgs {
+            if !is_story_active(m.ts, &m.kind, now_ts) || !seen_ids.insert(m.msg_id.clone()) {
+                continue;
+            }
+            let canonical = if m.from_me {
+                own_jid.clone()
+            } else {
+                match m.sender.split_once('@') {
+                    Some((u, s)) => format!("{}@{}", u.split(':').next().unwrap_or(u), s),
+                    None => m.sender.clone(),
+                }
+            };
+            let ts_entry = latest_ts.entry(canonical.clone()).or_insert(0);
+            if m.ts > *ts_entry {
+                *ts_entry = m.ts;
+            }
+            author_store
+                .entry(canonical.clone())
+                .or_insert_with(|| Arc::clone(&store));
+            grouped
+                .entry(canonical)
+                .or_default()
+                .push((m, Arc::clone(&store), media_dir.clone()));
+        }
     }
 
     // "Meu status" fica separado no topo da sidebar
@@ -4837,9 +4936,10 @@ fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_auth
         .iter()
         .filter(|(jid, _)| *jid != &own_jid)
         .map(|(jid, list)| {
-            let name = chat_display_name(store, jid);
+            let st = author_store.get(jid);
+            let name = st.map_or_else(|| jid.clone(), |s| chat_display_name(s, jid));
             let ts = latest_ts.get(jid).copied().unwrap_or(0);
-            let (avatar, has_avatar) = avatar_image(store, jid);
+            let (avatar, has_avatar) = st.map(|s| avatar_image(s, jid)).unwrap_or_default();
             (
                 ts,
                 StoryAuthor {
@@ -4874,15 +4974,17 @@ fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_auth
 
     let mut entries = Vec::new();
     if let Some(mut list) = grouped.remove(&chosen) {
-        list.reverse();
+        list.sort_by_key(|(m, _, _)| m.ts);
         let author_name = if chosen == own_jid {
             "Meu status".to_string()
         } else {
-            chat_display_name(store, &chosen)
+            author_store
+                .get(&chosen)
+                .map_or_else(|| chosen.clone(), |s| chat_display_name(s, &chosen))
         };
-        for m in list {
+        for (m, _, media_dir) in list {
             let img_path = if m.kind == "video" {
-                let tp = client.media_dir().join(format!("{}.thumb.jpg", m.msg_id));
+                let tp = media_dir.join(format!("{}.thumb.jpg", m.msg_id));
                 tp.exists().then(|| tp.to_string_lossy().into_owned())
             } else if m.kind == "image" || m.kind == "sticker" {
                 m.media_path.clone()
@@ -4941,10 +5043,53 @@ fn set_current_chat_header(app: &AppWindow, store: &Store, jid: &str) {
     app.set_pinned_text(SharedString::from(""));
 }
 
+/// Converte `#RRGGBB` em `(cor sólida, fundo translúcido, hex normalizado)`.
+fn parse_badge_hex(hex: &str) -> (slint::Color, slint::Color, String) {
+    let trimmed = hex.trim();
+    if trimmed.len() == 7 && trimmed.starts_with('#') {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&trimmed[1..3], 16),
+            u8::from_str_radix(&trimmed[3..5], 16),
+            u8::from_str_radix(&trimmed[5..7], 16),
+        ) {
+            return (
+                slint::Color::from_rgb_u8(r, g, b),
+                slint::Color::from_argb_u8(0x28, r, g, b),
+                trimmed.to_ascii_lowercase(),
+            );
+        }
+    }
+    (
+        slint::Color::from_rgb_u8(0x50, 0xfa, 0x7b),
+        slint::Color::from_argb_u8(0x28, 0x50, 0xfa, 0x7b),
+        "#50fa7b".into(),
+    )
+}
+
+fn account_badge_colors(
+    entry: &rz_hub::AccountEntry,
+    index: usize,
+) -> (slint::Color, slint::Color, String) {
+    let hex = entry
+        .color
+        .as_deref()
+        .unwrap_or_else(|| rz_hub::suggest_color(entry.platform, index));
+    parse_badge_hex(hex)
+}
+
 /// Recarrega a lista de conversas respeitando a aba ativa: "" agrega todas
 /// as contas (visão "Todas"), senão só a conta selecionada. Cada linha
 /// carrega conta/plataforma para a pílula visual e o roteamento de clique.
 fn reload_chats(app: &AppWindow, accounts: &Accounts, active_account: &str, filter: &str) {
+    let entries = accounts.entries();
+    let colors: std::collections::HashMap<String, (slint::Color, slint::Color)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let (fg, bg, _) = account_badge_colors(e, i);
+            (e.id.clone(), (fg, bg))
+        })
+        .collect();
     let (chats, total_unread) = load_chats(accounts, active_account, filter, ui_chat_filter());
     let model = VecModel::from_iter(chats.iter().map(|c| {
         let (avatar, has_avatar) = accounts
@@ -4954,11 +5099,17 @@ fn reload_chats(app: &AppWindow, accounts: &Accounts, active_account: &str, filt
         let is_group = c.jid.ends_with("@g.us")
             || c.jid.starts_with("tg:chat:")
             || c.jid.starts_with("tg:channel:");
+        let (badge_color, badge_bg) = colors.get(&c.account).copied().unwrap_or_else(|| {
+            let (fg, bg, _) = parse_badge_hex("#50fa7b");
+            (fg, bg)
+        });
         ChatItem {
             jid: SharedString::from(&*c.jid),
             account: SharedString::from(&*c.account),
             platform: SharedString::from(&*c.platform),
             account_label: SharedString::from(&*c.account_label),
+            badge_color,
+            badge_bg,
             name: SharedString::from(&*c.name),
             initial: SharedString::from(initial_of(&c.name)),
             preview: SharedString::from(&*c.preview),
@@ -4977,7 +5128,8 @@ fn reload_chats(app: &AppWindow, accounts: &Accounts, active_account: &str, filt
 }
 
 /// Publica o modelo de abas de contas na sidebar: cada entrada com não
-/// lidas agregadas da própria conta e estado de conexão ao vivo.
+/// lidas reais (apenas conversas visíveis com `last_ts > 0`), cor e
+/// configurações de privacidade próprias da conta.
 fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
     let states: std::collections::HashMap<String, rz_hub::AccountState> = accounts
         .hub
@@ -4985,18 +5137,25 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
         .into_iter()
         .map(|(e, st)| (e.id, st))
         .collect();
-    let tabs = VecModel::from_iter(accounts.entries().into_iter().map(|e| {
-        let unread = accounts
-            .store(&e.id)
+    let tabs = VecModel::from_iter(accounts.entries().into_iter().enumerate().map(|(i, e)| {
+        let store_opt = accounts.store(&e.id);
+        let unread = store_opt
+            .as_ref()
             .and_then(|st| st.chats().ok())
             .map_or(0, |chats| {
                 chats
                     .iter()
+                    .filter(|(jid, _, last_ts, _)| jid != "status@broadcast" && *last_ts > 0)
                     .map(|(_, _, _, u)| *u as i32)
                     .fold(0i32, i32::saturating_add)
             });
+        let acc_cfg = store_opt
+            .as_ref()
+            .map(|st| settings::AppSettings::load(st))
+            .unwrap_or_default();
         let state = states.get(&e.id);
         let connected = matches!(state, Some(rz_hub::AccountState::Connected));
+        let (badge_color, badge_bg, color_hex) = account_badge_colors(&e, i);
         AccountTabItem {
             id: SharedString::from(e.id.as_str()),
             label: SharedString::from(e.label.as_str()),
@@ -5008,6 +5167,12 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
             connected,
             state: SharedString::from(state.map_or("disconnected", rz_hub::AccountState::name)),
             is_default: accounts.default_id().as_deref() == Some(e.id.as_str()),
+            badge_color,
+            badge_bg,
+            color_hex: SharedString::from(color_hex),
+            send_read_receipts: acc_cfg.send_read_receipts,
+            send_typing_indicator: acc_cfg.send_typing_indicator,
+            show_delivery_status: acc_cfg.show_delivery_status,
         }
     }));
     let any_connected = states
@@ -5182,6 +5347,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
 }
 
 fn build_contact_items(store: &Store, query: &str, limit: usize) -> ModelRc<ContactItem> {
+    let (def_fg, def_bg, _) = parse_badge_hex("#50fa7b");
     let items: Vec<ContactItem> = store
         .search_contacts(query, limit)
         .unwrap_or_default()
@@ -5189,28 +5355,135 @@ fn build_contact_items(store: &Store, query: &str, limit: usize) -> ModelRc<Cont
         .map(|(jid, name)| {
             let phone = resolve_phone_display(store, &jid);
             ContactItem {
+                account: SharedString::from(""),
                 initial: SharedString::from(initial_of(&name)),
                 color_index: avatar_color_index(&jid),
                 jid: SharedString::from(jid),
                 name: SharedString::from(name),
                 phone: SharedString::from(phone),
+                badge_1: SharedString::from(""),
+                badge_1_color: def_fg,
+                badge_1_bg: def_bg,
+                badge_2: SharedString::from(""),
+                badge_2_color: def_fg,
+                badge_2_bg: def_bg,
+                extra_accounts: 0,
+                has_diff: false,
             }
         })
         .collect();
     ModelRc::new(VecModel::from(items))
 }
 
-/// Busca global agregada: contatos e mensagens de todas as contas visíveis
-/// na aba ativa. Mensagens carregam conta+plataforma para o clique abrir a
-/// conversa na conta certa — sem isso um resultado de telegram abriria no
-/// store errado e pareceria vazio.
+/// Chave canônica de agrupamento de contato entre contas: dígitos do telefone
+/// resolvido (ou parte do usuário do JID quando não há telefone).
+fn contact_group_key(store: &Store, jid: &str) -> String {
+    let phone = resolve_phone_display(store, jid);
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() >= 8 {
+        return digits;
+    }
+    let user = jid.split('@').next().unwrap_or(jid);
+    let user_digits: String = user.chars().filter(char::is_ascii_digit).collect();
+    if user_digits.len() >= 8 {
+        user_digits
+    } else {
+        jid.to_lowercase()
+    }
+}
+
+/// Popula a seção "EM OUTRAS CONTAS" no painel de perfil quando o mesmo
+/// contato (por telefone/usuário) existe em outra conta, destacando se o
+/// nome salvo difere.
+fn populate_profile_other_accounts(
+    app: &AppWindow,
+    accounts: &Accounts,
+    current_account: &str,
+    current_jid: &str,
+    current_name: &str,
+) {
+    let Some(cur_store) = accounts.store(current_account) else {
+        app.set_profile_other_accounts(ModelRc::new(VecModel::from(
+            Vec::<ProfileAccountEntry>::new(),
+        )));
+        return;
+    };
+    let target_key = contact_group_key(&cur_store, current_jid);
+    if target_key.is_empty() || current_jid.ends_with("@g.us") {
+        app.set_profile_other_accounts(ModelRc::new(VecModel::from(
+            Vec::<ProfileAccountEntry>::new(),
+        )));
+        return;
+    }
+    let mut others = Vec::new();
+    for (idx, entry) in accounts.entries().into_iter().enumerate() {
+        if entry.id == current_account {
+            continue;
+        }
+        let Some(st) = accounts.store(&entry.id) else {
+            continue;
+        };
+        let mut found_name: Option<String> = None;
+        if let Ok(chats) = st.chats() {
+            for (jid, name, _, _) in chats {
+                if jid == "status@broadcast" || jid.ends_with("@g.us") {
+                    continue;
+                }
+                if contact_group_key(&st, &jid) == target_key {
+                    let disp = name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| chat_display_name(&st, &jid));
+                    found_name = Some(disp);
+                    break;
+                }
+            }
+        }
+        if found_name.is_none() && entry.platform == rz_hub::Platform::WhatsApp {
+            if let Ok(contacts) = st.search_contacts(&target_key, 10) {
+                if let Some((_, name)) = contacts
+                    .into_iter()
+                    .find(|(j, _)| contact_group_key(&st, j) == target_key)
+                {
+                    found_name = Some(name);
+                }
+            }
+        }
+        if let Some(saved_name) = found_name {
+            let (badge_color, badge_bg, _) = account_badge_colors(&entry, idx);
+            let differs = !saved_name.eq_ignore_ascii_case(current_name);
+            others.push(ProfileAccountEntry {
+                account_label: SharedString::from(entry.label.as_str()),
+                platform: SharedString::from(match entry.platform {
+                    rz_hub::Platform::WhatsApp => "whatsapp",
+                    rz_hub::Platform::Telegram => "telegram",
+                }),
+                badge_color,
+                badge_bg,
+                saved_name: SharedString::from(saved_name),
+                differs,
+            });
+        }
+    }
+    app.set_profile_other_accounts(ModelRc::new(VecModel::from(others)));
+}
+
+/// Busca global agregada: contatos (agrupados entre contas com badges e
+/// indicação de nomes diferentes) e mensagens de todas as contas visíveis.
 fn update_global_search_results(
     app: &AppWindow,
     accounts: &Accounts,
     active_account: &str,
     query: &str,
 ) {
-    use slint::Model;
+    struct GroupedContact {
+        primary_account: String,
+        primary_jid: String,
+        primary_name: String,
+        phone: String,
+        badges: Vec<(String, slint::Color, slint::Color)>,
+        names: Vec<String>,
+    }
+
     let q = query.trim();
     if q.is_empty() {
         app.set_search_contacts(ModelRc::new(VecModel::from(Vec::<ContactItem>::new())));
@@ -5218,45 +5491,90 @@ fn update_global_search_results(
         return;
     }
 
-    // Evita repetir contatos que já estão na lista filtrada de conversas acima
-    let existing: std::collections::HashSet<String> = {
-        let model = app.get_chats();
-        (0..model.row_count())
-            .filter_map(|i| {
-                model
-                    .row_data(i)
-                    .map(|c| format!("{}|{}", c.account, c.jid))
-            })
-            .collect()
-    };
-
-    let mut contacts: Vec<ContactItem> = Vec::new();
+    let mut grouped: Vec<(String, GroupedContact)> = Vec::new();
     let mut msgs: Vec<(i64, SearchMsgItem)> = Vec::new();
-    for entry in accounts.entries() {
+    let needle = q.to_lowercase();
+
+    for (idx, entry) in accounts.entries().into_iter().enumerate() {
         if !active_account.is_empty() && entry.id != active_account {
             continue;
         }
         let Some(store) = accounts.store(&entry.id) else {
             continue;
         };
-        // contatos sincronizados só existem no whatsapp — telegram resolve
-        // usuários sob demanda pela nuvem, não por lista local
+        let (badge_color, badge_bg, _) = account_badge_colors(&entry, idx);
+        let plat_short = match entry.platform {
+            rz_hub::Platform::WhatsApp => "WA",
+            rz_hub::Platform::Telegram => "TG",
+        };
+        let badge_text = format!("{plat_short} · {}", entry.label);
+
+        let mut acc_matches: Vec<(String, String)> = Vec::new();
         if entry.platform == rz_hub::Platform::WhatsApp {
-            contacts.extend(
-                store
-                    .search_contacts(q, 20)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(jid, _)| !existing.contains(&format!("{}|{}", entry.id, jid)))
-                    .map(|(jid, name)| ContactItem {
-                        initial: SharedString::from(initial_of(&name)),
-                        color_index: avatar_color_index(&jid),
-                        phone: SharedString::from(resolve_phone_display(&store, &jid)),
-                        jid: SharedString::from(jid),
-                        name: SharedString::from(name),
-                    }),
-            );
+            acc_matches.extend(store.search_contacts(q, 30).unwrap_or_default());
+            // inclui contatos sincronizados no chats (mesmo com last_ts == 0)
+            if let Ok(chats) = store.chats() {
+                for (jid, name, _, _) in chats {
+                    if jid == "status@broadcast" || jid.ends_with("@g.us") {
+                        continue;
+                    }
+                    let disp = name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| chat_display_name(&store, &jid));
+                    let phone = resolve_phone_display(&store, &jid);
+                    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+                    if (disp.to_lowercase().contains(&needle)
+                        || jid.to_lowercase().contains(&needle)
+                        || phone.to_lowercase().contains(&needle)
+                        || digits.contains(&needle))
+                        && !acc_matches.iter().any(|(j, _)| j == &jid)
+                    {
+                        acc_matches.push((jid, disp));
+                    }
+                }
+            }
+        } else if let Ok(chats) = store.chats() {
+            for (jid, name, _, _) in chats {
+                let disp = name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| chat_display_name(&store, &jid));
+                if disp.to_lowercase().contains(&needle) || jid.to_lowercase().contains(&needle) {
+                    acc_matches.push((jid, disp));
+                }
+            }
         }
+
+        for (jid, name) in acc_matches {
+            let gkey = contact_group_key(&store, &jid);
+            let phone = resolve_phone_display(&store, &jid);
+            if let Some((_, existing_c)) = grouped.iter_mut().find(|(k, _)| k == &gkey) {
+                if !existing_c.badges.iter().any(|(b, _, _)| b == &badge_text) {
+                    existing_c
+                        .badges
+                        .push((badge_text.clone(), badge_color, badge_bg));
+                }
+                if !existing_c
+                    .names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&name))
+                {
+                    existing_c.names.push(name);
+                }
+            } else {
+                grouped.push((
+                    gkey,
+                    GroupedContact {
+                        primary_account: entry.id.clone(),
+                        primary_jid: jid,
+                        primary_name: name.clone(),
+                        phone,
+                        badges: vec![(badge_text.clone(), badge_color, badge_bg)],
+                        names: vec![name],
+                    },
+                ));
+            }
+        }
+
         if q.chars().count() >= 2 {
             let platform = match entry.platform {
                 rz_hub::Platform::WhatsApp => "whatsapp",
@@ -5291,6 +5609,42 @@ fn update_global_search_results(
             );
         }
     }
+
+    let (def_fg, def_bg, _) = parse_badge_hex("#50fa7b");
+    let contacts: Vec<ContactItem> = grouped
+        .into_iter()
+        .take(30)
+        .map(|(_, c)| {
+            let (b1, b1c, b1bg) = c
+                .badges
+                .first()
+                .cloned()
+                .unwrap_or_else(|| (String::new(), def_fg, def_bg));
+            let (b2, b2c, b2bg) = c
+                .badges
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| (String::new(), def_fg, def_bg));
+            let extra = c.badges.len().saturating_sub(2) as i32;
+            ContactItem {
+                account: SharedString::from(c.primary_account),
+                initial: SharedString::from(initial_of(&c.primary_name)),
+                color_index: avatar_color_index(&c.primary_jid),
+                jid: SharedString::from(c.primary_jid),
+                name: SharedString::from(c.primary_name),
+                phone: SharedString::from(c.phone),
+                badge_1: SharedString::from(b1),
+                badge_1_color: b1c,
+                badge_1_bg: b1bg,
+                badge_2: SharedString::from(b2),
+                badge_2_color: b2c,
+                badge_2_bg: b2bg,
+                extra_accounts: extra,
+                has_diff: c.names.len() > 1,
+            }
+        })
+        .collect();
+
     // os mais recentes primeiro, independente da conta de origem
     msgs.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
     let msgs: Vec<SearchMsgItem> = msgs.into_iter().map(|(_, m)| m).collect();
