@@ -720,3 +720,381 @@ pub fn image_to_avatar_jpeg(path: &Path) -> Result<Vec<u8>, String> {
     let _ = std::fs::remove_file(&out);
     Ok(bytes)
 }
+
+/// Origem detectada de uma imagem na área de transferência (Wayland, X11 ou arquivo copiado).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardImageSource {
+    WlPaste(String),
+    Xclip(String),
+    FilePath(PathBuf),
+}
+
+/// Imagem colada pronta para pré-visualização no Slint e envio via WhatsApp.
+#[derive(Clone, Debug)]
+pub struct PastedImage {
+    pub path: PathBuf,
+    pub mime: String,
+}
+
+const PREFERRED_IMAGE_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/bmp",
+    "image/x-bmp",
+    "image/tiff",
+    "image/gif",
+];
+
+fn pick_image_mime(types: &[&str]) -> Option<String> {
+    for &wanted in PREFERRED_IMAGE_MIMES {
+        if types.iter().any(|t| t.trim().eq_ignore_ascii_case(wanted)) {
+            return Some(wanted.to_string());
+        }
+    }
+    None
+}
+
+fn is_supported_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_file_uri_image(uri_list: &str) -> Option<PathBuf> {
+    for raw_line in uri_list.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line == "copy" || line == "cut" {
+            continue;
+        }
+        let rest = line
+            .strip_prefix("file://localhost/")
+            .map(|p| format!("/{p}"))
+            .or_else(|| line.strip_prefix("file://").map(str::to_string));
+        let Some(encoded_path) = rest else {
+            continue;
+        };
+        let decoded = percent_decode(&encoded_path);
+        let path = PathBuf::from(decoded);
+        if is_supported_image_ext(&path) && path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn list_types_wl_paste() -> Option<Vec<String>> {
+    let out = Command::new("wl-paste")
+        .arg("--list-types")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn list_types_xclip() -> Option<Vec<String>> {
+    let out = Command::new("xclip")
+        .args(["-selection", "clipboard", "-o", "-t", "TARGETS"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn read_text_wl_paste(mime: &str) -> Option<String> {
+    let out = Command::new("wl-paste")
+        .args(["--no-newline", "--type", mime])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn read_text_xclip(mime: &str) -> Option<String> {
+    let out = Command::new("xclip")
+        .args(["-selection", "clipboard", "-o", "-t", mime])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn detect_from_backend(use_wayland: bool) -> Option<ClipboardImageSource> {
+    let types = if use_wayland {
+        list_types_wl_paste()?
+    } else {
+        list_types_xclip()?
+    };
+    let refs: Vec<&str> = types.iter().map(String::as_str).collect();
+    if let Some(mime) = pick_image_mime(&refs) {
+        return Some(if use_wayland {
+            ClipboardImageSource::WlPaste(mime)
+        } else {
+            ClipboardImageSource::Xclip(mime)
+        });
+    }
+    for uri_mime in ["text/uri-list", "x-special/gnome-copied-files"] {
+        if refs.iter().any(|t| t.eq_ignore_ascii_case(uri_mime)) {
+            let text = if use_wayland {
+                read_text_wl_paste(uri_mime)
+            } else {
+                read_text_xclip(uri_mime)
+            };
+            if let Some(uri_list) = text {
+                if let Some(path) = parse_file_uri_image(&uri_list) {
+                    return Some(ClipboardImageSource::FilePath(path));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Verifica rapidamente se a área de transferência contém uma imagem (ou arquivo de imagem).
+pub fn detect_clipboard_image_source() -> Option<ClipboardImageSource> {
+    let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let order = if prefer_wayland {
+        [true, false]
+    } else {
+        [false, true]
+    };
+    for use_wayland in order {
+        if let Some(src) = detect_from_backend(use_wayland) {
+            return Some(src);
+        }
+    }
+    None
+}
+
+fn mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        _ => "image/png",
+    }
+}
+
+fn transcode_bytes_to_png(bytes: &[u8], src_ext: &str) -> Result<PathBuf, String> {
+    let tmp = private_tmp_dir().join(format!("pulso-paste-src-{}.{src_ext}", unix_ms()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("gravar imagem temporária: {e}"))?;
+    restrict_file_0600(&tmp);
+
+    let out = private_outgoing_dir().join(format!("pulso-paste-{}.png", unix_ms()));
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(&tmp)
+        .args(["-frames:v", "1"])
+        .arg(&out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&tmp);
+    if ok && out.exists() {
+        restrict_file_0600(&out);
+        Ok(out)
+    } else {
+        let _ = std::fs::remove_file(&out);
+        Err("falha ao converter imagem colada (ffmpeg indisponível)".into())
+    }
+}
+
+/// Lê a imagem detectada do clipboard e salva em `media/outgoing` em formato pronto para prévia e envio.
+pub fn read_clipboard_image(source: ClipboardImageSource) -> Result<PastedImage, String> {
+    let (bytes, raw_mime) = match source {
+        ClipboardImageSource::WlPaste(mime) => {
+            let out = Command::new("wl-paste")
+                .args(["--no-newline", "--type", &mime])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|e| format!("wl-paste: {e}"))?;
+            if !out.status.success() || out.stdout.is_empty() {
+                return Err("área de transferência não retornou imagem".into());
+            }
+            (out.stdout, mime)
+        }
+        ClipboardImageSource::Xclip(mime) => {
+            let out = Command::new("xclip")
+                .args(["-selection", "clipboard", "-o", "-t", &mime])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|e| format!("xclip: {e}"))?;
+            if !out.status.success() || out.stdout.is_empty() {
+                return Err("área de transferência não retornou imagem".into());
+            }
+            (out.stdout, mime)
+        }
+        ClipboardImageSource::FilePath(path) => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("ler imagem copiada: {e}"))?;
+            if bytes.is_empty() {
+                return Err("arquivo de imagem vazio".into());
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            (bytes, mime_for_ext(&ext).to_string())
+        }
+    };
+
+    let lower = raw_mime.to_ascii_lowercase();
+    let (direct_ext, direct_mime) = match lower.as_str() {
+        "image/png" => (Some("png"), "image/png"),
+        "image/jpeg" | "image/jpg" => (Some("jpg"), "image/jpeg"),
+        _ => (None, "image/png"),
+    };
+
+    if let Some(ext) = direct_ext {
+        let out = private_outgoing_dir().join(format!("pulso-paste-{}.{ext}", unix_ms()));
+        std::fs::write(&out, &bytes).map_err(|e| format!("salvar imagem colada: {e}"))?;
+        restrict_file_0600(&out);
+        return Ok(PastedImage {
+            path: out,
+            mime: direct_mime.to_string(),
+        });
+    }
+
+    let src_ext = match lower.as_str() {
+        "image/webp" => "webp",
+        "image/bmp" | "image/x-bmp" => "bmp",
+        "image/tiff" => "tiff",
+        "image/gif" => "gif",
+        _ => "bin",
+    };
+
+    match transcode_bytes_to_png(&bytes, src_ext) {
+        Ok(path) => Ok(PastedImage {
+            path,
+            mime: "image/png".to_string(),
+        }),
+        Err(_) if lower == "image/webp" => {
+            let out = private_outgoing_dir().join(format!("pulso-paste-{}.webp", unix_ms()));
+            std::fs::write(&out, &bytes).map_err(|err| format!("salvar imagem colada: {err}"))?;
+            restrict_file_0600(&out);
+            Ok(PastedImage {
+                path: out,
+                mime: "image/webp".to_string(),
+            })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_preferred_image_mime() {
+        assert_eq!(
+            pick_image_mime(&["text/html", "image/jpeg", "image/png"]),
+            Some("image/png".to_string())
+        );
+        assert_eq!(pick_image_mime(&["text/plain", "UTF8_STRING"]), None);
+        assert_eq!(
+            pick_image_mime(&["image/webp", "image/bmp"]),
+            Some("image/webp".to_string())
+        );
+    }
+
+    #[test]
+    fn percent_decodes_file_uris() {
+        assert_eq!(
+            percent_decode("/home/user/Captura%20de%20tela%201.png"),
+            "/home/user/Captura de tela 1.png"
+        );
+    }
+
+    #[test]
+    fn parses_file_uri_image_only_when_image_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let img = dir.path().join("foto teste.png");
+        std::fs::write(&img, b"fake").expect("write");
+        let txt = dir.path().join("nota.txt");
+        std::fs::write(&txt, b"hello").expect("write");
+
+        let img_uri = format!(
+            "file://{}\r\n",
+            img.display().to_string().replace(' ', "%20")
+        );
+        assert_eq!(parse_file_uri_image(&img_uri), Some(img));
+
+        let txt_uri = format!("file://{}\n", txt.display());
+        assert_eq!(parse_file_uri_image(&txt_uri), None);
+    }
+}
