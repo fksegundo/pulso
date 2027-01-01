@@ -29,12 +29,14 @@ pub struct TranscribeConfig {
 
 impl TranscribeConfig {
     /// Resolve a chave de API priorizando a configuração salva e, como fallback,
-    /// variáveis de ambiente `PULSO_STT_API_KEY`, `GROQ_API_KEY` ou `OPENAI_API_KEY`.
+    /// variáveis de ambiente `PULSO_STT_API_KEY`, `OPENROUTER_API_KEY`,
+    /// `GROQ_API_KEY` ou `OPENAI_API_KEY`.
     pub fn effective_api_key(&self) -> String {
         if !self.api_key.trim().is_empty() {
             return self.api_key.trim().to_string();
         }
         std::env::var("PULSO_STT_API_KEY")
+            .or_else(|_| std::env::var("OPENROUTER_API_KEY"))
             .or_else(|_| std::env::var("GROQ_API_KEY"))
             .or_else(|_| std::env::var("OPENAI_API_KEY"))
             .unwrap_or_default()
@@ -43,7 +45,9 @@ impl TranscribeConfig {
     }
 }
 
-/// Transcreve via endpoint compatível com OpenAI/Groq `/v1/audio/transcriptions`.
+/// Transcreve via endpoint compatível com `OpenAI`/Groq `/v1/audio/transcriptions`
+/// ou via `OpenRouter` (`/api/v1/chat/completions` com `input_audio`, suportando
+/// modelos `:free` e modelos customizados).
 pub async fn transcribe_via_api(
     audio_path: &Path,
     cfg: &TranscribeConfig,
@@ -58,6 +62,9 @@ pub async fn transcribe_via_api(
         && !url.starts_with("http://localhost")
     {
         return Err("URL da API de transcrição deve usar HTTPS (ou localhost)".into());
+    }
+    if url.contains("openrouter.ai") || url.ends_with("/chat/completions") {
+        return transcribe_via_openrouter(audio_path, url, &key, cfg).await;
     }
     let bytes = tokio::fs::read(audio_path)
         .await
@@ -112,6 +119,159 @@ pub async fn transcribe_via_api(
         return Err("nenhuma fala detectada no áudio".into());
     }
     Ok(text)
+}
+
+/// Transcreve usando a API multimodal do `OpenRouter` (`POST /api/v1/chat/completions`
+/// com bloco `input_audio`), aceitando modelos `:free` (ex.: `openrouter/free`,
+/// `google/gemini-2.0-flash-exp:free`) ou qualquer modelo definido pelo usuário.
+async fn transcribe_via_openrouter(
+    audio_path: &Path,
+    url: &str,
+    key: &str,
+    cfg: &TranscribeConfig,
+) -> Result<String, String> {
+    let path_owned = audio_path.to_path_buf();
+    let (bytes, format) =
+        tokio::task::spawn_blocking(move || encode_audio_for_openrouter(&path_owned))
+            .await
+            .map_err(|e| format!("preparar áudio para OpenRouter: {e}"))??;
+    let b64 = base64_encode(&bytes);
+    let model = if cfg.api_model.trim().is_empty() {
+        "openrouter/free"
+    } else {
+        cfg.api_model.trim()
+    };
+    let lang = cfg.language.trim();
+    let prompt = if lang.is_empty() {
+        "Transcreva fielmente o áudio a seguir no idioma falado. Retorne apenas o texto transcrito, sem comentários ou formatação extra.".to_string()
+    } else {
+        format!(
+            "Transcreva fielmente o áudio a seguir no idioma '{lang}'. Retorne apenas o texto transcrito, sem comentários ou formatação extra."
+        )
+    };
+
+    let payload = serde_json::json!({
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": prompt },
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": b64,
+                            "format": format
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("cliente http: {e}"))?;
+    let resp = client
+        .post(url)
+        .bearer_auth(key)
+        .header("HTTP-Referer", "https://fksegundo.github.io/pulso/")
+        .header("X-Title", "Pulso")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("falha na API OpenRouter: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let detail = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if detail.is_empty() {
+            return Err(format!("OpenRouter retornou HTTP {status}"));
+        }
+        return Err(format!("OpenRouter HTTP {status}: {detail}"));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("resposta JSON inválida do OpenRouter: {e}"))?;
+    let text = json
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Err("nenhuma fala detectada no áudio".into());
+    }
+    Ok(text)
+}
+
+/// Converte áudio (ex.: `.ogg` Opus) para WAV 16 kHz mono via `ffmpeg` para
+/// máxima compatibilidade com `input_audio` do `OpenRouter`, com fallback cru.
+fn encode_audio_for_openrouter(path: &Path) -> Result<(Vec<u8>, &'static str), String> {
+    if let Ok(out) = crate::media_io::hidden_command("ffmpeg")
+        .args(["-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-ar", "16000", "-ac", "1", "-f", "wav", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() && out.stdout.len() > 44 {
+            return Ok((out.stdout, "wav"));
+        }
+    }
+    let raw = std::fs::read(path).map_err(|e| format!("erro lendo áudio: {e}"))?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("ogg")
+        .to_ascii_lowercase();
+    let fmt = match ext.as_str() {
+        "mp3" => "mp3",
+        "wav" => "wav",
+        "m4a" => "m4a",
+        _ => "ogg",
+    };
+    Ok((raw, fmt))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

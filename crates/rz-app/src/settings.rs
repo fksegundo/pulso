@@ -178,6 +178,12 @@ impl AppSettings {
         set_i32(store, "cfg:stt_mode", self.stt_mode);
     }
 
+    /// Atualiza apenas o idioma da transcrição (valendo para Whisper local e APIs).
+    pub fn set_stt_language(&mut self, store: &Store, language: &str) {
+        self.stt_language = language.trim().to_ascii_lowercase();
+        set_str(store, "cfg:stt_language", &self.stt_language);
+    }
+
     /// Atualiza os parâmetros da API de transcrição (URL, chave, modelo, idioma).
     pub fn set_stt_api_config(
         &mut self,

@@ -2396,6 +2396,7 @@ export component AppWindow inherits Window {
     callback play-sticker-audio(string, string);
     callback transcribe-audio(string, string);
     callback setting-stt-mode-changed(int);
+    callback setting-stt-language-changed(string);
     callback setting-stt-api-saved(string, string, string, string);
     callback open-mention-profile(string);
 
@@ -3487,7 +3488,7 @@ export component AppWindow inherits Window {
                                                 padding: 16px;
                                                 spacing: 12px;
                                                 Text {
-                                                    text: "Transcreva mensagens de voz sem precisar ouvir o áudio (Híbrido tenta Telegram nativo, depois API configurada ou Whisper local offline).";
+                                                    text: "Transcreva mensagens de voz sem precisar ouvir o áudio (Híbrido tenta Telegram nativo, depois API/OpenRouter configurada ou Whisper local offline).";
                                                     color: Theme.fg-muted;
                                                     font-size: 12px;
                                                     wrap: word-wrap;
@@ -3501,7 +3502,7 @@ export component AppWindow inherits Window {
                                                     HorizontalLayout {
                                                         padding: 3px;
                                                         spacing: 3px;
-                                                        for opt[idx] in ["Híbrido", "Whisper Local", "API Externa"]: Rectangle {
+                                                        for opt[idx] in ["Híbrido", "Whisper Local", "API / OpenRouter"]: Rectangle {
                                                             horizontal-stretch: 1;
                                                             border-radius: 6px;
                                                             background: root.cfg-stt-mode == idx ? Theme.purple : (sttm.has-hover ? Theme.elevated : transparent);
@@ -3523,13 +3524,124 @@ export component AppWindow inherits Window {
                                                         }
                                                     }
                                                 }
+                                                // Seletor de idioma da transcrição (vale para Whisper Local, Groq, OpenAI e OpenRouter)
+                                                VerticalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: "Idioma da transcrição (Whisper local e API)";
+                                                        color: Theme.fg-secondary;
+                                                        font-size: 11.5px;
+                                                        font-weight: 600;
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        for lpair in [
+                                                            { code: "", label: "Auto" },
+                                                            { code: "pt", label: "Português" },
+                                                            { code: "en", label: "English" },
+                                                            { code: "es", label: "Español" },
+                                                        ]: Rectangle {
+                                                            height: 28px;
+                                                            width: stt-lang-t.preferred-width + 18px;
+                                                            border-radius: 7px;
+                                                            background: root.cfg-stt-language == lpair.code ? Theme.purple : (stt-l-ta.has-hover ? Theme.selection : Theme.canvas);
+                                                            border-width: 1px;
+                                                            border-color: root.cfg-stt-language == lpair.code ? Theme.purple : Theme.border;
+                                                            stt-l-ta := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => {
+                                                                    root.cfg-stt-language = lpair.code;
+                                                                    root.setting-stt-language-changed(lpair.code);
+                                                                }
+                                                            }
+                                                            stt-lang-t := Text {
+                                                                text: lpair.label;
+                                                                color: root.cfg-stt-language == lpair.code ? Theme.rail : Theme.fg-secondary;
+                                                                font-size: 11.5px;
+                                                                font-weight: root.cfg-stt-language == lpair.code ? 700 : 500;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                        Rectangle {
+                                                            horizontal-stretch: 1;
+                                                            height: 28px;
+                                                            border-radius: 7px;
+                                                            background: Theme.canvas;
+                                                            border-width: 1px;
+                                                            border-color: Theme.border;
+                                                            TextInput {
+                                                                x: 8px;
+                                                                width: parent.width - 16px;
+                                                                text <=> root.cfg-stt-language;
+                                                                color: Theme.fg;
+                                                                font-size: 11.5px;
+                                                                vertical-alignment: center;
+                                                                edited => { root.setting-stt-language-changed(self.text); }
+                                                            }
+                                                            if root.cfg-stt-language == "": Text {
+                                                                x: 8px;
+                                                                text: "Código ISO (ex: pt, en, fr…)";
+                                                                color: Theme.fg-muted;
+                                                                font-size: 11px;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 if root.cfg-stt-mode != 1: VerticalLayout {
                                                     spacing: 8px;
                                                     HorizontalLayout {
-                                                        spacing: 8px;
+                                                        spacing: 6px;
                                                         Rectangle {
                                                             height: 26px;
-                                                            width: 96px;
+                                                            width: 118px;
+                                                            border-radius: 6px;
+                                                            background: pr-or-free.has-hover ? Theme.selection : Theme.canvas;
+                                                            border-width: 1px;
+                                                            border-color: Theme.border;
+                                                            pr-or-free := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => {
+                                                                    root.cfg-stt-api-url = "https://openrouter.ai/api/v1/chat/completions";
+                                                                    root.cfg-stt-api-model = "openrouter/free";
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: "OpenRouter Free";
+                                                                color: Theme.green;
+                                                                font-size: 11px;
+                                                                font-weight: 700;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                        Rectangle {
+                                                            height: 26px;
+                                                            width: 118px;
+                                                            border-radius: 6px;
+                                                            background: pr-or-gem.has-hover ? Theme.selection : Theme.canvas;
+                                                            border-width: 1px;
+                                                            border-color: Theme.border;
+                                                            pr-or-gem := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => {
+                                                                    root.cfg-stt-api-url = "https://openrouter.ai/api/v1/chat/completions";
+                                                                    root.cfg-stt-api-model = "google/gemini-2.0-flash-exp:free";
+                                                                }
+                                                            }
+                                                            Text {
+                                                                text: "OR Gemini Free";
+                                                                color: Theme.green;
+                                                                font-size: 11px;
+                                                                font-weight: 700;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                        Rectangle {
+                                                            height: 26px;
+                                                            width: 72px;
                                                             border-radius: 6px;
                                                             background: pr-groq.has-hover ? Theme.selection : Theme.canvas;
                                                             border-width: 1px;
@@ -3542,7 +3654,7 @@ export component AppWindow inherits Window {
                                                                 }
                                                             }
                                                             Text {
-                                                                text: "Preset Groq";
+                                                                text: "Groq";
                                                                 color: Theme.cyan;
                                                                 font-size: 11px;
                                                                 font-weight: 600;
@@ -3552,7 +3664,7 @@ export component AppWindow inherits Window {
                                                         }
                                                         Rectangle {
                                                             height: 26px;
-                                                            width: 108px;
+                                                            width: 76px;
                                                             border-radius: 6px;
                                                             background: pr-oai.has-hover ? Theme.selection : Theme.canvas;
                                                             border-width: 1px;
@@ -3565,7 +3677,7 @@ export component AppWindow inherits Window {
                                                                 }
                                                             }
                                                             Text {
-                                                                text: "Preset OpenAI";
+                                                                text: "OpenAI";
                                                                 color: Theme.cyan;
                                                                 font-size: 11px;
                                                                 font-weight: 600;
@@ -3606,7 +3718,7 @@ export component AppWindow inherits Window {
                                                         }
                                                         if root.cfg-stt-api-key == "": Text {
                                                             x: 10px;
-                                                            text: "API Key (ou defina GROQ_API_KEY / OPENAI_API_KEY no ambiente)";
+                                                            text: "API Key (OpenRouter / Groq / OpenAI ou env OPENROUTER_API_KEY)";
                                                             color: Theme.fg-muted;
                                                             font-size: 11.5px;
                                                             vertical-alignment: center;
@@ -3615,7 +3727,7 @@ export component AppWindow inherits Window {
                                                     HorizontalLayout {
                                                         spacing: 8px;
                                                         Rectangle {
-                                                            horizontal-stretch: 2;
+                                                            horizontal-stretch: 1;
                                                             height: 34px;
                                                             border-radius: 8px;
                                                             background: Theme.canvas;
@@ -3629,20 +3741,11 @@ export component AppWindow inherits Window {
                                                                 font-size: 12px;
                                                                 vertical-alignment: center;
                                                             }
-                                                        }
-                                                        Rectangle {
-                                                            horizontal-stretch: 1;
-                                                            height: 34px;
-                                                            border-radius: 8px;
-                                                            background: Theme.canvas;
-                                                            border-width: 1px;
-                                                            border-color: Theme.border;
-                                                            TextInput {
+                                                            if root.cfg-stt-api-model == "": Text {
                                                                 x: 10px;
-                                                                width: parent.width - 20px;
-                                                                text <=> root.cfg-stt-language;
-                                                                color: Theme.fg;
-                                                                font-size: 12px;
+                                                                text: "Modelo (ex: openrouter/free, google/gemini-2.5-flash, whisper-1…)";
+                                                                color: Theme.fg-muted;
+                                                                font-size: 11px;
                                                                 vertical-alignment: center;
                                                             }
                                                         }

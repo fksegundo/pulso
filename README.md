@@ -61,7 +61,7 @@
   - **Pin chats to the top** (including across the unified *All* inbox, with Telegram remote sync) and **mute notifications per chat** (8 hours, 1 week, or always) via context menu or chat header
   - Reply, edit, react, pin, multi-message forward, copy (full or partial text selection), delete for me, and delete for everyone
   - **Rich media**: larger media previews with inline video player, documents, GIFs, microphone/camera capture, **animated stickers (WebP/WebM)**, and **stickers with audio** (inline unmute button)
-  - **On-Demand Audio Transcription (Hybrid)**: click *✦ Transcribe* without playing the voice note — with SQLite cache, native Telegram RPC, configurable OpenAI/Groq-compatible API, and pure-Rust **offline local Whisper** (`candle`)
+  - **On-Demand Audio Transcription (Hybrid)**: click *✦ Transcribe* without playing the voice note — with configurable language (Auto, PT, EN, ES, or ISO code), SQLite cache, native Telegram RPC, **OpenRouter** (`:free` or custom models), Groq/OpenAI API, and pure-Rust **offline local Whisper** (`candle`)
   - Larger WhatsApp Status (Stories) viewer and publisher with *Unseen* filtering and continuous next-unseen navigation
 - **Multilingual Interface**: Instant live switching between **English**, **Português**, and **Español** in Settings.
 - **System Tray & Clickable Notifications**: Close to the system tray (Linux DBus/SNI & Windows) while keeping sync and desktop notifications running — clicking a notification on KDE Plasma/Linux brings Pulso to focus and jumps straight to the message.
@@ -93,7 +93,12 @@ Download `Pulso-*-x86_64-setup.exe` (per-user installer, no admin UAC required, 
 
 ### macOS (Apple Silicon `.dmg` or `.tar.gz`)
 
-Download `Pulso-*-macos-arm64.dmg` from [GitHub Releases](https://github.com/fksegundo/pulso/releases/latest), open the disk image, and drag **Pulso.app** to **Applications** (or extract `pulso-*-macos-arm64.tar.gz`).
+Download `Pulso-*-macos-arm64.dmg` from [GitHub Releases](https://github.com/fksegundo/pulso/releases/latest), open the disk image, and drag **Pulso.app** to **Applications** (or extract `pulso-*-macos-arm64.tar.gz`). On first launch (unsigned open-source build), clear Gatekeeper quarantine:
+
+```bash
+xattr -cr /Applications/Pulso.app
+open /Applications/Pulso.app
+```
 
 ### Build from Source
 

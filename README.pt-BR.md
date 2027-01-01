@@ -61,7 +61,7 @@
   - **Fixar conversas no topo** (inclusive na visão unificada *Todas*, com sync no Telegram) e **silenciar notificações por conversa** (8 horas, 1 semana ou sempre) via menu de contexto ou cabeçalho
   - Responder, editar, reagir, fixar, encaminhar múltiplas mensagens, copiar (seleção parcial ou completa), apagar pra mim e apagar para todos
   - **Mídia rica**: imagens e vídeos em boxes ampliados com player inline, documentos, GIFs, captura por microfone/câmera, **figurinhas animadas (WebP/WebM)** e **figurinhas com áudio** (botão de *unmute* inline)
-  - **Transcrição de áudio sob demanda (Híbrida)**: clique em *✦ Transcrever* sem precisar ouvir o áudio — com cache local em SQLite, suporte a RPC nativo do Telegram, API configurável (Groq/OpenAI/compatível) e motor **Whisper local offline** em Rust puro (`candle`)
+  - **Transcrição de áudio sob demanda (Híbrida)**: clique em *✦ Transcrever* sem precisar ouvir o áudio — com seleção de idioma (Auto, PT, EN, ES ou ISO), cache local em SQLite, suporte a RPC nativo do Telegram, **OpenRouter** (modelos `:free` ou customizados), API Groq/OpenAI e motor **Whisper local offline** em Rust puro (`candle`)
   - Visualizador ampliado e publicação de Status (Stories), com filtro *Não vistos* e navegação contínua para o próximo contato não visto
 - **Interface Multilíngue**: Troca instantânea entre **Português**, **English** e **Español** nas Configurações.
 - **Bandeja do Sistema e Notificações Clicáveis**: Fecha para o system tray (Linux DBus/SNI e Windows) mantendo sincronização e notificações desktop ativas — clicar em uma notificação no KDE Plasma/Linux abre o Pulso direto na conversa e rola até a mensagem.
@@ -93,7 +93,12 @@ Baixe `Pulso-*-x86_64-setup.exe` (instalador por usuário sem exigir permissão 
 
 ### macOS (Apple Silicon `.dmg` ou `.tar.gz`)
 
-Baixe `Pulso-*-macos-arm64.dmg` em [GitHub Releases](https://github.com/fksegundo/pulso/releases/latest), abra a imagem e arraste **Pulso.app** para **Aplicativos** (ou baixe o tarball `pulso-*-macos-arm64.tar.gz`).
+Baixe `Pulso-*-macos-arm64.dmg` em [GitHub Releases](https://github.com/fksegundo/pulso/releases/latest), abra a imagem e arraste **Pulso.app** para **Aplicativos** (ou baixe o tarball `pulso-*-macos-arm64.tar.gz`). Na primeira execução (binário open-source não assinado), libere a quarentena do Gatekeeper:
+
+```bash
+xattr -cr /Applications/Pulso.app
+open /Applications/Pulso.app
+```
 
 ### Compilar do Código-Fonte
 

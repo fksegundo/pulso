@@ -2745,6 +2745,15 @@ fn main() -> anyhow::Result<()> {
             .set_stt_mode(&store_stt_m, mode);
     });
 
+    let store_stt_l = Arc::clone(&store);
+    let cfg_stt_l = Arc::clone(&settings);
+    app.on_setting_stt_language_changed(move |lang| {
+        cfg_stt_l
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_stt_language(&store_stt_l, lang.as_str());
+    });
+
     let store_stt_a = Arc::clone(&store);
     let cfg_stt_a = Arc::clone(&settings);
     let notice_stt = notice_tx.clone();

@@ -1,6 +1,6 @@
 const TITLES = {
-  en: 'Pulso: native WhatsApp client for Linux',
-  pt: 'Pulso: cliente nativo de WhatsApp para Linux',
+  en: 'Pulso: native WhatsApp & Telegram client for Linux, Windows & macOS',
+  pt: 'Pulso: cliente nativo de WhatsApp e Telegram para Linux, Windows e macOS',
 };
 const REPO = 'fksegundo/pulso';
 let lang = 'en';
@@ -56,25 +56,44 @@ if (bars) {
 }
 
 const downloadLink = document.getElementById('download');
-if (downloadLink) {
+const downloadLinuxTar = document.getElementById('download-linux-tar');
+const downloadWinExe = document.getElementById('download-win-exe');
+const downloadWinZip = document.getElementById('download-win-zip');
+const downloadMacDmg = document.getElementById('download-mac-dmg');
+const downloadMacTar = document.getElementById('download-mac-tar');
+
+if (downloadLink || downloadWinExe || downloadMacDmg) {
   fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
     .then(async res => {
       const note = document.getElementById('release-note');
       if (res.status === 404) {
-        downloadLink.classList.remove('primary');
+        if (downloadLink) downloadLink.classList.remove('primary');
         if (note) {
           setText(note,
-            'For Linux x86_64. The first packaged release is not out yet, so for now build from source.',
-            'Para Linux x86_64. A primeira versão empacotada ainda não saiu; por enquanto, compile do código.');
+            'For Linux, Windows and macOS. The first packaged release is not out yet, so for now build from source.',
+            'Para Linux, Windows e macOS. A primeira versão empacotada ainda não saiu; por enquanto, compile do código.');
         }
         return;
       }
       if (!res.ok) return;
       const release = await res.json();
-      const asset = release.assets.find(a => a.name.endsWith('-x86_64.AppImage'));
-      if (!asset) return;
-      downloadLink.href = asset.browser_download_url;
-      setText(downloadLink, `Download ${release.tag_name}`, `Baixar ${release.tag_name}`);
+      const assets = Array.isArray(release.assets) ? release.assets : [];
+      const tag = release.tag_name || '';
+
+      const bindAsset = (el, pred, enLabel, ptLabel) => {
+        if (!el) return;
+        const found = assets.find(a => a && typeof a.name === 'string' && pred(a.name));
+        if (!found) return;
+        el.href = found.browser_download_url;
+        if (enLabel && ptLabel) setText(el, enLabel, ptLabel);
+      };
+
+      bindAsset(downloadLink, n => n.endsWith('-x86_64.AppImage'), `Download AppImage (${tag})`, `Baixar AppImage (${tag})`);
+      bindAsset(downloadLinuxTar, n => n.includes('linux') && n.endsWith('.tar.gz'), `Download Linux .tar.gz (${tag})`, `Baixar .tar.gz Linux (${tag})`);
+      bindAsset(downloadWinExe, n => n.endsWith('-setup.exe'), `Download Windows Setup (${tag})`, `Baixar Instalador Windows (${tag})`);
+      bindAsset(downloadWinZip, n => n.includes('windows') && n.endsWith('.zip'), `Or download portable .zip (${tag})`, `Ou baixe o .zip portátil (${tag})`);
+      bindAsset(downloadMacDmg, n => n.endsWith('.dmg'), `Download macOS DMG (${tag})`, `Baixar DMG macOS (${tag})`);
+      bindAsset(downloadMacTar, n => n.includes('macos') && n.endsWith('.tar.gz'), `Or download macOS .tar.gz (${tag})`, `Ou baixe o .tar.gz macOS (${tag})`);
     })
     .catch(() => {});
 }
