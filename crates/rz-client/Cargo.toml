@@ -20,7 +20,7 @@ futures-util = "0.3"
 base64 = "0.22"
 serde_json = "1"
 aes = "0.8"
-cbc = { version = "0.1", features = ["block-padding"] }
+cbc = { version = "0.2", features = ["block-padding"] }
 cipher = { version = "0.4", features = ["alloc"] }
 hkdf = "0.12"
 thiserror = "2"
