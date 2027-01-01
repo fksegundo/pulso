@@ -813,17 +813,19 @@ component RailButton inherits Rectangle {
     }
 
     if badge > 0: Rectangle {
-        x: parent.width - 16px;
-        y: 2px;
-        min-width: 18px;
+        width: max(18px, rb-badge-txt.preferred-width + 8px);
+        x: parent.width - self.width + 6px;
+        y: 1px;
         height: 18px;
         border-radius: 9px;
         background: Theme.pink;
-        Text {
-            text: badge > 99 ? "99+" : badge;
+        rb-badge-txt := Text {
+            text: badge > 999 ? "999+" : badge;
             color: Theme.rail;
-            font-size: 10px;
+            font-size: 9.5px;
             font-weight: 700;
+            width: parent.width;
+            height: parent.height;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
@@ -2317,7 +2319,7 @@ export component AppWindow inherits Window {
 
                 // ---------- 1. RAIL DE NAVEGAÇÃO (estilo WhatsApp Desktop) ----------
                 Rectangle {
-                    width: 58px;
+                    width: 66px;
                     background: Theme.rail;
 
                     VerticalLayout {

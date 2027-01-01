@@ -308,6 +308,8 @@ fn ui_chat_filter() -> i32 {
 
 /// Conversas de uma conta, já com a identidade visual embutida.
 /// `needle`/`chat_filter` seguem a mesma lógica da era mono-conta.
+/// Limita os itens renderizados aos mais recentes para manter a UI instantânea
+/// mesmo em contas com milhares de conversas sincronizadas.
 fn load_chats_one(
     store: &Store,
     account: &str,
@@ -317,16 +319,22 @@ fn load_chats_one(
     chat_filter: i32,
     out: &mut Vec<UiChat>,
 ) -> i32 {
+    const MAX_VISIBLE_CHATS: usize = 120;
+    const MAX_SEARCH_CHATS: usize = 80;
+
     let mut total_unread = 0i32;
     let needle = filter.trim().to_lowercase();
+    let max_items = if needle.is_empty() {
+        MAX_VISIBLE_CHATS
+    } else {
+        MAX_SEARCH_CHATS
+    };
     if let Ok(chats) = store.chats() {
+        let mut candidates: Vec<(String, Option<String>, i64, u32)> = Vec::new();
         for (jid, name, last_ts, unread) in chats {
             if jid == "status@broadcast" {
                 continue;
             }
-            // contatos sincronizados do appstate sem nenhuma interação não
-            // poluem a lista nem inflam o contador de não lidas — aparecem
-            // ao buscar ou quando há mensagem
             if needle.is_empty() && last_ts == 0 {
                 continue;
             }
@@ -336,7 +344,6 @@ fn load_chats_one(
             if chat_filter == 1 && unread == 0 {
                 continue;
             }
-            // grupos: whatsapp @g.us / telegram tg:chat:; canais: @newsletter / tg:channel:
             let is_group = jid.ends_with("@g.us") || jid.starts_with("tg:chat:");
             let is_channel = jid.ends_with("@newsletter") || jid.starts_with("tg:channel:");
             if chat_filter == 2 && !is_group {
@@ -344,6 +351,15 @@ fn load_chats_one(
             }
             if chat_filter == 3 && !is_channel {
                 continue;
+            }
+            candidates.push((jid, name, last_ts, unread));
+        }
+        // ordena por recência antes de fazer queries de nome/preview
+        candidates.sort_by_key(|(_, _, ts, _)| std::cmp::Reverse(*ts));
+        let mut added = 0usize;
+        for (jid, name, last_ts, unread) in candidates {
+            if added >= max_items {
+                break;
             }
             let display = name
                 .filter(|s| !s.trim().is_empty())
@@ -386,13 +402,14 @@ fn load_chats_one(
                 last_from_me,
                 last_status,
             });
+            added += 1;
         }
     }
     total_unread
 }
 
 /// Lista multi-conta: agrega todas as contas (visão "Todas") ou só a conta
-/// da aba ativa, mantendo a ordenação global por recência.
+/// da aba ativa, mantendo a ordenação global por recência e teto de itens.
 fn load_chats(
     accounts: &Accounts,
     active_account: &str,
@@ -402,12 +419,21 @@ fn load_chats(
     let mut out = Vec::new();
     let mut total_unread = 0i32;
     for entry in accounts.entries() {
-        if !active_account.is_empty() && entry.id != active_account {
-            continue;
-        }
         let Some(store) = accounts.store(&entry.id) else {
             continue;
         };
+        if !active_account.is_empty() && entry.id != active_account {
+            // soma não lidas globais mesmo quando outra aba está ativa, para
+            // que o badge "Todas" nunca fique menor que a soma das contas
+            if let Ok(chats) = store.chats() {
+                for (jid, _, last_ts, unread) in chats {
+                    if jid != "status@broadcast" && last_ts > 0 {
+                        total_unread = total_unread.saturating_add(unread as i32);
+                    }
+                }
+            }
+            continue;
+        }
         let platform = match entry.platform {
             rz_hub::Platform::WhatsApp => "whatsapp",
             rz_hub::Platform::Telegram => "telegram",
@@ -423,6 +449,7 @@ fn load_chats(
         );
     }
     out.sort_by_key(|c| -c.ts);
+    out.truncate(120);
     (out, total_unread)
 }
 
@@ -1099,11 +1126,12 @@ fn main() -> anyhow::Result<()> {
             app.set_current_chat_account(SharedString::from(account.as_str()));
             app.set_current_chat_via(SharedString::from(via_label(&acc_sel, &account)));
         }
-        // marca como lida: zera contador e avisa o remetente (se habilitado)
+        // marca como lida: zera contador e atualiza lista + abas de conta imediatamente
         let _ = store.chat_set_unread(&jid_string, 0);
         if let Some(app) = weak2.upgrade() {
             let active = app.get_active_account().to_string();
             reload_chats(&app, &acc_sel, &active, &ui_filter());
+            reload_account_tabs(&app, &acc_sel);
             let cur_name = chat_display_name(&store, &jid);
             populate_profile_other_accounts(&app, &acc_sel, &account, &jid, &cur_name);
         }
@@ -1127,6 +1155,12 @@ fn main() -> anyhow::Result<()> {
             // membros de grupo e presença granulada são whatsapp-only:
             // telegram não expõe equivalente na UI atual
             if let Some(client) = wa {
+                // baixa sob demanda mídias de HistorySync (imagens, áudios, figurinhas,
+                // vídeos) visíveis nesta conversa que ainda não estão em disco
+                let recent = store2
+                    .messages_for_chat(&jid_bg, 40, None)
+                    .unwrap_or_default();
+                download_missing_wa_media(&client, &store2, &recent, &notice_bg, false).await;
                 if let Ok(chat_jid) = jid_bg.parse::<rz_client::Jid>() {
                     if chat_jid.is_group() {
                         if let Ok(members) = rz_client::group_members(&client, &chat_jid).await {
@@ -2406,17 +2440,23 @@ fn main() -> anyhow::Result<()> {
     // stories / status do whatsapp (status@broadcast)
     let acc_st = Arc::clone(&accounts);
     let weak_stories = weak.clone();
+    let rt_st = rt_handle.clone();
+    let notice_st = notice_tx.clone();
     app.on_stories_load(move || {
         if let Some(app) = weak_stories.upgrade() {
             reload_stories(&app, &acc_st, None);
+            spawn_missing_story_media(&acc_st, &rt_st, &notice_st);
         }
     });
 
     let acc_st2 = Arc::clone(&accounts);
     let weak_stories2 = weak.clone();
+    let rt_st2 = rt_handle.clone();
+    let notice_st2 = notice_tx.clone();
     app.on_story_select_author(move |author_jid| {
         if let Some(app) = weak_stories2.upgrade() {
             reload_stories(&app, &acc_st2, Some(author_jid.as_str()));
+            spawn_missing_story_media(&acc_st2, &rt_st2, &notice_st2);
         }
     });
 
@@ -4366,8 +4406,10 @@ fn main() -> anyhow::Result<()> {
                         let Some(store) = acc_timer.store(&entry.id) else {
                             continue;
                         };
-                        if let Ok(chats) = store.chats() {
-                            for (jid, _, _, _) in chats {
+                        if let Ok(mut chats) = store.chats() {
+                            chats.retain(|(j, _, ts, _)| j != "status@broadcast" && *ts > 0);
+                            chats.sort_by_key(|(_, _, ts, _)| std::cmp::Reverse(*ts));
+                            for (jid, _, _, _) in chats.into_iter().take(50) {
                                 let client = client.clone();
                                 rt_timer.spawn(async move {
                                     rz_client::avatar::fetch_profile_picture_bg(&client, &jid);
@@ -4529,6 +4571,117 @@ fn notify(
         .show();
 }
 
+fn load_cached_avatar_path(path: &str) -> Option<slint::Image> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, slint::Image>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|c| {
+        if let Some(img) = c.borrow().get(path) {
+            return Some(img.clone());
+        }
+        let img = slint::Image::load_from_path(std::path::Path::new(path)).ok()?;
+        let mut map = c.borrow_mut();
+        if map.len() > 400 {
+            map.clear();
+        }
+        map.insert(path.to_string(), img.clone());
+        Some(img)
+    })
+}
+
+/// Baixa sob demanda mídias ausentes em disco (vindas do `HistorySync` ou
+/// `status_v3_messages`) para as mensagens informadas, deduplicando por `msg_id`.
+async fn download_missing_wa_media(
+    client: &Client,
+    store: &Arc<Store>,
+    msgs: &[rz_store::StoredMessage],
+    notice: &std_mpsc::Sender<String>,
+    is_stories: bool,
+) {
+    static INFLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+    let mut downloaded_any = false;
+    let mut count = 0usize;
+    for m in msgs {
+        if count >= 20 {
+            break;
+        }
+        if !matches!(
+            m.kind.as_str(),
+            "image" | "video" | "audio" | "ptt" | "sticker"
+        ) {
+            continue;
+        }
+        if m.media_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty() && std::path::Path::new(p).exists())
+        {
+            continue;
+        }
+        let Some(raw) = m.raw.as_deref() else {
+            continue;
+        };
+        {
+            let mut set = INFLIGHT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !set.insert(m.msg_id.clone()) {
+                continue;
+            }
+        }
+        count += 1;
+        if let Ok(path) = rz_client::debug_download_media(client, raw, &m.msg_id).await {
+            let _ = store.message_set_media_path_in_chat(&m.chat_jid, &m.msg_id, &path);
+            downloaded_any = true;
+        }
+        INFLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&m.msg_id);
+    }
+    if downloaded_any {
+        let _ = notice.send(if is_stories {
+            "reload-stories".to_string()
+        } else {
+            "reload-chat".to_string()
+        });
+    }
+}
+
+fn spawn_missing_story_media(
+    accounts: &Accounts,
+    rt: &tokio::runtime::Handle,
+    notice: &std_mpsc::Sender<String>,
+) {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    for entry in accounts.entries() {
+        if entry.platform != rz_hub::Platform::WhatsApp {
+            continue;
+        }
+        let (Some(client), Some(store)) = (accounts.wa(&entry.id), accounts.store(&entry.id))
+        else {
+            continue;
+        };
+        let active_stories: Vec<rz_store::StoredMessage> = store
+            .messages_for_chat("status@broadcast", 100, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| is_story_active(m.ts, &m.kind, now_ts))
+            .collect();
+        if active_stories.is_empty() {
+            continue;
+        }
+        let notice2 = notice.clone();
+        rt.spawn(async move {
+            download_missing_wa_media(&client, &store, &active_stories, &notice2, true).await;
+        });
+    }
+}
+
 fn avatar_image(store: &Store, jid: &str) -> (slint::Image, bool) {
     let try_load = |target: &str| {
         store
@@ -4536,7 +4689,7 @@ fn avatar_image(store: &Store, jid: &str) -> (slint::Image, bool) {
             .ok()
             .flatten()
             .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|p| slint::Image::load_from_path(std::path::Path::new(&p)).ok())
+            .and_then(|p| load_cached_avatar_path(&p))
     };
     if let Some(img) = try_load(jid) {
         return (img, true);
