@@ -94,7 +94,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 
 /// Extrai metadados de download de um objeto messageMedia e grava em kv.
 /// Chamado no ingest de mensagens com mídia.
-pub(crate) fn capture_media_meta(client: &TgClient, msg_id: i32, media: &Object) {
+pub(crate) fn capture_media_meta(client: &TgClient, chat: &str, msg_id: i32, media: &Object) {
     let meta = match media.name.as_str() {
         "messageMediaDocument" => media.get_object("document").and_then(|d| {
             if d.name != "document" {
@@ -131,7 +131,7 @@ pub(crate) fn capture_media_meta(client: &TgClient, msg_id: i32, media: &Object)
     };
     if let Some(meta) = meta {
         if let Ok(json) = serde_json::to_string(&meta) {
-            let key = format!("tg:media:{}:{msg_id}", client.account_tag());
+            let key = format!("tg:media:{}:{chat}:{msg_id}", client.account_tag());
             let _ = client.store().kv_set(&key, json.as_bytes());
         }
     }
@@ -168,12 +168,21 @@ impl TgClient {
 
     /// Faz upload completo e devolve o objeto inputFile/inputFileBig.
     async fn upload_file(&self, data: &[u8], name: &str) -> Result<Object> {
+        if data.is_empty() {
+            return Err(TgError::Internal("arquivo vazio para upload".into()));
+        }
+        let parts_usize = data.len().div_ceil(PART_SIZE);
+        if parts_usize > 4000 {
+            return Err(TgError::Internal(
+                "arquivo excede o limite de 4000 partes do Telegram".into(),
+            ));
+        }
         let file_id = {
             let mut b = [0u8; 8];
             getrandom::fill(&mut b).map_err(|_| TgError::Internal("rng".into()))?;
             i64::from_le_bytes(b)
         };
-        let parts = data.len().div_ceil(PART_SIZE).max(1) as i32;
+        let parts = parts_usize as i32;
         let big = data.len() > BIG_FILE_THRESHOLD;
         for (index, chunk) in data.chunks(PART_SIZE).enumerate() {
             let part = index as i32;
@@ -350,13 +359,17 @@ impl TgClient {
     // Download
     // ------------------------------------------------------------------
 
-    /// Baixa a mídia de uma mensagem para o `media_dir` da conta.
+    /// Baixa a mídia de uma mensagem para o `media_dir` da conta via streaming.
     /// Devolve o caminho do arquivo gravado.
     pub async fn download_media(&self, chat: &str, msg_id: i32) -> Result<String> {
-        let key = format!("tg:media:{}:{msg_id}", self.account_tag());
+        use tokio::io::AsyncWriteExt;
+
+        let scoped_key = format!("tg:media:{}:{chat}:{msg_id}", self.account_tag());
+        let legacy_key = format!("tg:media:{}:{msg_id}", self.account_tag());
         let meta_bytes = self
             .store()
-            .kv_get(&key)?
+            .kv_get(&scoped_key)?
+            .or(self.store().kv_get(&legacy_key)?)
             .ok_or_else(|| TgError::Internal("mensagem sem mídia registrada".into()))?;
         let meta: MediaMeta = serde_json::from_slice(&meta_bytes)
             .map_err(|e| TgError::Internal(format!("media meta corrompida: {e}")))?;
@@ -376,60 +389,94 @@ impl TgClient {
                 .field("thumb_size", "y")
         };
 
-        let mut data = Vec::new();
-        let mut offset: i64 = 0;
-        loop {
-            let query = Object::new("upload.getFile")
-                .field("location", location.clone())
-                .field("offset", offset)
-                .field("limit", DOWNLOAD_PART)
-                .flag("precise", true)
-                .flag("cdn_supported", false);
-            let result = self.invoke(&query).await?;
-            if result.name != "upload.file" {
-                if result.name == "upload.fileCdnRedirect" {
-                    return Err(TgError::Internal(
-                        "arquivo em CDN — redirect ainda não suportado".into(),
-                    ));
-                }
-                return Err(TgError::Internal(format!(
-                    "getFile inesperado: {}",
-                    result.name
-                )));
-            }
-            let bytes = result.get_bytes("bytes").unwrap_or(&[]);
-            let got = bytes.len();
-            data.extend_from_slice(bytes);
-            if got < DOWNLOAD_PART as usize {
-                break;
-            }
-            offset += got as i64;
-            // teto de segurança: 2 GiB
-            if data.len() > 2 * 1024 * 1024 * 1024 {
-                return Err(TgError::Internal("arquivo grande demais".into()));
-            }
-        }
-
         let ext = extension_for(&meta);
         let dir = self.shared().media_dir.clone();
-        std::fs::create_dir_all(&dir)?;
+        tokio::fs::create_dir_all(&dir).await?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let _ = tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await;
         }
-        let path = dir.join(format!("tg{msg_id}.{ext}"));
-        std::fs::write(&path, &data)?;
+        let safe_chat: String = chat
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(40)
+            .collect();
+        let path = dir.join(format!("tg_{safe_chat}_{msg_id}.{ext}"));
+        let tmp_path = dir.join(format!("tg_{safe_chat}_{msg_id}.{ext}.part"));
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            let _ =
+                tokio::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).await;
         }
+
+        let mut target_dc = if meta.dc_id > 0 {
+            meta.dc_id
+        } else {
+            self.connection().await.map_or(2, |c| c.dc)
+        };
+        let mut total_written: u64 = 0;
+        let mut offset: i64 = 0;
+        let download_res: Result<()> = async {
+            loop {
+                let query = Object::new("upload.getFile")
+                    .field("location", location.clone())
+                    .field("offset", offset)
+                    .field("limit", DOWNLOAD_PART)
+                    .flag("precise", true)
+                    .flag("cdn_supported", false);
+                let result = match self.invoke_on_dc(target_dc, &query).await {
+                    Ok(r) => r,
+                    Err(TgError::Rpc {
+                        migrate_dc: Some(new_dc),
+                        ..
+                    }) if new_dc != target_dc => {
+                        target_dc = new_dc;
+                        self.invoke_on_dc(target_dc, &query).await?
+                    }
+                    Err(e) => return Err(e),
+                };
+                if result.name != "upload.file" {
+                    if result.name == "upload.fileCdnRedirect" {
+                        return Err(TgError::Internal(
+                            "arquivo em CDN — redirect ainda não suportado".into(),
+                        ));
+                    }
+                    return Err(TgError::Internal(format!(
+                        "getFile inesperado: {}",
+                        result.name
+                    )));
+                }
+                let bytes = result.get_bytes("bytes").unwrap_or(&[]);
+                let got = bytes.len();
+                file.write_all(bytes).await?;
+                total_written += got as u64;
+                if got < DOWNLOAD_PART as usize {
+                    break;
+                }
+                offset += got as i64;
+                // teto de segurança: 2 GiB
+                if total_written > 2 * 1024 * 1024 * 1024 {
+                    return Err(TgError::Internal("arquivo grande demais".into()));
+                }
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+
+        drop(file);
+        if let Err(e) = download_res {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(e);
+        }
+        tokio::fs::rename(&tmp_path, &path).await?;
         let path_str = path.to_string_lossy().into_owned();
         let _ = self
             .store()
-            .message_set_media_path(&msg_id.to_string(), &path_str);
-        let _ = chat;
+            .message_set_media_path_in_chat(chat, &msg_id.to_string(), &path_str);
         Ok(path_str)
     }
 }
@@ -442,16 +489,25 @@ fn now_unix() -> i64 {
 
 fn extension_for(meta: &MediaMeta) -> String {
     if let Some((_, ext)) = meta.filename.rsplit_once('.') {
-        if ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        if !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
             return ext.to_lowercase();
         }
     }
-    match meta.mime.split('/').nth(1).unwrap_or("bin") {
+    let raw: String = match meta.mime.split('/').nth(1).unwrap_or("bin") {
         "jpeg" => "jpg".into(),
         "mp4" => "mp4".into(),
         "ogg" => "ogg".into(),
         "webm" => "webm".into(),
-        other => other.chars().filter(char::is_ascii_alphanumeric).collect(),
+        other => other
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(8)
+            .collect(),
+    };
+    if raw.is_empty() {
+        "bin".into()
+    } else {
+        raw
     }
 }
 

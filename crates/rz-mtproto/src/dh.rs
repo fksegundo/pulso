@@ -1,9 +1,10 @@
 //! Diffie-Hellman 2048-bit e fatoração PQ do handshake `MTProto`.
 
 use sha1::{Digest, Sha1};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::bigint::{modpow_be, trim_be, uint_from_be};
+use crate::bigint::{modpow_be, odd, trim_be, uint_from_be};
 use crate::error::{MtError, Result};
 use crate::ige;
 
@@ -217,7 +218,7 @@ pub fn decrypt_answer_with_hash(
             continue;
         }
         let (hash, answer) = plain[..end].split_at(20);
-        if Sha1::digest(answer).as_slice() == hash {
+        if bool::from(Sha1::digest(answer).as_slice().ct_eq(hash)) {
             return Ok(answer.to_vec());
         }
     }
@@ -281,7 +282,63 @@ pub fn validate_dh_prime(g: i32, dh_prime: &[u8]) -> Result<()> {
     if !ok || last % 2 == 0 {
         return Err(MtError::InvalidDh("g não gera o subgrupo esperado"));
     }
+    // Verifica primalidade segura: p primo e (p - 1) / 2 primo (Miller-Rabin).
+    let p_uint = uint_from_be(prime, 2048)?;
+    let Some(q_uint) = p_uint.shr_vartime(1) else {
+        return Err(MtError::InvalidDh("dh_prime inválido"));
+    };
+    if !is_probable_prime_big(&p_uint)? || !is_probable_prime_big(&q_uint)? {
+        return Err(MtError::InvalidDh("dh_prime não é primo seguro"));
+    }
     Ok(())
+}
+
+/// Teste probabilístico de Miller-Rabin para inteiros grandes ímpares (> 3).
+fn is_probable_prime_big(n: &crypto_bigint::BoxedUint) -> Result<bool> {
+    use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
+    use crypto_bigint::BoxedUint;
+
+    const WITNESSES: &[u8] = &[2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+
+    let bits = n.bits_precision();
+    let one = BoxedUint::one_with_precision(bits);
+    if *n <= one {
+        return Ok(false);
+    }
+    let Ok(n_odd) = odd(n) else {
+        return Ok(false);
+    };
+    let n_minus_1 = n.wrapping_sub(&one);
+    let s = n_minus_1.trailing_zeros();
+    if s == 0 {
+        return Ok(false);
+    }
+    let Some(d) = n_minus_1.shr_vartime(s) else {
+        return Ok(false);
+    };
+    let params = BoxedMontyParams::new_vartime(n_odd);
+    let mont_one = BoxedMontyForm::new(one, params.clone());
+    let mont_n_minus_1 = BoxedMontyForm::new(n_minus_1, params.clone());
+
+    for &w in WITNESSES {
+        let base = uint_from_be(&[w], bits)?;
+        let mut x = BoxedMontyForm::new(base, params.clone()).pow(&d);
+        if x == mont_one || x == mont_n_minus_1 {
+            continue;
+        }
+        let mut composite = true;
+        for _ in 1..s {
+            x = x.square();
+            if x == mont_n_minus_1 {
+                composite = false;
+                break;
+            }
+        }
+        if composite {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Valida os limites recomendados para `g_a`/`g_b`.
@@ -301,8 +358,11 @@ pub fn validate_dh_public(value: &[u8], dh_prime: &[u8]) -> Result<()> {
     }
     // Recomendação Telegram: 2^(2048-64) < x < dh_prime - 2^(2048-64).
     let lower = crypto_bigint::BoxedUint::one_with_precision(2048).wrapping_shl(2048 - 64);
-    if value < lower {
-        return Err(MtError::InvalidDh("valor público abaixo de 2^1984"));
+    if prime <= lower {
+        return Err(MtError::InvalidDh("dh_prime menor que 2^1984"));
+    }
+    if value <= lower {
+        return Err(MtError::InvalidDh("valor público abaixo ou igual a 2^1984"));
     }
     let upper = prime.wrapping_sub(&lower);
     if value >= upper {

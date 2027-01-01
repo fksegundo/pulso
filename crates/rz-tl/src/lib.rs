@@ -36,14 +36,23 @@ pub const BOOL_FALSE_ID: u32 = 0xbc79_9737;
 /// Construtor TL de `true` (tipo singleton, sem payload além do construtor).
 pub const TRUE_ID: u32 = 0x3fed_d339;
 
+/// Referência estática em cache para o schema combinado de `MTProto` + API Telegram.
+#[must_use]
+pub fn schema_ref() -> &'static Schema {
+    static SCHEMA: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        Schema::parse_combined(
+            include_str!("../schema/mtproto.tl"),
+            include_str!("../schema/api.tl"),
+        )
+        .unwrap_or_else(|e| panic!("schema TL embutido inválido: {e}"))
+    })
+}
+
 /// Schema combinado de `MTProto` + API Telegram.
 #[must_use]
 pub fn schema() -> Schema {
-    Schema::parse_combined(
-        include_str!("../schema/mtproto.tl"),
-        include_str!("../schema/api.tl"),
-    )
-    .unwrap_or_else(|e| panic!("schema TL embutido inválido: {e}"))
+    schema_ref().clone()
 }
 
 /// Empacota bytes em `gzip_packed` respeitando um teto de compressão.

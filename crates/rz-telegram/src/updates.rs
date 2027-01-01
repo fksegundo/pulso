@@ -15,17 +15,13 @@ use crate::{TgClient, TgEvent, TgMessageEvent};
 pub(crate) fn process(client: &TgClient, obj: &Object) {
     match obj.name.as_str() {
         "updates" | "updatesCombined" => {
-            // lacuna de seq antes de processar — recupera em segundo plano
+            // lacuna de seq antes de processar — recupera sem sobrescrever o cursor atual
             let seq_start = obj.get_i64("seq_start").unwrap_or(0);
             let seq_end = obj.get_i64("seq").unwrap_or(0);
             if client.check_seq_gap(seq_start, seq_end) {
                 tracing::info!(seq_start, seq_end, "lacuna de seq — recuperando difference");
-                let this = client.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = this.recover_difference().await {
-                        tracing::warn!(%e, "recuperação de difference falhou");
-                    }
-                });
+                spawn_difference_recovery(client);
+                return;
             }
             if let Some(users) = obj.get_vector("users") {
                 crate::peers::ingest_users(client, users);
@@ -49,13 +45,15 @@ pub(crate) fn process(client: &TgClient, obj: &Object) {
         }
         "updateShortMessage" | "updateShortChatMessage" => {
             process_short_message(client, obj);
+            persist_pts(client, obj);
         }
         "updateShortSentMessage" => {
             // confirmação de envio nosso — a persistência otimista já cobriu
+            persist_pts(client, obj);
         }
         "updatesTooLong" => {
-            // lacuna grande demais: buscar difference (módulo updates avançado)
-            tracing::info!("updatesTooLong — difference recovery necessário");
+            tracing::info!("updatesTooLong — disparando difference recovery");
+            spawn_difference_recovery(client);
         }
         _ => {
             tracing::debug!(name = %obj.name, "envelope de updates desconhecido");
@@ -86,18 +84,36 @@ pub(crate) fn process_update_pub(client: &TgClient, update: &Object) {
     process_update(client, update);
 }
 
+fn spawn_difference_recovery(client: &TgClient) {
+    let this = client.clone();
+    tokio::spawn(async move {
+        if let Err(e) = this.recover_difference().await {
+            tracing::warn!(%e, "recuperação de difference falhou");
+        }
+    });
+}
+
 fn process_update(client: &TgClient, update: &Object) {
     match update.name.as_str() {
-        "updateNewMessage"
-        | "updateNewChannelMessage"
-        | "updateEditMessage"
-        | "updateEditChannelMessage" => {
+        "updateNewMessage" | "updateEditMessage" => {
             if let Some(Value::Object(msg)) = update.get("message") {
                 ingest_message(client, msg, update.name.contains("Edit"));
             }
             persist_pts(client, update);
         }
-        "updateDeleteMessages" | "updateDeleteChannelMessages" => {
+        "updateNewChannelMessage" | "updateEditChannelMessage" => {
+            let mut channel_id = None;
+            if let Some(Value::Object(msg)) = update.get("message") {
+                channel_id = msg
+                    .get_object("peer_id")
+                    .and_then(|p| p.get_i64("channel_id"));
+                ingest_message(client, msg, update.name.contains("Edit"));
+            }
+            if let Some(cid) = channel_id {
+                persist_channel_pts(client, cid, update);
+            }
+        }
+        "updateDeleteMessages" => {
             let ids: Vec<i32> = update
                 .get_vector("messages")
                 .map(|v| v.iter().filter_map(Value::as_i32).collect())
@@ -111,15 +127,35 @@ fn process_update(client: &TgClient, update: &Object) {
             });
             persist_pts(client, update);
         }
+        "updateDeleteChannelMessages" => {
+            let channel_id = update.get_i64("channel_id").unwrap_or(0);
+            let chat = tg_peer_key("channel", channel_id);
+            let ids: Vec<i32> = update
+                .get_vector("messages")
+                .map(|v| v.iter().filter_map(Value::as_i32).collect())
+                .unwrap_or_default();
+            for id in &ids {
+                let _ = client
+                    .store()
+                    .message_delete_local_in_chat(&chat, &id.to_string());
+            }
+            client.emit(TgEvent::MessagesDeleted { chat, ids });
+            if channel_id != 0 {
+                persist_channel_pts(client, channel_id, update);
+            }
+        }
         "updateUserTyping" | "updateChatUserTyping" | "updateChannelUserTyping" => {}
-        "updateReadHistoryInbox"
-        | "updateReadHistoryOutbox"
-        | "updateReadChannelInbox"
-        | "updateReadChannelOutbox" => {
+        "updateReadHistoryInbox" | "updateReadHistoryOutbox" => {
             persist_pts(client, update);
         }
+        "updateReadChannelInbox" | "updateReadChannelOutbox" => {
+            if let Some(cid) = update.get_i64("channel_id") {
+                persist_channel_pts(client, cid, update);
+            }
+        }
         "updateLoginToken" => {
-            // QR confirmado no telefone — o fluxo de auth está esperando
+            // QR confirmado no telefone — acorda o watcher imediatamente
+            client.shared().qr_notify.notify_waiters();
             client.emit(TgEvent::ChatInvalidated);
         }
         _ => {
@@ -129,18 +165,43 @@ fn process_update(client: &TgClient, update: &Object) {
 }
 
 fn persist_pts(client: &TgClient, update: &Object) {
-    // pts por update: avança o cursor global; canais têm pts próprio
-    // (kv tg:pts:<channel>) — implementado com o backfill de canais
     let Some(pts) = update.get_i64("pts") else {
         return;
     };
     let pts_count = update.get_i64("pts_count").unwrap_or(1);
     let store = client.store();
     if let Ok(Some(mut sess)) = store.tg_session() {
-        if pts - pts_count + 1 > sess.pts {
+        if sess.pts > 0 && sess.pts + pts_count < pts {
+            // lacuna de pts: não avançar o cursor, recuperar via getDifference
+            tracing::info!(local = sess.pts, pts, pts_count, "lacuna de pts detectada");
+            spawn_difference_recovery(client);
+            return;
+        }
+        if sess.pts == 0 || sess.pts + pts_count == pts {
             sess.pts = pts;
             let _ = store.save_tg_session(&sess);
         }
+    }
+}
+
+fn persist_channel_pts(client: &TgClient, channel_id: i64, update: &Object) {
+    let Some(pts) = update.get_i64("pts") else {
+        return;
+    };
+    let key = format!("tg:pts:{channel_id}");
+    let current = client
+        .store()
+        .kv_get(&key)
+        .ok()
+        .flatten()
+        .and_then(|b| {
+            std::str::from_utf8(&b)
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .unwrap_or(0);
+    if pts > current {
+        let _ = client.store().kv_set(&key, pts.to_string().as_bytes());
     }
 }
 
@@ -204,13 +265,15 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
             .is_some_and(|m| m.as_object().is_some_and(|o| o.name != "messageMediaEmpty")),
     };
     if let Some(Value::Object(media)) = msg.get("media") {
-        crate::media::capture_media_meta(client, event.msg_id, media);
+        crate::media::capture_media_meta(client, &event.chat, event.msg_id, media);
     }
     if edited {
         if let Some(text) = &event.text {
-            let _ = client
-                .store()
-                .message_edit_body(&event.msg_id.to_string(), text);
+            let _ = client.store().message_edit_body_in_chat(
+                &event.chat,
+                &event.msg_id.to_string(),
+                text,
+            );
         }
     } else {
         persist_message_event(client, &event);

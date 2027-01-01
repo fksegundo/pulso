@@ -77,7 +77,11 @@ fn compute_flags(def: &ConstructorDef, object: &Object, flag_name: &str) -> u32 
     let mut bits = object
         .get(flag_name)
         .and_then(Value::as_i64)
-        .and_then(|v| u32::try_from(v).ok())
+        .and_then(|v| {
+            u32::try_from(v)
+                .ok()
+                .or_else(|| i32::try_from(v).ok().map(i32::cast_unsigned))
+        })
         .unwrap_or(0);
     for param in &def.params {
         let Some((cond_flag, bit)) = &param.condition else {
@@ -211,10 +215,12 @@ pub(crate) fn write_tl_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     let len = bytes.len();
     if len <= 253 {
         out.push(u8::try_from(len).map_err(|_| TlError::LengthOverflow(len))?);
-    } else {
+    } else if len <= 0x00ff_ffff {
         let len_u32 = u32::try_from(len).map_err(|_| TlError::LengthOverflow(len))?;
         out.push(254);
         out.extend_from_slice(&len_u32.to_le_bytes()[..3]);
+    } else {
+        return Err(TlError::LengthOverflow(len));
     }
     out.extend_from_slice(bytes);
     let written = if len <= 253 { 1 + len } else { 4 + len };

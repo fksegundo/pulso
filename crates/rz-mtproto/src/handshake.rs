@@ -10,6 +10,8 @@
 use rz_tl::{decode_object, encode_object, Object, Value};
 use zeroize::Zeroizing;
 
+use subtle::ConstantTimeEq;
+
 use crate::dh::{
     self, compute_auth_key, encrypt_data_with_hash, initial_server_salt, new_nonce_hash,
     validate_dh_prime, validate_dh_public, AuthKey,
@@ -261,7 +263,7 @@ impl Handshake {
         match obj.name.as_str() {
             "dh_gen_ok" => {
                 let expected = new_nonce_hash(&self.new_nonce, 1, &auth_key);
-                if hash != Some(expected) {
+                if !hash.is_some_and(|h| bool::from(h.ct_eq(&expected))) {
                     return Err(MtError::DhRejected("new_nonce_hash1 não confere".into()));
                 }
                 self.stage = Stage::Done;
@@ -274,7 +276,7 @@ impl Handshake {
             }
             "dh_gen_retry" => {
                 let expected = new_nonce_hash(&self.new_nonce, 2, &auth_key);
-                if hash != Some(expected) {
+                if !hash.is_some_and(|h| bool::from(h.ct_eq(&expected))) {
                     return Err(MtError::DhRejected("new_nonce_hash2 não confere".into()));
                 }
                 self.retries += 1;

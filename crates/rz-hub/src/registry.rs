@@ -87,13 +87,20 @@ impl AccountRegistry {
             "accounts": self.entries,
         });
         let bytes = serde_json::to_vec_pretty(&value)?;
-        // escrita atômica: tmp + rename — crash no meio não corrompe o registro
+        // escrita atômica com permissão restrita desde a criação (contém tg_api_hash)
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, bytes)?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
         }
         std::fs::rename(&tmp, &self.path)?;
         Ok(())

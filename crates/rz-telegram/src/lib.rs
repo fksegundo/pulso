@@ -103,9 +103,11 @@ pub(crate) struct Shared {
     pub api_id: i32,
     pub api_hash: String,
     pub conn: tokio::sync::Mutex<Option<Arc<Connection>>>,
+    pub connect_mu: tokio::sync::Mutex<()>,
     pub state: StdRwLock<TgState>,
     pub events: broadcast::Sender<TgEvent>,
     pub phone_flow: std::sync::Mutex<Option<crate::auth::PhoneFlow>>,
+    pub qr_notify: tokio::sync::Notify,
 }
 
 /// Cliente Telegram de uma conta.
@@ -144,9 +146,11 @@ impl TgClient {
                 api_id,
                 api_hash,
                 conn: tokio::sync::Mutex::new(None),
+                connect_mu: tokio::sync::Mutex::new(()),
                 state: StdRwLock::new(state),
                 events,
                 phone_flow: std::sync::Mutex::new(None),
+                qr_notify: tokio::sync::Notify::new(),
             }),
         })
     }
@@ -197,13 +201,9 @@ impl TgClient {
 
     /// Conecta ao DC casa da conta (ou bootstrap) e passa a receber updates.
     pub async fn connect(&self) -> Result<()> {
-        {
-            let mut guard = self.shared.conn.lock().await;
-            if guard.is_some() {
-                return Ok(());
-            }
-            // descarta restos de conexão anterior antes de abrir outra
-            *guard = None;
+        let _connect_guard = self.shared.connect_mu.lock().await;
+        if self.shared.conn.lock().await.is_some() {
+            return Ok(());
         }
         self.set_state(TgState::Connecting);
         // DC casa gravado na sessão; sem sessão, bootstrap pelo DC2
@@ -220,10 +220,16 @@ impl TgClient {
                 self.save_credential(&cred)?;
                 let conn = Arc::new(conn);
                 self.spawn_update_pump(&conn);
-                *self.shared.conn.lock().await = Some(conn);
+                *self.shared.conn.lock().await = Some(Arc::clone(&conn));
                 // negocia a camada da api — falha aqui significa sessão quebrada
                 if let Err(e) = self.handshake_api_layer().await {
                     tracing::warn!(%e, "initConnection falhou");
+                    let old = self.shared.conn.lock().await.take();
+                    if let Some(c) = old {
+                        c.shutdown();
+                    }
+                    self.set_state(TgState::Disconnected);
+                    return Err(e);
                 }
                 // se a conta já tem sessão autorizada, connected; senão aguarda login
                 let authorized = self
@@ -284,6 +290,7 @@ impl TgClient {
     /// Despacha updates recebidos para o processador e reemite quedas.
     fn spawn_update_pump(&self, conn: &Arc<Connection>) {
         let mut rx = conn.events();
+        let weak_conn = Arc::downgrade(conn);
         let this = self.clone();
         tokio::spawn(async move {
             while let Ok(ev) = rx.recv().await {
@@ -292,6 +299,18 @@ impl TgClient {
                         this.handle_updates(&obj);
                     }
                     ConnEvent::Disconnected => {
+                        {
+                            let mut guard = this.shared.conn.lock().await;
+                            let same = guard
+                                .as_ref()
+                                .zip(weak_conn.upgrade())
+                                .is_some_and(|(cur, dead)| Arc::ptr_eq(cur, &dead));
+                            if same {
+                                if let Some(dead) = guard.take() {
+                                    dead.shutdown();
+                                }
+                            }
+                        }
                         this.on_connection_lost();
                         return;
                     }
@@ -348,7 +367,8 @@ impl TgClient {
         crate::updates::process(self, obj);
     }
 
-    /// Invoca RPC na conexão primária, tratando migração de DC.
+    /// Invoca RPC na conexão primária, tratando migração de DC (exceto `FILE_MIGRATE`,
+    /// que deve ser atendida em conexão efêmera sem alterar o DC primário).
     pub(crate) async fn invoke(&self, query: &rz_tl::Object) -> Result<rz_tl::Object> {
         let conn = {
             let guard = self.shared.conn.lock().await;
@@ -357,8 +377,9 @@ impl TgClient {
         match conn.invoke(query).await {
             Err(TgError::Rpc {
                 migrate_dc: Some(new_dc),
+                ref message,
                 ..
-            }) => {
+            }) if !message.starts_with("FILE_MIGRATE_") => {
                 tracing::info!(dc = new_dc, "migração de DC pedida pelo servidor");
                 self.migrate(new_dc).await?;
                 let conn = {
@@ -371,9 +392,74 @@ impl TgClient {
         }
     }
 
+    /// Executa uma RPC em um DC específico (ex.: `upload.getFile` após `FILE_MIGRATE`),
+    /// sem tocar na conexão primária nem em `sess.dc`.
+    pub(crate) async fn invoke_on_dc(
+        &self,
+        dc: i32,
+        query: &rz_tl::Object,
+    ) -> Result<rz_tl::Object> {
+        let primary = self.connection().await;
+        if let Some(ref conn) = primary {
+            if conn.dc == dc {
+                return conn.invoke(query).await;
+            }
+        }
+        let exported = self.export_authorization_if_needed(dc).await?;
+        let cred = self.load_credential(dc)?;
+        let (conn, cred) = Connection::connect(dc, cred.as_ref()).await?;
+        self.save_credential(&cred)?;
+        let init_q =
+            rz_tl::api::init_query(self.shared.api_id, rz_tl::Object::new("help.getConfig"));
+        let init_res = conn.invoke(&init_q).await;
+        if let Err(e) = init_res {
+            conn.shutdown();
+            return Err(e);
+        }
+        if let Some((id, bytes)) = exported {
+            let import_q = rz_tl::Object::new("auth.importAuthorization")
+                .field("id", id)
+                .field("bytes", bytes);
+            if let Err(e) = conn.invoke(&import_q).await {
+                conn.shutdown();
+                return Err(e);
+            }
+        }
+        let res = conn.invoke(query).await;
+        conn.shutdown();
+        res
+    }
+
+    async fn export_authorization_if_needed(
+        &self,
+        target_dc: i32,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        let authorized = self
+            .shared
+            .store
+            .tg_session()?
+            .and_then(|s| s.user_id)
+            .is_some();
+        if !authorized {
+            return Ok(None);
+        }
+        let Some(old_conn) = self.connection().await else {
+            return Ok(None);
+        };
+        if old_conn.dc == target_dc {
+            return Ok(None);
+        }
+        let exp_q = rz_tl::Object::new("auth.exportAuthorization").field("dc_id", target_dc);
+        let exported = old_conn.invoke(&exp_q).await?;
+        let id = exported.get_i64("id").unwrap_or(0);
+        let bytes = exported.get_bytes("bytes").unwrap_or(&[]).to_vec();
+        Ok(Some((id, bytes)))
+    }
+
     /// Reconecta a conexão primária em outro DC (exporta/importa autorização
-    /// quando já existe sessão autorizada).
+    /// quando já existe sessão autorizada e negocia `initConnection`).
     pub(crate) async fn migrate(&self, new_dc: i32) -> Result<()> {
+        let exported = self.export_authorization_if_needed(new_dc).await?;
         let old = self.shared.conn.lock().await.take();
         if let Some(conn) = old {
             conn.shutdown();
@@ -384,9 +470,15 @@ impl TgClient {
         let conn = Arc::new(conn);
         self.spawn_update_pump(&conn);
         *self.shared.conn.lock().await = Some(Arc::clone(&conn));
-        // sem auth key prévia neste DC: exportar do DC antigo e importar aqui
-        // (fluxo completo entra com auth.rs; aqui a reconexão já funciona
-        // para DCs onde a credencial existe)
+        let init_q =
+            rz_tl::api::init_query(self.shared.api_id, rz_tl::Object::new("help.getNearestDc"));
+        conn.invoke(&init_q).await?;
+        if let Some((id, bytes)) = exported {
+            let import_q = rz_tl::Object::new("auth.importAuthorization")
+                .field("id", id)
+                .field("bytes", bytes);
+            conn.invoke(&import_q).await?;
+        }
         let mut sess = self.shared.store.tg_session()?.unwrap_or_default();
         sess.dc = new_dc;
         self.shared.store.save_tg_session(&sess)?;

@@ -377,11 +377,19 @@ impl Session {
                 .try_into()
                 .map_err(|_| MtError::MalformedMessage("session"))?,
         );
+        if session_id != self.session_id {
+            return Err(MtError::MalformedMessage("session_id não confere"));
+        }
         let msg_id = i64::from_le_bytes(
             plain[16..24]
                 .try_into()
                 .map_err(|_| MtError::MalformedMessage("msg_id"))?,
         );
+        if (msg_id & 1) == 0 {
+            return Err(MtError::MalformedMessage(
+                "msg_id de servidor deve ser ímpar",
+            ));
+        }
         let seq_no = i32::from_le_bytes(
             plain[24..28]
                 .try_into()
@@ -392,14 +400,14 @@ impl Session {
                 .try_into()
                 .map_err(|_| MtError::MalformedMessage("len"))?,
         );
-        if len < 0 || 32usize.saturating_add(len as usize) > plain.len() {
+        if len < 0 || len % 4 != 0 || 32usize.saturating_add(len as usize) > plain.len() {
             return Err(MtError::MalformedMessage("message_data_length inválido"));
         }
         let end = 32 + len as usize;
         let padding_len = plain.len() - end;
-        if padding_len < 12 {
+        if !(12..=1024).contains(&padding_len) {
             return Err(MtError::MalformedMessage(
-                "padding MTProto 2.0 insuficiente",
+                "padding MTProto 2.0 fora da faixa 12..=1024",
             ));
         }
         Ok(PlainMessage {
@@ -568,7 +576,7 @@ mod loopback_tests {
         let mut plain = Vec::new();
         plain.extend_from_slice(&salt.to_le_bytes());
         plain.extend_from_slice(&session.to_le_bytes());
-        plain.extend_from_slice(&4i64.to_le_bytes()); // msg_id divisível por 4
+        plain.extend_from_slice(&5i64.to_le_bytes()); // msg_id ímpar (servidor)
         plain.extend_from_slice(&1i32.to_le_bytes());
         plain.extend_from_slice(&(payload.len() as i32).to_le_bytes());
         plain.extend_from_slice(payload);

@@ -81,6 +81,11 @@ pub async fn forward_between(
         .message_by_id(msg_id)?
         .ok_or_else(|| HubError::InvalidInput(format!("mensagem não encontrada: {msg_id}")))?;
     let kind = msg.kind.as_str();
+    if matches!(kind, "revoked" | "hidden") {
+        return Err(HubError::InvalidInput(format!(
+            "mensagem do tipo '{kind}' não pode ser encaminhada"
+        )));
+    }
     // texto puro reenvia como texto nas duas plataformas
     if kind == "text" {
         let body = msg
@@ -96,7 +101,7 @@ pub async fn forward_between(
             source.download_media(&msg.chat_jid, msg_id).await?
         }
     };
-    let data = std::fs::read(&path)?;
+    let data = tokio::fs::read(&path).await?;
     let caption = msg.body.clone().unwrap_or_default();
     let (kind, mime, filename) = media_descriptor(&msg, &path);
     dest.send_media(to_chat, kind, &data, &caption, mime, filename)
@@ -125,6 +130,18 @@ fn media_descriptor<'a>(
         "voice" | "ptt" => (MediaKind::Voice, mime_for(&ext, "audio/ogg"), filename),
         "sticker" => (MediaKind::Sticker, mime_for(&ext, "image/webp"), filename),
         "gif" => (MediaKind::Gif, "video/mp4", filename),
+        "media" => match ext.as_str() {
+            "jpg" | "jpeg" | "png" => (MediaKind::Image, mime_for(&ext, "image/jpeg"), filename),
+            "mp4" | "mov" | "mkv" => (MediaKind::Video, mime_for(&ext, "video/mp4"), filename),
+            "ogg" | "opus" => (MediaKind::Voice, "audio/ogg", filename),
+            "mp3" | "m4a" | "wav" => (MediaKind::Audio, mime_for(&ext, "audio/mpeg"), filename),
+            "webp" => (MediaKind::Sticker, "image/webp", filename),
+            _ => (
+                MediaKind::Document,
+                mime_for(&ext, "application/octet-stream"),
+                filename,
+            ),
+        },
         _ => (
             MediaKind::Document,
             mime_for(&ext, "application/octet-stream"),

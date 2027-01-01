@@ -29,7 +29,7 @@ fn render_qr(code: &str) -> String {
     )
 }
 
-pub async fn run(_db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()> {
+pub async fn run(db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -37,17 +37,30 @@ pub async fn run(_db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()
         )
         .init();
 
-    // migração in-place: o pulso-cli.db legado (conta única) vira a conta
-    // "principal" sem copiar arquivo nenhum — o WAL vai junto por estar
-    // no mesmo diretório do banco original
-    let base = cli_data_dir();
-    let legacy = base.join("pulso-cli.db");
+    // Se --db / PULSO_DB foi passado explicitamente (ex.: número secundário ou
+    // teste E2E), isola o registro de contas ao lado desse arquivo para nunca
+    // tocar nas contas de produção.
+    let (accounts_dir, legacy) = db.map_or_else(
+        || {
+            let base = cli_data_dir();
+            (base.join("accounts"), base.join("pulso-cli.db"))
+        },
+        |db_path| {
+            let parent = db_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let stem = db_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("pulso");
+            (parent.join(format!("{stem}-accounts")), db_path)
+        },
+    );
     let hub = Arc::new(
-        AccountHub::open(
-            &base.join("accounts"),
-            legacy.exists().then_some(legacy.as_path()),
-        )
-        .context("abrir registro de contas")?,
+        AccountHub::open(&accounts_dir, legacy.exists().then_some(legacy.as_path()))
+            .context("abrir registro de contas")?,
     );
 
     let server = ControlServer::new(&socket).allow_shutdown(true);
@@ -60,7 +73,12 @@ pub async fn run(_db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()
     // eventos de auth/conexão para o operador (conteúdo de mensagens não é impresso)
     let mut events = hub.events();
     tokio::spawn(async move {
-        while let Ok(ev) = events.recv().await {
+        loop {
+            let ev = match events.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             match ev {
                 AccountEvent::Qr {
                     account,

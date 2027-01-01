@@ -247,7 +247,8 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
 /// Sufixo com comparação case-insensitive — assets de release variam a
 /// capitalização da extensão (`.AppImage`, `.tar.gz` vs `.TGZ`).
 fn ends_with_ci(s: &str, suffix: &str) -> bool {
-    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn sha256_hex(data: &[u8]) -> String {

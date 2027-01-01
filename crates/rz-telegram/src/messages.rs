@@ -129,7 +129,9 @@ impl TgClient {
         let peer = self.input_peer(chat)?;
         let query = api::messages_edit_message(peer, msg_id, text);
         self.invoke(&query).await?;
-        let _ = self.store().message_edit_body(&msg_id.to_string(), text);
+        let _ = self
+            .store()
+            .message_edit_body_in_chat(chat, &msg_id.to_string(), text);
         Ok(())
     }
 
@@ -146,7 +148,9 @@ impl TgClient {
         };
         self.invoke(&query).await?;
         for id in ids {
-            let _ = self.store().message_delete_local(&id.to_string());
+            let _ = self
+                .store()
+                .message_delete_local_in_chat(chat, &id.to_string());
         }
         Ok(())
     }
@@ -236,6 +240,11 @@ fn extract_sent_id(result: &Object) -> Option<i32> {
     result.get_vector("updates").and_then(|updates| {
         for u in updates {
             if let Value::Object(obj) = u {
+                if obj.name == "updateMessageID" {
+                    if let Some(id) = obj.get_i32("id") {
+                        return Some(id);
+                    }
+                }
                 if obj.name == "updateNewMessage" || obj.name == "updateNewChannelMessage" {
                     if let Some(Value::Object(msg)) = obj.get("message") {
                         if let Some(id) = msg.get_i32("id") {

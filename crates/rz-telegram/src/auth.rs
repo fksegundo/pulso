@@ -67,12 +67,23 @@ impl TgClient {
         sess.api_hash = Some(self.shared().api_hash.clone());
         self.store().save_tg_session(&sess)?;
 
+        *self
+            .phone_flow()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
         self.emit(TgEvent::Authorized {
             user_id,
             username,
             display_name,
         });
         self.set_state(TgState::Connected);
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = this.sync_dialogs().await {
+                tracing::warn!(%e, "sync pós-autorização de diálogos falhou");
+            }
+        });
         Ok(())
     }
 
@@ -145,6 +156,16 @@ impl TgClient {
                 let hint = self.fetch_password_hint().await?;
                 self.set_state(TgState::AwaitingPassword { hint: hint.clone() });
                 Ok(AuthOutcome::NeedPassword { hint })
+            }
+            Err(TgError::Rpc { message, .. }) if message == "PHONE_CODE_EXPIRED" => {
+                *self
+                    .phone_flow()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                self.set_state(TgState::AwaitingPhone);
+                Err(TgError::Internal(
+                    "código expirado — solicite um novo código".into(),
+                ))
             }
             Err(TgError::Rpc { message, .. }) if message.starts_with("PHONE_CODE") => {
                 Ok(AuthOutcome::NeedCode)
@@ -263,12 +284,17 @@ impl TgClient {
                 let dc = result.get_i32("dc_id").unwrap_or(0);
                 tracing::info!(dc, "qr login pede migração");
                 self.migrate_pub(dc).await?;
-                // reexporta no DC correto: importa o token migrado primeiro
                 let token = result
                     .get_bytes("token")
                     .ok_or(TgError::Internal("migrate sem token".into()))?
                     .to_vec();
-                self.invoke(&api::auth_import_login_token(&token)).await?;
+                let imported = self.invoke(&api::auth_import_login_token(&token)).await?;
+                if imported.name == "auth.loginTokenSuccess" {
+                    if let Some(auth) = imported.get_object("authorization") {
+                        self.finish_authorization(&auth.clone())?;
+                        return Ok(String::new());
+                    }
+                }
                 Box::pin(self.export_login_token()).await
             }
             "auth.loginTokenSuccess" => Err(TgError::Internal(
@@ -287,7 +313,10 @@ impl TgClient {
             // espera o updateLoginToken (empurrado no scan) com refresh de
             // token a cada 25s; timeout total generoso de 5min
             for _ in 0..12 {
-                tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(std::time::Duration::from_secs(25)) => {}
+                    () = this.shared().qr_notify.notified() => {}
+                }
                 if this.state() != TgState::AwaitingQrScan {
                     return;
                 }
@@ -301,6 +330,36 @@ impl TgClient {
                             }
                             return;
                         }
+                        "auth.loginTokenMigrateTo" => {
+                            let dc = result.get_i32("dc_id").unwrap_or(0);
+                            let Some(token) = result.get_bytes("token").map(<[u8]>::to_vec) else {
+                                continue;
+                            };
+                            tracing::info!(dc, "qr login migrando para DC da conta");
+                            if let Err(e) = this.migrate_pub(dc).await {
+                                tracing::warn!(%e, dc, "migração de DC no QR falhou");
+                                continue;
+                            }
+                            match this.invoke(&api::auth_import_login_token(&token)).await {
+                                Ok(imported) if imported.name == "auth.loginTokenSuccess" => {
+                                    if let Some(auth) = imported.get_object("authorization") {
+                                        let _ = this.finish_authorization(&auth.clone());
+                                    }
+                                    return;
+                                }
+                                Err(TgError::Rpc { message, .. })
+                                    if message == "SESSION_PASSWORD_NEEDED" =>
+                                {
+                                    let hint = this.fetch_password_hint().await.unwrap_or_default();
+                                    this.set_state(TgState::AwaitingPassword { hint });
+                                    return;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    tracing::warn!(%e, "importLoginToken após migração falhou");
+                                }
+                            }
+                        }
                         "auth.loginToken" => {
                             if let Some(token) = result.get_bytes("token") {
                                 this.emit(TgEvent::QrToken(format!(
@@ -311,6 +370,11 @@ impl TgClient {
                         }
                         _ => {}
                     },
+                    Err(TgError::Rpc { message, .. }) if message == "SESSION_PASSWORD_NEEDED" => {
+                        let hint = this.fetch_password_hint().await.unwrap_or_default();
+                        this.set_state(TgState::AwaitingPassword { hint });
+                        return;
+                    }
                     Err(e) => {
                         tracing::debug!(%e, "refresh de qr token falhou");
                     }

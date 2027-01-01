@@ -997,6 +997,19 @@ impl Store {
         Ok(())
     }
 
+    /// Remove a mensagem apenas localmente escopada por chat (evita colisão de `msg_id` entre canais Telegram).
+    pub fn message_delete_local_in_chat(&self, chat_jid: &str, msg_id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "DELETE FROM messages WHERE chat_jid = ?1 AND msg_id = ?2",
+            params![chat_jid, msg_id],
+        )?;
+        Ok(())
+    }
+
     pub fn message_edit_body(&self, msg_id: &str, body: &str) -> Result<()> {
         let conn = self
             .conn
@@ -1005,6 +1018,23 @@ impl Store {
         conn.execute(
             "UPDATE messages SET body = ?2 WHERE msg_id = ?1",
             params![msg_id, body],
+        )?;
+        Ok(())
+    }
+
+    pub fn message_edit_body_in_chat(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+        body: &str,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE messages SET body = ?3 WHERE chat_jid = ?1 AND msg_id = ?2",
+            params![chat_jid, msg_id, body],
         )?;
         Ok(())
     }
@@ -1045,6 +1075,58 @@ impl Store {
             params![msg_id, path],
         )?;
         Ok(())
+    }
+
+    pub fn message_set_media_path_in_chat(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+        path: &str,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE messages SET media_path = ?3 WHERE chat_jid = ?1 AND msg_id = ?2",
+            params![chat_jid, msg_id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn message_by_chat_and_id(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+    ) -> Result<Option<StoredMessage>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
+                 FROM messages WHERE chat_jid = ?1 AND msg_id = ?2 LIMIT 1",
+                params![chat_jid, msg_id],
+                |row| {
+                    Ok(StoredMessage {
+                        chat_jid: row.get(0)?,
+                        msg_id: row.get(1)?,
+                        sender: row.get(2)?,
+                        ts: row.get(3)?,
+                        from_me: row.get::<_, i64>(4)? != 0,
+                        kind: row.get(5)?,
+                        body: row.get(6)?,
+                        raw: row.get(7)?,
+                        media_path: row.get(8)?,
+                        status: row.get(9)?,
+                        quoted_id: row.get(10).ok().flatten(),
+                        quoted_body: row.get(11).ok().flatten(),
+                        reactions: row.get(12).ok().flatten(),
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn message_by_id(&self, msg_id: &str) -> Result<Option<StoredMessage>> {

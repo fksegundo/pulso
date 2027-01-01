@@ -415,22 +415,29 @@ async fn login_interativo(socket: &std::path::Path, account: Option<String>) -> 
     client.set_account(account.clone());
     // descobre a plataforma da conta
     let accounts = client.call(Command::ListAccounts).await?;
-    let target = accounts
-        .as_array()
-        .and_then(|arr| {
-            arr.iter()
+    let target = {
+        let arr = accounts
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("resposta inválida de list_accounts"))?;
+        match account.as_deref() {
+            Some(n) => arr
+                .iter()
                 .find(|a| {
-                    account.as_deref().is_none_or(|n| {
-                        a["id"].as_str() == Some(n)
-                            || a["label"]
-                                .as_str()
-                                .is_some_and(|l| l.eq_ignore_ascii_case(n))
-                    })
+                    a["id"].as_str() == Some(n)
+                        || a["label"]
+                            .as_str()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(n))
                 })
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("conta não encontrada: {n}"))?,
+            None => arr
+                .iter()
+                .find(|a| a["default"].as_bool() == Some(true))
                 .or_else(|| arr.first())
-        })
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("nenhuma conta registrada — use account add"))?;
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("nenhuma conta registrada — use account add"))?,
+        }
+    };
     let platform = target["platform"].as_str().unwrap_or("whatsapp");
     let label = target["label"].as_str().unwrap_or("?");
 

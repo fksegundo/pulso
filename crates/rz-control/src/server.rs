@@ -659,16 +659,17 @@ fn auth_outcome_json(outcome: rz_telegram::AuthOutcome) -> Value {
 
 /// Resolve id/apelido/None para o id canônico da conta.
 fn resolve_account_id(hub: &AccountHub, account: Option<&str>) -> Result<String, String> {
-    let entries = hub.accounts();
     match account {
-        None | Some("all") => entries
-            .first()
-            .map(|e| e.id.clone())
+        None => hub
+            .default_account()
+            .map(|e| e.id)
             .ok_or_else(|| "nenhuma conta registrada".into()),
-        Some(needle) => entries
-            .iter()
+        Some("all") => Err("este comando exige uma conta específica, não 'all'".into()),
+        Some(needle) => hub
+            .accounts()
+            .into_iter()
             .find(|e| e.id == needle || e.label.eq_ignore_ascii_case(needle))
-            .map(|e| e.id.clone())
+            .map(|e| e.id)
             .ok_or_else(|| format!("conta não encontrada: {needle}")),
     }
 }

@@ -58,8 +58,7 @@ impl TgClient {
                     continue;
                 }
                 let unread = dialog.get_i64("unread_count").unwrap_or(0).max(0) as u32;
-                let top = dialog.get_i64("top_message").unwrap_or(0);
-                let _ = self.store().upsert_chat(&key, None, top);
+                let _ = self.store().upsert_chat(&key, None, 0);
                 let _ = self.store().chat_set_unread(&key, unread);
                 if dialog.bool_field("pinned") {
                     let _ = self.store().chat_set_pinned(&key, true);

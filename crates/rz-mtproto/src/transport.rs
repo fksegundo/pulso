@@ -218,6 +218,9 @@ pub fn encode_frame(
                 ));
             }
             let words = payload.len() / 4;
+            if words == 0 || words >= (1 << 24) {
+                return Err(MtError::InvalidLength("frame abridged fora do limite"));
+            }
             let mut out = Vec::with_capacity(payload.len() + 4);
             if words < 127 {
                 let mut byte = words as u8;
@@ -234,6 +237,9 @@ pub fn encode_frame(
             Ok(out)
         }
         TransportKind::Intermediate => {
+            if len >= 0x8000_0000 {
+                return Err(MtError::InvalidLength("frame intermediate grande demais"));
+            }
             let mut header = len;
             if request_quick_ack {
                 header |= 0x8000_0000;
@@ -254,6 +260,9 @@ pub fn encode_frame(
             let total = len
                 .checked_add(padding_len as u32)
                 .ok_or(MtError::InvalidLength("frame"))?;
+            if total >= 0x8000_0000 {
+                return Err(MtError::InvalidLength("frame padded grande demais"));
+            }
             let mut header = total;
             if request_quick_ack {
                 header |= 0x8000_0000;
@@ -325,6 +334,9 @@ impl FrameDecoder {
                 | (usize::from(self.buffer[3]) << 16);
             (4usize, words)
         };
+        if words == 0 {
+            return Err(MtError::MalformedTransport("frame abridged vazio"));
+        }
         let total = header_len + words * 4;
         if self.buffer.len() < total {
             return Ok(None);
@@ -367,8 +379,11 @@ impl FrameDecoder {
                 .try_into()
                 .map_err(|_| MtError::MalformedTransport("header"))?,
         );
-        let len = usize::try_from(header & 0x7fff_ffff)
-            .map_err(|_| MtError::MalformedTransport("len"))?;
+        if header >= 0x8000_0000 {
+            self.take(4);
+            return Ok(Some(TransportPacket::QuickAck(header)));
+        }
+        let len = usize::try_from(header).map_err(|_| MtError::MalformedTransport("len"))?;
         if len > 64 * 1024 * 1024 {
             return Err(MtError::MalformedTransport("frame grande demais"));
         }
@@ -377,14 +392,6 @@ impl FrameDecoder {
         }
         let frame = self.take(4 + len);
         let body = &frame[4..];
-        if len <= 16 && body.len() >= 8 && body[..4] == [0xff, 0xff, 0xff, 0xff] {
-            let token = u32::from_le_bytes(
-                body[4..8]
-                    .try_into()
-                    .map_err(|_| MtError::MalformedTransport("quick ack"))?,
-            );
-            return Ok(Some(TransportPacket::QuickAck(token)));
-        }
         Ok(Some(classify_payload(
             extract_padded_payload(body).to_vec(),
         )))
@@ -394,12 +401,16 @@ impl FrameDecoder {
 /// Extrai o payload `MTProto` de um corpo padded-intermediate.
 ///
 /// O padding (0-15 bytes) não é sinalizado no envelope, mas é determinístico:
+/// - erros de transporte são 4 bytes (+ 0..15 bytes de padding -> 4..=19 bytes).
 /// - pacotes cifrados são `24 + n*16` bytes (`auth_key_id` + `msg_key` + blocos);
 ///   como o padding tem menos de 16 bytes, o tamanho exato é único.
 /// - pacotes plaintext do handshake (`auth_key_id` zero) declaram o comprimento
 ///   TL no offset 16, então o total é `20 + len`.
 #[must_use]
 pub fn extract_padded_payload(body: &[u8]) -> &[u8] {
+    if (4..20).contains(&body.len()) {
+        return &body[..4];
+    }
     if body.len() < 24 {
         return body;
     }

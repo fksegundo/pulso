@@ -500,14 +500,19 @@ fn route_qr_to_ui(
             app.set_add_has_qr(true);
         }
         app.set_add_state(SharedString::from("qr"));
-    } else if let Some(img) = qr_image(payload) {
-        app.set_qr_image(img);
-        app.set_has_qr(true);
-        // tela cheia só para a conta padrão e nunca com onboarding aberto —
-        // QR de conta secundária ou de vestigial em remoção não rouba a tela
-        let is_default = accounts.default_id().as_deref() == Some(account);
-        if is_default && !app.get_onboarding_open() {
-            app.set_needs_pairing(true);
+    } else {
+        // tela cheia só para a conta padrão WhatsApp e nunca com onboarding aberto —
+        // QR de conta secundária, Telegram ou vestigial não rouba a tela
+        let is_default_wa = accounts.default_id().as_deref() == Some(account)
+            && accounts
+                .entry(account)
+                .is_some_and(|e| e.platform == rz_hub::Platform::WhatsApp);
+        if is_default_wa && !app.get_onboarding_open() {
+            if let Some(img) = qr_image(payload) {
+                app.set_qr_image(img);
+                app.set_has_qr(true);
+                app.set_needs_pairing(true);
+            }
         }
     }
 }
@@ -601,6 +606,9 @@ fn start_account_auth(
             },
         ));
     }
+    // instancia o backend antes de disparar o connect assíncrono para evitar
+    // corrida de flock com a thread do Slint ao ler o store logo em seguida
+    let _ = hub.backend(Some(&entry.id));
     let hub2 = Arc::clone(hub);
     let id = entry.id.clone();
     rt.spawn(async move {
@@ -2533,6 +2541,7 @@ fn main() -> anyhow::Result<()> {
             return;
         }
         msgs.sort_by_key(|m| m.ts);
+        let sorted_ids: Vec<String> = msgs.iter().map(|m| m.msg_id.clone()).collect();
         let target_name = acc_fw
             .store(&to_account)
             .map_or_else(|| to_chat.clone(), |st| chat_display_name(&st, &to_chat));
@@ -2551,7 +2560,7 @@ fn main() -> anyhow::Result<()> {
         let notice = notice_fw.clone();
         rt_fw.spawn(async move {
             let outcomes = hub2
-                .forward(&from_account, &ids, &to_account, &to_chat)
+                .forward(&from_account, &sorted_ids, &to_account, &to_chat)
                 .await
                 .unwrap_or_default();
             let sent = outcomes.iter().filter(|o| o.error.is_none()).count();
@@ -3742,6 +3751,12 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let closing = cur_acc == id.as_str();
+        if closing {
+            *cc_rm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                (String::new(), String::new());
+        }
         let id = id.to_string();
         let hub2 = Arc::clone(&hub_rm);
         let acc2 = Arc::clone(&acc_rm);
@@ -3758,6 +3773,9 @@ fn main() -> anyhow::Result<()> {
                         app.set_current_chat_account(SharedString::from(""));
                         app.set_current_chat_via(SharedString::from(""));
                         app.set_messages(ModelRc::new(VecModel::from(Vec::<MessageItem>::new())));
+                    }
+                    if app.get_active_account().as_str() == id {
+                        app.set_active_account(SharedString::from(""));
                     }
                     reload_account_tabs(&app, &acc2);
                     let active = app.get_active_account().to_string();
@@ -4028,7 +4046,8 @@ fn main() -> anyhow::Result<()> {
                                 let md = acc_timer.media_dir(&account).unwrap_or_default();
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 let cfg_snap = cfg_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-                                if cur_acc == account && cur == msg.chat {
+                                let open_here = cur_acc == account && cur == msg.chat;
+                                if open_here {
                                     load_messages_into(&app, &st, &md, &cur);
                                     if !msg.from_me {
                                         let _ = st.chat_set_unread(&cur, 0);
@@ -4036,7 +4055,7 @@ fn main() -> anyhow::Result<()> {
                                 }
                                 // notificação com prefixo da conta — em multi-conta
                                 // o usuário precisa saber onde caiu a mensagem
-                                if !msg.from_me && cur != msg.chat && cfg_snap.notifications_enabled {
+                                if !msg.from_me && !open_here && cfg_snap.notifications_enabled {
                                     notify_tg(&msg, &st, &account, &acc_timer, cfg_snap.notifications_preview);
                                 }
                             }
@@ -4991,6 +5010,10 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
             is_default: accounts.default_id().as_deref() == Some(e.id.as_str()),
         }
     }));
+    let any_connected = states
+        .values()
+        .any(|st| matches!(st, rz_hub::AccountState::Connected));
+    app.set_connected(any_connected);
     app.set_accounts(ModelRc::new(tabs));
 }
 

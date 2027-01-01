@@ -38,7 +38,11 @@ pub(crate) fn ingest_user(client: &TgClient, u: &Object) {
         peer_key: tg_peer_key("user", id),
         peer_id: id,
         kind: "user".into(),
-        access_hash: u.get_i64("access_hash"),
+        access_hash: if u.bool_field("min") {
+            None
+        } else {
+            u.get_i64("access_hash")
+        },
         username: u.get_str("username").map(str::to_string),
         phone: u.get_str("phone").map(str::to_string),
         title: None,
@@ -67,7 +71,11 @@ pub(crate) fn ingest_chat(client: &TgClient, c: &Object) {
         peer_key: tg_peer_key(kind, id),
         peer_id: id,
         kind: kind.into(),
-        access_hash: c.get_i64("access_hash"),
+        access_hash: if c.bool_field("min") {
+            None
+        } else {
+            c.get_i64("access_hash")
+        },
         username: c.get_str("username").map(str::to_string),
         phone: None,
         title: c.get_str("title").map(str::to_string),

@@ -22,7 +22,6 @@ struct LiveAccount {
     platform: Platform,
     backend: AccountBackend,
     state: StdRwLock<AccountState>,
-    label: String,
     /// Cancela a task de tradução de eventos quando a conta sai do ar.
     cancel: StdRwLock<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -36,6 +35,7 @@ pub struct AccountHub {
 struct HubInner {
     registry: StdRwLock<AccountRegistry>,
     live: StdRwLock<HashMap<String, Arc<LiveAccount>>>,
+    init_mu: std::sync::Mutex<()>,
     events: broadcast::Sender<AccountEvent>,
 }
 
@@ -62,6 +62,7 @@ impl AccountHub {
             inner: Arc::new(HubInner {
                 registry: StdRwLock::new(registry),
                 live: StdRwLock::new(HashMap::new()),
+                init_mu: std::sync::Mutex::new(()),
                 events,
             }),
         })
@@ -115,7 +116,23 @@ impl AccountHub {
     /// Remove a conta do registro e do ar. Não apaga arquivos — limpeza de
     /// disco é decisão explícita do chamador.
     pub async fn remove_account(&self, id_or_label: &str) -> Result<AccountEntry> {
-        if let Some(live) = self.live_of(id_or_label) {
+        let canonical_id = {
+            let reg = self
+                .inner
+                .registry
+                .read()
+                .map_err(|e| HubError::Internal(format!("lock: {e}")))?;
+            reg.resolve(Some(id_or_label))
+                .map(|e| e.id.clone())
+                .ok_or_else(|| HubError::AccountNotFound(id_or_label.into()))?
+        };
+        let live = self
+            .inner
+            .live
+            .read()
+            .ok()
+            .and_then(|m| m.get(&canonical_id).cloned());
+        if let Some(live) = live {
             live.backend.disconnect().await;
             if let Some(task) = live.cancel.write().ok().and_then(|mut t| t.take()) {
                 task.abort();
@@ -127,7 +144,7 @@ impl AccountHub {
                 .registry
                 .write()
                 .map_err(|e| HubError::Internal(format!("lock: {e}")))?;
-            reg.remove(id_or_label)?
+            reg.remove(&canonical_id)?
         };
         if let Ok(mut live) = self.inner.live.write() {
             live.remove(&entry.id);
@@ -336,11 +353,19 @@ impl AccountHub {
     }
 
     fn live_of(&self, id_or_label: &str) -> Option<Arc<LiveAccount>> {
+        let canonical_id = self
+            .inner
+            .registry
+            .read()
+            .ok()
+            .and_then(|r| r.resolve(Some(id_or_label)).map(|e| e.id.clone()));
         let live = self.inner.live.read().ok()?;
-        live.values()
-            .find(|l| l.label == id_or_label || l.label.eq_ignore_ascii_case(id_or_label))
-            .cloned()
-            .or_else(|| live.get(id_or_label).cloned())
+        if let Some(id) = canonical_id {
+            if let Some(found) = live.get(&id) {
+                return Some(found.clone());
+            }
+        }
+        live.get(id_or_label).cloned()
     }
 
     fn live_of_or_err(&self, id_or_label: Option<&str>) -> Result<Arc<LiveAccount>> {
@@ -370,6 +395,14 @@ impl AccountHub {
                 HubError::AccountNotFound(id_or_label.unwrap_or("<padrão>").into())
             })?
         };
+        if let Some(live) = self.live_of(&entry.id) {
+            return Ok(live);
+        }
+        let _init_guard = self
+            .inner
+            .init_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(live) = self.live_of(&entry.id) {
             return Ok(live);
         }
@@ -411,7 +444,6 @@ impl AccountHub {
             platform: entry.platform,
             backend,
             state: StdRwLock::new(AccountState::Disconnected),
-            label: entry.label.clone(),
             cancel: StdRwLock::new(None),
         });
         // a ponte de eventos usa tokio::spawn e por isso exige contexto de
@@ -430,16 +462,18 @@ impl AccountHub {
     /// Sobe a ponte de eventos da conta se ainda não existe ou morreu.
     /// Requer contexto de runtime tokio no chamador.
     fn ensure_bridge(&self, live: &Arc<LiveAccount>) {
-        let precisa = live.cancel.read().map_or(true, |c| {
-            c.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
-        });
-        if !precisa {
+        let Ok(mut c) = live.cancel.write() else {
+            return;
+        };
+        if c.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
-        let task = spawn_event_bridge(self.clone(), &live.id, live.platform, live.clone());
-        if let Ok(mut c) = live.cancel.write() {
-            *c = Some(task);
-        }
+        *c = Some(spawn_event_bridge(
+            self.clone(),
+            &live.id,
+            live.platform,
+            live.clone(),
+        ));
     }
 
     fn set_state(live: &Arc<LiveAccount>, state: AccountState) {
@@ -611,7 +645,7 @@ pub fn translate_wa_event(
             payload,
         },
         E::Message(msg) => {
-            let stored = msg_to_stored_shape(&msg);
+            let stored = msg_to_stored_shape(account, &msg);
             AccountEvent::Message {
                 account: account.into(),
                 platform,
@@ -672,9 +706,9 @@ pub fn translate_wa_event(
     })
 }
 
-fn msg_to_stored_shape(msg: &rz_client::IncomingMessage) -> UnifiedMessage {
+fn msg_to_stored_shape(account: &str, msg: &rz_client::IncomingMessage) -> UnifiedMessage {
     UnifiedMessage {
-        account: String::new(), // preenchido no envelope chamador
+        account: account.to_string(),
         platform: Platform::WhatsApp,
         chat: msg.chat.clone(),
         msg_id: msg.id.clone(),

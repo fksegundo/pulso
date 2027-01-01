@@ -10,6 +10,7 @@ use crate::{BOOL_FALSE_ID, BOOL_TRUE_ID, GZIP_PACKED_ID, TRUE_ID, VECTOR_ID};
 
 const DECOMPRESSION_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_VECTOR_ITEMS: usize = 1_000_000;
+const MAX_DECODE_DEPTH: usize = 64;
 
 /// Cursor de decodificação TL.
 pub struct Decoder<'a> {
@@ -77,12 +78,16 @@ impl<'a> Decoder<'a> {
         let first = self.read_exact(1)?[0];
         let (len, header) = if first <= 253 {
             (usize::from(first), 1usize)
-        } else {
+        } else if first == 254 {
             let rest = self.read_exact(3)?;
             (
                 usize::from(rest[0]) | usize::from(rest[1]) << 8 | usize::from(rest[2]) << 16,
                 4usize,
             )
+        } else {
+            return Err(TlError::InvalidValue(
+                "prefixo de comprimento TL inválido (255)".into(),
+            ));
         };
         let data = self.read_exact(len)?;
         let padding = (4 - (header + len) % 4) % 4;
@@ -107,16 +112,32 @@ pub fn decode_object(schema: &Schema, input: &[u8]) -> Result<Object> {
 /// Decodifica um objeto no início do buffer e devolve também quantos bytes foram consumidos.
 pub fn decode_object_prefix(schema: &Schema, input: &[u8]) -> Result<(Object, usize)> {
     let mut decoder = Decoder::new(input);
-    let object = decode_object_from(schema, &mut decoder)?;
+    let object = decode_object_from(schema, &mut decoder, 0, false)?;
     Ok((object, decoder.position()))
 }
 
-pub(crate) fn decode_object_from(schema: &Schema, decoder: &mut Decoder<'_>) -> Result<Object> {
+pub(crate) fn decode_object_from(
+    schema: &Schema,
+    decoder: &mut Decoder<'_>,
+    depth: usize,
+    in_gzip: bool,
+) -> Result<Object> {
+    if depth >= MAX_DECODE_DEPTH {
+        return Err(TlError::InvalidValue(
+            "profundidade máxima de decodificação TL excedida".into(),
+        ));
+    }
     let id = decoder.read_u32()?;
     if id == GZIP_PACKED_ID {
+        if in_gzip {
+            return Err(TlError::InvalidValue(
+                "gzip_packed aninhado não é permitido".into(),
+            ));
+        }
         let packed = decoder.read_tl_bytes()?.to_vec();
         let inner = decompress_limited(&packed, DECOMPRESSION_LIMIT)?;
-        let (object, _) = decode_object_prefix(schema, &inner)?;
+        let mut inner_dec = Decoder::new(&inner);
+        let object = decode_object_from(schema, &mut inner_dec, depth + 1, true)?;
         return Ok(object);
     }
     let def = schema
@@ -142,7 +163,7 @@ pub(crate) fn decode_object_from(schema: &Schema, decoder: &mut Decoder<'_>) -> 
             object.set(&param.name, Value::Bool(true));
             continue;
         }
-        let value = decode_value_from(schema, decoder, &param.ty)?;
+        let value = decode_value_from(schema, decoder, &param.ty, depth + 1, in_gzip)?;
         object.set(&param.name, value);
     }
     Ok(object)
@@ -151,14 +172,21 @@ pub(crate) fn decode_object_from(schema: &Schema, decoder: &mut Decoder<'_>) -> 
 /// Decodifica um valor no início do buffer segundo a expressão de tipo.
 pub fn decode_value(schema: &Schema, input: &[u8], ty: &TypeExpr) -> Result<Value> {
     let mut decoder = Decoder::new(input);
-    decode_value_from(schema, &mut decoder, ty)
+    decode_value_from(schema, &mut decoder, ty, 0, false)
 }
 
 pub(crate) fn decode_value_from(
     schema: &Schema,
     decoder: &mut Decoder<'_>,
     ty: &TypeExpr,
+    depth: usize,
+    in_gzip: bool,
 ) -> Result<Value> {
+    if depth >= MAX_DECODE_DEPTH {
+        return Err(TlError::InvalidValue(
+            "profundidade máxima de decodificação TL excedida".into(),
+        ));
+    }
     Ok(match ty {
         TypeExpr::Int => Value::Int(decoder.read_i32()?),
         TypeExpr::Long => Value::Long(decoder.read_i64()?),
@@ -209,14 +237,27 @@ pub(crate) fn decode_value_from(
                     "vector com tamanho inválido {count}"
                 )));
             }
-            let mut items = Vec::with_capacity(count as usize);
-            for _ in 0..count {
-                items.push(decode_value_from(schema, decoder, inner)?);
+            let count_usize = count as usize;
+            if **inner != TypeExpr::True && count_usize > decoder.remaining() {
+                return Err(TlError::UnexpectedEof {
+                    needed: count_usize,
+                    remaining: decoder.remaining(),
+                });
+            }
+            let mut items = Vec::with_capacity(count_usize.min(1024));
+            for _ in 0..count_usize {
+                items.push(decode_value_from(
+                    schema,
+                    decoder,
+                    inner,
+                    depth + 1,
+                    in_gzip,
+                )?);
             }
             Value::Vector(items)
         }
         TypeExpr::Named(_) | TypeExpr::Generic(_) => {
-            Value::Object(decode_object_from(schema, decoder)?)
+            Value::Object(decode_object_from(schema, decoder, depth + 1, in_gzip)?)
         }
     })
 }

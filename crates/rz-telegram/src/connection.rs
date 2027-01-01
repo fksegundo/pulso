@@ -29,8 +29,33 @@ use crate::error::{Result, TgError};
 
 const PING_INTERVAL: Duration = Duration::from_secs(60);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Frames maiores que 4 MiB indicam dessincronia de framing, não tráfego real.
 const MAX_FRAME: usize = 4 * 1024 * 1024;
+
+type WaiterEntry = (oneshot::Sender<Result<Object>>, Arc<AtomicI64>);
+
+struct InflightGuard {
+    shared: Arc<Shared>,
+    msg_id: Arc<AtomicI64>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let id = self.msg_id.load(Ordering::Acquire);
+        self.shared
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        self.shared
+            .inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+}
 
 /// Eventos entregues pela conexão à camada de cliente.
 #[derive(Clone, Debug)]
@@ -43,8 +68,8 @@ pub enum ConnEvent {
 
 struct Shared {
     session: tokio::sync::Mutex<Session>,
-    waiters: StdMutex<HashMap<i64, oneshot::Sender<Result<Object>>>>,
-    /// Payloads TL em voo, para reenvio em `bad_server_salt`.
+    waiters: StdMutex<HashMap<i64, WaiterEntry>>,
+    /// Payloads TL em voo, para reenvio em `bad_server_salt` / `bad_msg_notification`.
     inflight: StdMutex<HashMap<i64, Vec<u8>>>,
     pending_acks: StdMutex<Vec<i64>>,
     time_offset: AtomicI64,
@@ -96,7 +121,9 @@ impl Connection {
     /// `auth` é `None` e devolve a credencial (nova ou reutilizada).
     pub async fn connect(dc: i32, auth: Option<&DcCredential>) -> Result<(Self, DcCredential)> {
         let addr = dc_addr(dc).ok_or_else(|| TgError::Internal(format!("dc {dc} desconhecido")))?;
-        let stream = TcpStream::connect(addr).await?;
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| TgError::RpcTimeout)??;
         stream.set_nodelay(true)?;
         let init = init_transport(TransportKind::Abridged, true)?;
         let mut obf = init.obfuscation;
@@ -108,7 +135,12 @@ impl Connection {
         let (auth_key, salt, time_offset) = if let Some(cred) = auth {
             (cred.auth_key, cred.server_salt, cred.time_offset)
         } else {
-            let result = drive_handshake(dc, &mut rd, &mut wr, &mut obf).await?;
+            let result = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                drive_handshake(dc, &mut rd, &mut wr, &mut obf),
+            )
+            .await
+            .map_err(|_| TgError::RpcTimeout)??;
             let key: [u8; 256] = *result.auth_key;
             (key, result.server_salt, result.time_offset)
         };
@@ -162,19 +194,24 @@ impl Connection {
 
     /// Invoca uma RPC e aguarda o resultado desembrulhado (gzip transparente).
     pub async fn invoke(&self, query: &Object) -> Result<Object> {
-        let schema = rz_tl::schema();
-        let payload = encode_object(&schema, query)?;
+        let schema = rz_tl::schema_ref();
+        let payload = encode_object(schema, query)?;
         let packet = {
             let mut session = self.shared.session.lock().await;
             let now = server_time_ms(&self.shared);
             session.encrypt(&payload, true, now)?
         };
         let (tx, rx) = oneshot::channel();
+        let tracked_id = Arc::new(AtomicI64::new(packet.msg_id));
+        let _guard = InflightGuard {
+            shared: Arc::clone(&self.shared),
+            msg_id: Arc::clone(&tracked_id),
+        };
         self.shared
             .waiters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(packet.msg_id, tx);
+            .insert(packet.msg_id, (tx, tracked_id));
         self.shared
             .inflight
             .lock()
@@ -184,37 +221,17 @@ impl Connection {
             .outbox
             .send(packet.bytes)
             .map_err(|_| TgError::Disconnected)?;
-        let msg_id = packet.msg_id;
         match tokio::time::timeout(RPC_TIMEOUT, rx).await {
-            Ok(Ok(result)) => {
-                self.shared
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&msg_id);
-                result
-            }
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(TgError::Disconnected),
-            Err(_) => {
-                self.shared
-                    .waiters
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&msg_id);
-                self.shared
-                    .inflight
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&msg_id);
-                Err(TgError::RpcTimeout)
-            }
+            Err(_) => Err(TgError::RpcTimeout),
         }
     }
 
     /// Envia mensagem de serviço sem esperar resposta (ack, ping manual).
     pub async fn send_service(&self, obj: &Object, content_related: bool) -> Result<i64> {
-        let schema = rz_tl::schema();
-        let payload = encode_object(&schema, obj)?;
+        let schema = rz_tl::schema_ref();
+        let payload = encode_object(schema, obj)?;
         let packet = {
             let mut session = self.shared.session.lock().await;
             let now = server_time_ms(&self.shared);
@@ -330,6 +347,23 @@ async fn drive_handshake(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
+fn fail_all_waiters(shared: &Shared) {
+    let drained: Vec<_> = shared
+        .waiters
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain()
+        .collect();
+    for (_, (tx, _)) in drained {
+        let _ = tx.send(Err(TgError::Disconnected));
+    }
+    shared
+        .inflight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
 async fn io_loop(
     mut rd: OwnedReadHalf,
     mut wr: OwnedWriteHalf,
@@ -345,6 +379,7 @@ async fn io_loop(
             read = rd.read(&mut buf) => {
                 match read {
                     Ok(0) | Err(_) => {
+                        fail_all_waiters(&shared);
                         let _ = events.send(ConnEvent::Disconnected);
                         return;
                     }
@@ -359,6 +394,7 @@ async fn io_loop(
                                 Ok(Some(TransportPacket::Payload(bytes))) => {
                                     if bytes.len() > MAX_FRAME {
                                         tracing::warn!(len = bytes.len(), "frame gigante — dessincronia");
+                                        fail_all_waiters(&shared);
                                         let _ = events.send(ConnEvent::Disconnected);
                                         return;
                                     }
@@ -367,6 +403,7 @@ async fn io_loop(
                                 Ok(Some(_)) => {}
                                 Ok(None) => break,
                                 Err(_) => {
+                                    fail_all_waiters(&shared);
                                     let _ = events.send(ConnEvent::Disconnected);
                                     return;
                                 }
@@ -376,7 +413,10 @@ async fn io_loop(
                 }
             }
             out = outbox.recv() => {
-                let Some(bytes) = out else { return };
+                let Some(bytes) = out else {
+                    fail_all_waiters(&shared);
+                    return;
+                };
                 let Ok(frame) = encode_frame(TransportKind::Abridged, &bytes, false) else {
                     continue;
                 };
@@ -385,6 +425,7 @@ async fn io_loop(
                     frame = o.encrypt(&frame);
                 }
                 if wr.write_all(&frame).await.is_err() {
+                    fail_all_waiters(&shared);
                     let _ = events.send(ConnEvent::Disconnected);
                     return;
                 }
@@ -469,21 +510,32 @@ fn process_message<'a>(
         } else if id == BAD_SERVER_SALT_ID {
             handle_bad_server_salt(payload, shared).await;
         } else if id == BAD_MSG_NOTIFICATION_ID {
-            // códigos 16/17 (msg_id baixo/alto): o relógio local fugiu —
-            // o próprio msg_id desta notificação corrige o offset acima
-            let code = if payload.len() >= 16 {
-                i32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]])
-            } else {
-                0
-            };
-            if code == 16 || code == 17 {
-                tracing::info!(code, "bad_msg corrigido pelo resync de relógio");
-            } else {
-                tracing::warn!(code, "bad_msg_notification persistente");
+            // layout: ctor(4) + bad_msg_id(8) + bad_msg_seqno(4) + error_code(4) = 20 bytes
+            if payload.len() >= 20 {
+                let bad_msg_id = i64::from_le_bytes([
+                    payload[4],
+                    payload[5],
+                    payload[6],
+                    payload[7],
+                    payload[8],
+                    payload[9],
+                    payload[10],
+                    payload[11],
+                ]);
+                let code = i32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                if code == 16 || code == 17 {
+                    tracing::info!(
+                        code,
+                        "bad_msg corrigido pelo resync de relógio — reenviando"
+                    );
+                    resend_inflight(bad_msg_id, None, shared).await;
+                } else {
+                    tracing::warn!(code, "bad_msg_notification persistente");
+                }
             }
         } else {
-            let schema = rz_tl::schema();
-            match decode_object(&schema, payload) {
+            let schema = rz_tl::schema_ref();
+            match decode_object(schema, payload) {
                 Ok(obj) if is_updates(&obj.name) => {
                     let _ = events.send(ConnEvent::Updates(obj));
                 }
@@ -526,8 +578,8 @@ fn handle_rpc_result(payload: &[u8], shared: &Arc<Shared>) {
         payload[10],
         payload[11],
     ]);
-    let schema = rz_tl::schema();
-    let result = match decode_object(&schema, &payload[12..]) {
+    let schema = rz_tl::schema_ref();
+    let result = match decode_object(schema, &payload[12..]) {
         Ok(obj) => {
             if obj.name == "rpc_error" {
                 let code = obj.get_i32("error_code").unwrap_or(0);
@@ -544,15 +596,16 @@ fn handle_rpc_result(payload: &[u8], shared: &Arc<Shared>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&req_msg_id);
-    if let Some(tx) = waiter {
+    if let Some((tx, _)) = waiter {
         let _ = tx.send(result);
     }
 }
 
 /// `bad_server_salt`: adota o salt novo e reenvia a mensagem afetada com
 /// `msg_id` fresco, migrando o waiter para o id novo.
+/// Layout TL: `ctor(4) + bad_msg_id(8) + bad_msg_seqno(4) + error_code(4) + new_server_salt(8)` = 28 bytes.
 async fn handle_bad_server_salt(payload: &[u8], shared: &Arc<Shared>) {
-    if payload.len() < 36 {
+    if payload.len() < 28 {
         return;
     }
     let bad_msg_id = i64::from_le_bytes([
@@ -575,13 +628,19 @@ async fn handle_bad_server_salt(payload: &[u8], shared: &Arc<Shared>) {
         payload[26],
         payload[27],
     ]);
+    resend_inflight(bad_msg_id, Some(new_salt), shared).await;
+}
+
+async fn resend_inflight(bad_msg_id: i64, new_salt: Option<i64>, shared: &Arc<Shared>) {
     let original = shared
         .inflight
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&bad_msg_id);
     let Some(payload_bytes) = original else {
-        shared.session.lock().await.server_salt = new_salt;
+        if let Some(salt) = new_salt {
+            shared.session.lock().await.server_salt = salt;
+        }
         return;
     };
     let waiter = shared
@@ -591,19 +650,22 @@ async fn handle_bad_server_salt(payload: &[u8], shared: &Arc<Shared>) {
         .remove(&bad_msg_id);
     let packet = {
         let mut session = shared.session.lock().await;
-        session.server_salt = new_salt;
+        if let Some(salt) = new_salt {
+            session.server_salt = salt;
+        }
         let now = server_time_ms(shared);
         match session.encrypt(&payload_bytes, true, now) {
             Ok(p) => p,
             Err(_) => return,
         }
     };
-    if let Some(tx) = waiter {
+    if let Some((tx, tracked_id)) = waiter {
+        tracked_id.store(packet.msg_id, Ordering::Release);
         shared
             .waiters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(packet.msg_id, tx);
+            .insert(packet.msg_id, (tx, tracked_id));
     }
     shared
         .inflight
@@ -631,8 +693,8 @@ async fn ack_flusher(shared: Arc<Shared>) {
             continue;
         }
         let obj = rz_tl::mtproto::msgs_ack(batch);
-        let schema = rz_tl::schema();
-        let Ok(payload) = encode_object(&schema, &obj) else {
+        let schema = rz_tl::schema_ref();
+        let Ok(payload) = encode_object(schema, &obj) else {
             continue;
         };
         let packet = {
@@ -659,8 +721,8 @@ async fn keepalive(shared: Arc<Shared>) {
         };
         // 90s de disconnect_delay dá margem além do intervalo do ping
         let obj = rz_tl::mtproto::ping_delay_disconnect(ping_id, 90);
-        let schema = rz_tl::schema();
-        let Ok(payload) = encode_object(&schema, &obj) else {
+        let schema = rz_tl::schema_ref();
+        let Ok(payload) = encode_object(schema, &obj) else {
             continue;
         };
         let packet = {
