@@ -1054,6 +1054,7 @@ impl Store {
 
         let mut by_jid: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
+        let mut known_lids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         // 1. Contatos da tabela chats (appstate + conversas)
         if let Ok(mut stmt) = conn.prepare("SELECT jid, name FROM chats") {
@@ -1063,6 +1064,9 @@ impl Store {
                 for (jid, name) in rows.flatten() {
                     if jid.ends_with("@g.us") || jid == "status@broadcast" {
                         continue;
+                    }
+                    if let Some(lid_user) = jid.strip_suffix("@lid") {
+                        known_lids.insert(lid_user.to_string());
                     }
                     let Some(name) = name.filter(|s| !s.trim().is_empty()) else {
                         continue;
@@ -1100,8 +1104,13 @@ impl Store {
                     if user.is_empty() || name.is_empty() || user.contains(':') {
                         continue;
                     }
-                    let resolved = lid_to_pn.get(user).map(String::as_str).unwrap_or(user);
-                    let jid = format!("{resolved}@s.whatsapp.net");
+                    let jid = if let Some(pn) = lid_to_pn.get(user) {
+                        format!("{pn}@s.whatsapp.net")
+                    } else if known_lids.contains(user) {
+                        format!("{user}@lid")
+                    } else {
+                        format!("{user}@s.whatsapp.net")
+                    };
                     by_jid.entry(jid).or_insert(name);
                 }
             }

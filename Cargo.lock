@@ -3695,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "pulso-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap 4.6.10",
@@ -4258,7 +4258,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "rz-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4286,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "rz-binary"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "hex",
@@ -4295,7 +4295,7 @@ dependencies = [
 
 [[package]]
 name = "rz-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -4330,7 +4330,7 @@ dependencies = [
 
 [[package]]
 name = "rz-control"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "mime_guess",
@@ -4345,7 +4345,7 @@ dependencies = [
 
 [[package]]
 name = "rz-noise"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -4359,7 +4359,7 @@ dependencies = [
 
 [[package]]
 name = "rz-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -4367,7 +4367,7 @@ dependencies = [
 
 [[package]]
 name = "rz-signal"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes",
  "cbc",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "rz-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "getrandom 0.3.4",
  "libc",
