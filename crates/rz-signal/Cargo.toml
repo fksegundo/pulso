@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 rz-proto = { path = "../rz-proto" }
 curve25519-dalek = { version = "4", features = ["rand_core"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 sha2 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
