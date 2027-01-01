@@ -10,6 +10,8 @@ members = [
     "crates/rz-proto",
     "crates/rz-signal",
     "crates/rz-store",
+    "crates/rz-tl",
+    "crates/rz-mtproto",
 ]
 
 [workspace.package]
