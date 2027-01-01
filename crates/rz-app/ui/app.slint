@@ -46,6 +46,21 @@ export global I18n {
     out property <string> chats-title: lang == 1 ? "Chats" : (lang == 2 ? "Chats" : "Conversas");
     out property <string> search-placeholder: lang == 1 ? "Search or phone with country code…" : (lang == 2 ? "Buscar o número con código…" : "Buscar ou número com DDI…");
     out property <string> filter-all: lang == 1 ? "All" : (lang == 2 ? "Todos" : "Todas");
+    out property <string> tab-all: lang == 1 ? "All" : (lang == 2 ? "Todas" : "Todas");
+    out property <string> add-title: lang == 1 ? "New account" : (lang == 2 ? "Nueva cuenta" : "Nova conta");
+    out property <string> add-pick-subtitle: lang == 1 ? "Which messenger do you want to connect?" : (lang == 2 ? "¿Qué mensajero quieres conectar?" : "Qual mensageiro você quer conectar?");
+    out property <string> add-wa-desc: lang == 1 ? "Scan the QR with your phone" : (lang == 2 ? "Escanea el QR con tu teléfono" : "Escaneie o QR com o celular");
+    out property <string> add-tg-desc: lang == 1 ? "QR, phone or bot token" : (lang == 2 ? "QR, teléfono o token de bot" : "QR, telefone ou token de bot");
+    out property <string> add-tg-scan: lang == 1 ? "Scan in Telegram → Settings → Devices" : (lang == 2 ? "Escanea en Telegram → Ajustes → Dispositivos" : "Escaneie no Telegram → Configurações → Dispositivos");
+    out property <string> add-tg-phone-ph: lang == 1 ? "Phone with country code (+5511…)" : (lang == 2 ? "Teléfono con código (+5511…)" : "Telefone com DDI (+5511…)");
+    out property <string> add-tg-send-code: lang == 1 ? "Send code" : (lang == 2 ? "Enviar código" : "Enviar código");
+    out property <string> add-tg-code-ph: lang == 1 ? "Code received" : (lang == 2 ? "Código recibido" : "Código recebido");
+    out property <string> add-tg-submit: lang == 1 ? "Sign in" : (lang == 2 ? "Entrar" : "Entrar");
+    out property <string> add-tg-pass-ph: lang == 1 ? "2FA password" : (lang == 2 ? "Contraseña 2FA" : "Senha 2FA");
+    out property <string> add-tg-bot-ph: lang == 1 ? "Bot token (@BotFather)" : (lang == 2 ? "Token de bot (@BotFather)" : "Token de bot (@BotFather)");
+    out property <string> add-tg-or: lang == 1 ? "or" : (lang == 2 ? "o" : "ou");
+    out property <string> add-tg-use-qr: lang == 1 ? "use QR code instead" : (lang == 2 ? "usar código QR" : "entrar com QR code");
+    out property <string> add-back: lang == 1 ? "back" : (lang == 2 ? "volver" : "voltar");
     out property <string> filter-unread: lang == 1 ? "Unread" : (lang == 2 ? "No leídos" : "Não lidas");
     out property <string> filter-groups: lang == 1 ? "Groups" : (lang == 2 ? "Grupos" : "Grupos");
 
@@ -76,7 +91,15 @@ export global I18n {
     out property <string> settings-subtitle: lang == 1 ? "Customize accounts, language, notifications, privacy and Pulso behavior" : (lang == 2 ? "Personaliza cuentas, idioma, notificaciones, privacidad y comportamiento de Pulso" : "Personalize contas, idioma, notificações, privacidade e comportamento do Pulso");
     out property <string> sec-accounts: lang == 1 ? "ACCOUNTS" : (lang == 2 ? "CUENTAS" : "CONTAS");
     out property <string> account-default-name: lang == 1 ? "My account" : (lang == 2 ? "Mi cuenta" : "Minha conta");
-    out property <string> account-multi-hint: lang == 1 ? "Multi-account support planned for future releases" : (lang == 2 ? "Soporte multicuentas planificado para futuras versiones" : "Suporte a múltiplas contas planejado para futuras versões");
+    out property <string> account-multi-hint: lang == 1 ? "Each account has its own database, session and media. Connect several WhatsApp and Telegram accounts at the same time." : (lang == 2 ? "Cada cuenta tiene su propia base de datos, sesión y medios. Conecta varias cuentas de WhatsApp y Telegram a la vez." : "Cada conta tem banco, sessão e mídia próprios. Conecte várias contas de WhatsApp e Telegram ao mesmo tempo.");
+    out property <string> account-add-btn: lang == 1 ? "+ Add account" : (lang == 2 ? "+ Añadir cuenta" : "+ Adicionar conta");
+    out property <string> account-default-tag: lang == 1 ? "default" : (lang == 2 ? "predeterminada" : "padrão");
+    out property <string> account-make-default: lang == 1 ? "Set as default" : (lang == 2 ? "Definir predeterminada" : "Definir como padrão");
+    out property <string> account-connect-btn: lang == 1 ? "Connect" : (lang == 2 ? "Conectar" : "Conectar");
+    out property <string> account-disconnect-btn: lang == 1 ? "Disconnect" : (lang == 2 ? "Desconectar" : "Desconectar");
+    out property <string> account-remove-btn: lang == 1 ? "Remove" : (lang == 2 ? "Eliminar" : "Remover");
+    out property <string> account-remove-confirm: lang == 1 ? "Click again to confirm removal (files are kept on disk)" : (lang == 2 ? "Pulsa de nuevo para confirmar (los archivos quedan en disco)" : "Clique de novo para confirmar (arquivos ficam no disco)");
+    out property <string> account-rename-save: lang == 1 ? "Save" : (lang == 2 ? "Guardar" : "Salvar");
     out property <string> back-settings: lang == 1 ? "← Back to settings" : (lang == 2 ? "← Volver a configuración" : "← Voltar às configurações");
     out property <string> profile-subtitle: lang == 1 ? "Manage your profile photo, display name and about info on WhatsApp" : (lang == 2 ? "Administra tu foto de perfil, nombre e información en WhatsApp" : "Gerencie sua foto de perfil, nome de exibição e recado no WhatsApp");
 
@@ -151,6 +174,9 @@ export global I18n {
 
 export struct ChatItem {
     jid: string,
+    account: string,
+    platform: string,
+    account-label: string,
     name: string,
     initial: string,
     preview: string,
@@ -198,6 +224,9 @@ export struct ContactItem {
 
 export struct SearchMsgItem {
     chat-jid: string,
+    account: string,
+    platform: string,
+    account-label: string,
     chat-name: string,
     msg-id: string,
     snippet: string,
@@ -224,6 +253,16 @@ export struct StoryAuthor {
     has-avatar: bool,
     count: int,
     latest-time: string,
+}
+
+export struct AccountTabItem {
+    id: string,
+    label: string,
+    platform: string,
+    unread: int,
+    connected: bool,
+    state: string,
+    is-default: bool,
 }
 
 export struct StoryEntry {
@@ -795,6 +834,7 @@ component ChatListItem inherits Rectangle {
     in property <bool> selected;
     in property <bool> compact: false;
     in property <bool> show-delivery-status: true;
+    in property <bool> show-account-badge: false;
     callback clicked;
 
     height: compact ? 56px : 70px;
@@ -838,6 +878,21 @@ component ChatListItem inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: 6px;
+                    if root.show-account-badge && chat.account-label != "": Rectangle {
+                        border-radius: 5px;
+                        background: chat.platform == "telegram" ? #8be9fd22 : #50fa7b1e;
+                        height: 16px;
+                        badge-pill-text := Text {
+                            text: (chat.platform == "telegram" ? "TG" : "WA") + " · " + chat.account-label;
+                            color: chat.platform == "telegram" ? Theme.cyan : Theme.green;
+                            font-size: 8.5px;
+                            font-weight: 700;
+                            x: 0px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        min-width: badge-pill-text.preferred-width + 10px;
+                    }
                     Text {
                         text: chat.name == "" ? chat.jid : chat.name;
                         color: Theme.fg;
@@ -1711,6 +1766,20 @@ export component AppWindow inherits Window {
     // Estado de conversas e mensagens
     in-out property <[ChatItem]> chats: [];
     in-out property <[MessageItem]> messages: [];
+    // Multi-conta: abas da sidebar. active-account "" = visão "Todas"
+    in-out property <[AccountTabItem]> accounts: [];
+    in-out property <string> active-account: "";
+    in-out property <string> current-chat-account: "";
+    in-out property <string> current-chat-platform: "";
+    in-out property <string> current-chat-via: "";
+    // Modal "+ Nova Conta": escolha de plataforma e login guiado por estado
+    in-out property <bool> add-account-open: false;
+    in-out property <string> add-platform: "whatsapp";
+    in-out property <string> add-state: "pick";
+    in-out property <image> add-qr-image;
+    in-out property <bool> add-has-qr: false;
+    in-out property <string> add-status: "";
+    in-out property <string> add-password-hint: "";
     in-out property <string> current-chat-name: "";
     in-out property <string> current-chat-jid: "";
     in-out property <image> current-chat-avatar;
@@ -1850,7 +1919,21 @@ export component AppWindow inherits Window {
     callback window-resize();
 
     // Callbacks da aplicação
-    callback chat-selected(string);
+    callback chat-selected(string, string);
+    callback account-tab-selected(string);
+    callback account-set-default(string);
+    callback account-toggle-connection(string);
+    callback account-remove(string);
+    callback account-rename(string, string);
+    in-out property <string> account-editing: "";
+    in-out property <string> account-confirm-remove: "";
+    callback add-account(string);
+    callback add-account-close();
+    callback add-auth-phone(string);
+    callback add-auth-code(string);
+    callback add-auth-password(string);
+    callback add-auth-bot(string);
+    callback add-auth-qr();
     callback send-message(string);
     callback message-action(string, string, string);
     callback play-media(string, string);
@@ -1900,7 +1983,7 @@ export component AppWindow inherits Window {
     callback update-open-release();
     callback update-dismiss();
     callback open-contact-chat(string, string);
-    callback open-search-message(string, string);
+    callback open-search-message(string, string, string);
     callback chat-search-changed(string);
     callback chat-search-step(int);
     callback chat-search-close();
@@ -1915,7 +1998,49 @@ export component AppWindow inherits Window {
 
     FocusScope {
         key-pressed(event) => {
-            if (root.paste-preview-open) {
+            // Ctrl+0 foca a visão "Todas"; Ctrl+1..9 foca a conta na ordem
+            // das abas — atalho global, independente do campo com foco
+            if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "0") {
+                root.account-tab-selected("");
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "1" && root.accounts.length >= 1) {
+                root.account-tab-selected(root.accounts[0].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "2" && root.accounts.length >= 2) {
+                root.account-tab-selected(root.accounts[1].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "3" && root.accounts.length >= 3) {
+                root.account-tab-selected(root.accounts[2].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "4" && root.accounts.length >= 4) {
+                root.account-tab-selected(root.accounts[3].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "5" && root.accounts.length >= 5) {
+                root.account-tab-selected(root.accounts[4].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "6" && root.accounts.length >= 6) {
+                root.account-tab-selected(root.accounts[5].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "7" && root.accounts.length >= 7) {
+                root.account-tab-selected(root.accounts[6].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "8" && root.accounts.length >= 8) {
+                root.account-tab-selected(root.accounts[7].id);
+                accept
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && !event.modifiers.shift && event.text == "9" && root.accounts.length >= 9) {
+                root.account-tab-selected(root.accounts[8].id);
+                accept
+            } else if (root.paste-preview-open) {
                 if (event.text == Key.Escape) {
                     root.paste-image-cancel();
                     accept
@@ -2307,15 +2432,214 @@ export component AppWindow inherits Window {
                                                     background: Theme.border;
                                                 }
                                             }
+                                            // lista de contas registradas: estado, padrão,
+                                            // conectar/desconectar, renomear inline e remover
+                                            // com confirmação em dois cliques
+                                            for acc in root.accounts: VerticalLayout {
+                                                HorizontalLayout {
+                                                    padding-left: 18px;
+                                                    padding-right: 18px;
+                                                    padding-top: 10px;
+                                                    padding-bottom: 10px;
+                                                    spacing: 10px;
+                                                    Rectangle {
+                                                        width: 9px;
+                                                        height: 9px;
+                                                        border-radius: 4.5px;
+                                                        y: 16px;
+                                                        background: !acc.connected ? Theme.fg-muted :
+                                                            acc.platform == "telegram" ? Theme.cyan : Theme.green;
+                                                    }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        spacing: 2px;
+                                                        horizontal-stretch: 1;
+                                                        HorizontalLayout {
+                                                            spacing: 6px;
+                                                            alignment: start;
+                                                            // modo edição: campo inline substitui o rótulo
+                                                            if root.account-editing != acc.id: Text {
+                                                                text: acc.label;
+                                                                color: Theme.fg;
+                                                                font-size: 13.5px;
+                                                                font-weight: 600;
+                                                                vertical-alignment: center;
+                                                                overflow: elide;
+                                                            }
+                                                            if root.account-editing == acc.id: Rectangle {
+                                                                height: 26px;
+                                                                width: 180px;
+                                                                border-radius: 7px;
+                                                                background: Theme.elevated;
+                                                                border-width: 1px;
+                                                                border-color: Theme.purple;
+                                                                rename-input := TextInput {
+                                                                    x: 8px;
+                                                                    width: parent.width - 14px;
+                                                                    text: acc.label;
+                                                                    color: Theme.fg;
+                                                                    font-size: 13px;
+                                                                    vertical-alignment: center;
+                                                                    accepted => {
+                                                                        root.account-rename(acc.id, self.text);
+                                                                        root.account-editing = "";
+                                                                    }
+                                                                }
+                                                            }
+                                                            if acc.is-default: Rectangle {
+                                                                height: 17px;
+                                                                border-radius: 8px;
+                                                                background: Theme.purple-dim;
+                                                                width: dt.preferred-width + 12px;
+                                                                dt := Text {
+                                                                    text: I18n.account-default-tag;
+                                                                    color: Theme.purple;
+                                                                    font-size: 9.5px;
+                                                                    font-weight: 700;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: (acc.platform == "telegram" ? "Telegram" : "WhatsApp")
+                                                                + " · " + acc.state;
+                                                            color: Theme.fg-muted;
+                                                            font-size: 11px;
+                                                            overflow: elide;
+                                                        }
+                                                        if root.account-confirm-remove == acc.id: Text {
+                                                            text: I18n.account-remove-confirm;
+                                                            color: Theme.red;
+                                                            font-size: 10.5px;
+                                                        }
+                                                    }
+                                                    // ações: renomear/salvar, padrão, conexão, remover
+                                                    Rectangle {
+                                                        width: 30px;
+                                                        height: 26px;
+                                                        border-radius: 7px;
+                                                        y: 8px;
+                                                        background: ren-ta.has-hover ? Theme.elevated : transparent;
+                                                        ren-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                if (root.account-editing == acc.id) {
+                                                                    root.account-editing = "";
+                                                                } else {
+                                                                    root.account-editing = acc.id;
+                                                                }
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: "✎";
+                                                            color: Theme.fg-secondary;
+                                                            font-size: 13px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    if !acc.is-default: Rectangle {
+                                                        width: 30px;
+                                                        height: 26px;
+                                                        border-radius: 7px;
+                                                        y: 8px;
+                                                        background: def-ta.has-hover ? Theme.elevated : transparent;
+                                                        def-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.account-set-default(acc.id); }
+                                                        }
+                                                        Text {
+                                                            text: "★";
+                                                            color: Theme.yellow;
+                                                            font-size: 13px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        width: 30px;
+                                                        height: 26px;
+                                                        border-radius: 7px;
+                                                        y: 8px;
+                                                        background: con-ta.has-hover ? Theme.elevated : transparent;
+                                                        con-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.account-toggle-connection(acc.id); }
+                                                        }
+                                                        Text {
+                                                            text: acc.connected ? "⏻" : "↻";
+                                                            color: acc.connected ? Theme.green : Theme.fg-secondary;
+                                                            font-size: 13px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        width: 30px;
+                                                        height: 26px;
+                                                        border-radius: 7px;
+                                                        y: 8px;
+                                                        background: rm-ta.has-hover ? Theme.elevated : transparent;
+                                                        rm-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                if (root.account-confirm-remove == acc.id) {
+                                                                    root.account-remove(acc.id);
+                                                                    root.account-confirm-remove = "";
+                                                                } else {
+                                                                    root.account-confirm-remove = acc.id;
+                                                                }
+                                                            }
+                                                        }
+                                                        Text {
+                                                            text: "🗑";
+                                                            color: Theme.red;
+                                                            font-size: 13px;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    height: 1px;
+                                                    background: Theme.border;
+                                                }
+                                            }
+                                            // botão de adicionar — abre o mesmo modal da barra de abas
                                             HorizontalLayout {
                                                 padding-left: 18px;
                                                 padding-right: 18px;
                                                 padding-top: 10px;
                                                 padding-bottom: 10px;
+                                                spacing: 8px;
+                                                Rectangle {
+                                                    height: 30px;
+                                                    border-radius: 8px;
+                                                    background: addm-ta.has-hover ? Theme.purple-dim : transparent;
+                                                    border-width: 1px;
+                                                    border-color: Theme.purple;
+                                                    width: addmt.preferred-width + 20px;
+                                                    addm-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.add-account-open = true; }
+                                                    }
+                                                    addmt := Text {
+                                                        text: I18n.account-add-btn;
+                                                        color: Theme.purple;
+                                                        font-size: 12px;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
                                                 Text {
                                                     text: I18n.account-multi-hint;
                                                     color: Theme.fg-muted;
-                                                    font-size: 11.5px;
+                                                    font-size: 10.5px;
+                                                    vertical-alignment: center;
+                                                    wrap: word-wrap;
+                                                    horizontal-stretch: 1;
                                                 }
                                             }
                                         }
@@ -3458,6 +3782,128 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            // ---------- BARRA DE ABAS POR CONTA ----------
+                            if root.accounts.length > 0: Rectangle {
+                                background: Theme.sidebar;
+                                height: 44px;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 8px;
+                                    spacing: 6px;
+                                    alignment: start;
+
+                                    // Aba "Todas" — caixa unificada (Ctrl+0)
+                                    Rectangle {
+                                        border-radius: 9px;
+                                        height: 30px;
+                                        background: root.active-account == "" ? Theme.selection : (tab-all-ta.has-hover ? Theme.surface : transparent);
+                                        border-width: root.active-account == "" ? 1px : 0px;
+                                        border-color: #bd93f944;
+                                        tab-all-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.account-tab-selected(""); }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 5px;
+                                            Text {
+                                                text: I18n.tab-all;
+                                                color: root.active-account == "" ? Theme.fg : Theme.fg-secondary;
+                                                font-size: 12px;
+                                                font-weight: root.active-account == "" ? 700 : 500;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.total-unread > 0: Rectangle {
+                                                min-width: 17px;
+                                                height: 17px;
+                                                border-radius: 8.5px;
+                                                background: Theme.purple;
+                                                Text {
+                                                    text: root.total-unread > 99 ? "99+" : root.total-unread;
+                                                    color: Theme.rail;
+                                                    font-size: 9.5px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Uma aba por conta (Ctrl+1..9 na ordem)
+                                    for acc in root.accounts: Rectangle {
+                                        border-radius: 9px;
+                                        height: 30px;
+                                        background: root.active-account == acc.id ? Theme.selection : (acc-tab-ta.has-hover ? Theme.surface : transparent);
+                                        border-width: root.active-account == acc.id ? 1px : 0px;
+                                        border-color: #bd93f944;
+                                        acc-tab-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.account-tab-selected(acc.id); }
+                                        }
+                                        HorizontalLayout {
+                                            padding-left: 9px;
+                                            padding-right: 9px;
+                                            spacing: 5px;
+                                            // bolinha da plataforma: verde whatsapp, ciano telegram;
+                                            // apagada quando desconectada
+                                            Rectangle {
+                                                width: 8px;
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                y: 11px;
+                                                background: !acc.connected ? Theme.fg-muted :
+                                                    acc.platform == "telegram" ? Theme.cyan : Theme.green;
+                                            }
+                                            Text {
+                                                text: acc.label;
+                                                color: root.active-account == acc.id ? Theme.fg : Theme.fg-secondary;
+                                                font-size: 12px;
+                                                font-weight: root.active-account == acc.id ? 700 : 500;
+                                                vertical-alignment: center;
+                                            }
+                                            if acc.unread > 0: Rectangle {
+                                                min-width: 17px;
+                                                height: 17px;
+                                                border-radius: 8.5px;
+                                                background: Theme.purple;
+                                                Text {
+                                                    text: acc.unread > 99 ? "99+" : acc.unread;
+                                                    color: Theme.rail;
+                                                    font-size: 9.5px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle { horizontal-stretch: 1; }
+
+                                    // "+" — adicionar conta
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 30px;
+                                        border-radius: 9px;
+                                        background: add-acc-ta.has-hover ? Theme.surface : transparent;
+                                        add-acc-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.add-account-open = true; }
+                                        }
+                                        Text {
+                                            text: "+";
+                                            color: Theme.purple;
+                                            font-size: 17px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
                             // Campo de busca / nova conversa
                             Rectangle {
                                 height: 46px;
@@ -3576,10 +4022,11 @@ export component AppWindow inherits Window {
                                         padding-bottom: 6px;
                                         for chat[index] in root.chats: ChatListItem {
                                             chat: chat;
-                                            selected: chat.jid == root.current-chat-jid;
+                                            show-account-badge: root.active-account == "";
+                                            selected: chat.jid == root.current-chat-jid && chat.account == root.current-chat-account;
                                             compact: root.cfg-compact-chat-list;
                                             show-delivery-status: root.cfg-show-delivery-status;
-                                            clicked => { root.chat-selected(chat.jid); }
+                                            clicked => { root.chat-selected(chat.account, chat.jid); }
                                         }
 
                                         // Contatos do WhatsApp encontrados pela busca por nome/número
@@ -3662,7 +4109,7 @@ export component AppWindow inherits Window {
                                                 sm-ta := TouchArea {
                                                     mouse-cursor: pointer;
                                                     clicked => {
-                                                        root.open-search-message(sm.chat-jid, sm.msg-id);
+                                                        root.open-search-message(sm.account, sm.chat-jid, sm.msg-id);
                                                     }
                                                 }
                                                 VerticalLayout {
@@ -3795,7 +4242,7 @@ export component AppWindow inherits Window {
                                     x: 68px;
                                     width: parent.width - 84px;
                                     overflow: elide;
-                                    y: (root.presence-text == "" && (!root.current-chat-is-group || root.group-members-preview == ""))
+                                    y: (root.presence-text == "" && root.current-chat-via == "" && (!root.current-chat-is-group || root.group-members-preview == ""))
                                         ? (parent.height - self.preferred-height) / 2 : 9px;
                                 }
                                 if root.presence-text != "": Text {
@@ -3808,6 +4255,18 @@ export component AppWindow inherits Window {
                                 }
                                 if root.presence-text == "" && root.current-chat-is-group && root.group-members-preview != "": Text {
                                     text: root.group-members-preview;
+                                    color: Theme.fg-muted;
+                                    font-size: 12px;
+                                    x: 68px;
+                                    y: 33px;
+                                    width: parent.width - 130px;
+                                    overflow: elide;
+                                }
+                                // selo da conta — multi-conta precisa deixar claro por onde
+                                // a conversa trafega, mesmo quando não há presença/membros
+                                if root.presence-text == "" && root.current-chat-via != ""
+                                    && (!root.current-chat-is-group || root.group-members-preview == ""): Text {
+                                    text: root.current-chat-via;
                                     color: Theme.fg-muted;
                                     font-size: 12px;
                                     x: 68px;
@@ -5220,6 +5679,424 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // ======================== MODAL + NOVA CONTA ========================
+            if root.add-account-open: Rectangle {
+                background: #000000b0;
+                TouchArea {
+                    clicked => { root.add-account-close(); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 420px;
+                            height: 500px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: 16px;
+                            drop-shadow-blur: 24px;
+                            drop-shadow-color: #00000099;
+
+                            TouchArea {}
+
+                            VerticalLayout {
+                                padding: 20px;
+                                spacing: 14px;
+
+                                HorizontalLayout {
+                                    Text {
+                                        text: I18n.add-title;
+                                        color: Theme.fg;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: aa-x.has-hover ? Theme.selection : transparent;
+                                        aa-x := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.add-account-close(); }
+                                        }
+                                        Text {
+                                            text: "✕";
+                                            color: Theme.fg-secondary;
+                                            font-size: 13px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // ---------- etapa pick: escolha da plataforma ----------
+                                if root.add-state == "pick": VerticalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: I18n.add-pick-subtitle;
+                                        color: Theme.fg-secondary;
+                                        font-size: 13px;
+                                    }
+                                    Rectangle {
+                                        height: 74px;
+                                        border-radius: 12px;
+                                        background: pick-wa.has-hover ? Theme.elevated : Theme.canvas;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        pick-wa := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.add-account("whatsapp"); }
+                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 12px;
+                                            Rectangle {
+                                                width: 38px;
+                                                height: 38px;
+                                                border-radius: 19px;
+                                                background: #50fa7b22;
+                                                Text {
+                                                    text: "WA";
+                                                    color: Theme.green;
+                                                    font-size: 13px;
+                                                    font-weight: 800;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: "WhatsApp";
+                                                    color: Theme.fg;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                }
+                                                Text {
+                                                    text: I18n.add-wa-desc;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11.5px;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 74px;
+                                        border-radius: 12px;
+                                        background: pick-tg.has-hover ? Theme.elevated : Theme.canvas;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        pick-tg := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.add-account("telegram"); }
+                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 12px;
+                                            Rectangle {
+                                                width: 38px;
+                                                height: 38px;
+                                                border-radius: 19px;
+                                                background: #8be9fd22;
+                                                Text {
+                                                    text: "TG";
+                                                    color: Theme.cyan;
+                                                    font-size: 13px;
+                                                    font-weight: 800;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: "Telegram";
+                                                    color: Theme.fg;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                }
+                                                Text {
+                                                    text: I18n.add-tg-desc;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11.5px;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // ---------- etapa qr: whatsapp ou telegram ----------
+                                if root.add-state == "qr": VerticalLayout {
+                                    spacing: 12px;
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 260px;
+                                        height: 260px;
+                                        background: #ffffff;
+                                        border-radius: 14px;
+                                        if root.add-has-qr: Image {
+                                            source: root.add-qr-image;
+                                            width: 240px;
+                                            height: 240px;
+                                            x: 10px;
+                                            y: 10px;
+                                            image-fit: fill;
+                                        }
+                                        if !root.add-has-qr: Text {
+                                            text: I18n.pair-generating;
+                                            color: Theme.rail;
+                                            font-size: 13px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.add-platform == "telegram" ? I18n.add-tg-scan : I18n.pair-hint;
+                                        color: Theme.fg-secondary;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+
+                                // ---------- etapas telegram: telefone/código/senha/bot ----------
+                                if root.add-state == "tg-phone" || root.add-state == "tg-code" || root.add-state == "tg-password": VerticalLayout {
+                                    spacing: 10px;
+                                    if root.add-state == "tg-phone": HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 38px;
+                                            border-radius: 9px;
+                                            background: Theme.canvas;
+                                            border-width: 1px;
+                                            border-color: tg-phone-input.has-focus ? Theme.purple : Theme.border;
+                                            tg-phone-input := TextInput {
+                                                x: 10px;
+                                                width: parent.width - 20px;
+                                                color: Theme.fg;
+                                                font-size: 13px;
+                                                vertical-alignment: center;
+                                                accepted => { root.add-auth-phone(self.text); }
+                                            }
+                                            if tg-phone-input.text == "": Text {
+                                                x: 10px;
+                                                text: I18n.add-tg-phone-ph;
+                                                color: Theme.fg-muted;
+                                                font-size: 12.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 96px;
+                                            height: 38px;
+                                            border-radius: 9px;
+                                            background: Theme.purple;
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.add-auth-phone(tg-phone-input.text); }
+                                            }
+                                            Text {
+                                                text: I18n.add-tg-send-code;
+                                                color: Theme.rail;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if root.add-state == "tg-code": HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 38px;
+                                            border-radius: 9px;
+                                            background: Theme.canvas;
+                                            border-width: 1px;
+                                            border-color: tg-code-input.has-focus ? Theme.purple : Theme.border;
+                                            tg-code-input := TextInput {
+                                                x: 10px;
+                                                width: parent.width - 20px;
+                                                color: Theme.fg;
+                                                font-size: 13px;
+                                                vertical-alignment: center;
+                                                accepted => { root.add-auth-code(self.text); }
+                                            }
+                                            if tg-code-input.text == "": Text {
+                                                x: 10px;
+                                                text: I18n.add-tg-code-ph;
+                                                color: Theme.fg-muted;
+                                                font-size: 12.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Rectangle {
+                                            width: 80px;
+                                            height: 38px;
+                                            border-radius: 9px;
+                                            background: Theme.purple;
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.add-auth-code(tg-code-input.text); }
+                                            }
+                                            Text {
+                                                text: I18n.add-tg-submit;
+                                                color: Theme.rail;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    if root.add-state == "tg-password": VerticalLayout {
+                                        spacing: 8px;
+                                        if root.add-password-hint != "": Text {
+                                            text: root.add-password-hint;
+                                            color: Theme.fg-muted;
+                                            font-size: 11.5px;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: 38px;
+                                                border-radius: 9px;
+                                                background: Theme.canvas;
+                                                border-width: 1px;
+                                                border-color: tg-pass-input.has-focus ? Theme.purple : Theme.border;
+                                                tg-pass-input := TextInput {
+                                                    x: 10px;
+                                                    width: parent.width - 20px;
+                                                    color: Theme.fg;
+                                                    font-size: 13px;
+                                                    vertical-alignment: center;
+                                                    input-type: InputType.password;
+                                                    accepted => { root.add-auth-password(self.text); }
+                                                }
+                                                if tg-pass-input.text == "": Text {
+                                                    x: 10px;
+                                                    text: I18n.add-tg-pass-ph;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 12.5px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 80px;
+                                                height: 38px;
+                                                border-radius: 9px;
+                                                background: Theme.purple;
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.add-auth-password(tg-pass-input.text); }
+                                                }
+                                                Text {
+                                                    text: I18n.add-tg-submit;
+                                                    color: Theme.rail;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.add-state == "tg-phone": VerticalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: I18n.add-tg-or;
+                                            color: Theme.fg-muted;
+                                            font-size: 11px;
+                                            horizontal-alignment: center;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: 38px;
+                                                border-radius: 9px;
+                                                background: Theme.canvas;
+                                                border-width: 1px;
+                                                border-color: tg-bot-input.has-focus ? Theme.purple : Theme.border;
+                                                tg-bot-input := TextInput {
+                                                    x: 10px;
+                                                    width: parent.width - 20px;
+                                                    color: Theme.fg;
+                                                    font-size: 13px;
+                                                    vertical-alignment: center;
+                                                    accepted => { root.add-auth-bot(self.text); }
+                                                }
+                                                if tg-bot-input.text == "": Text {
+                                                    x: 10px;
+                                                    text: I18n.add-tg-bot-ph;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 12.5px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Rectangle {
+                                                width: 80px;
+                                                height: 38px;
+                                                border-radius: 9px;
+                                                background: Theme.elevated;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.add-auth-bot(tg-bot-input.text); }
+                                                }
+                                                Text {
+                                                    text: "bot";
+                                                    color: Theme.fg-secondary;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 26px;
+                                            border-radius: 8px;
+                                            background: tgqr-link.has-hover ? Theme.elevated : transparent;
+                                            tgqr-link := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.add-auth-qr(); }
+                                            }
+                                            Text {
+                                                text: I18n.add-tg-use-qr;
+                                                color: Theme.cyan;
+                                                font-size: 11.5px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // ---------- status/erros dirigidos pelo Rust ----------
+                                if root.add-status != "": Text {
+                                    text: root.add-status;
+                                    color: Theme.purple;
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+
+                                Rectangle { vertical-stretch: 1; }
+                            }
+                        }
+                    }
+                }
+            }
+
             // ======================== MODAL DE ENCAMINHAR MENSAGEM ========================
             if root.forward-modal-open: Rectangle {
                 background: #000000b0;
@@ -5303,7 +6180,7 @@ export component AppWindow inherits Window {
                                             background: fwc.has-hover ? Theme.elevated : transparent;
                                             fwc := TouchArea {
                                                 mouse-cursor: pointer;
-                                                clicked => { root.forward-to-chat(c.jid); }
+                                                clicked => { root.forward-to-chat(c.account + "|" + c.jid); }
                                             }
                                             HorizontalLayout {
                                                 padding-left: 8px;
@@ -5317,14 +6194,23 @@ export component AppWindow inherits Window {
                                                     initial: c.initial;
                                                     color-index: c.color-index;
                                                 }
-                                                Text {
-                                                    text: c.name == "" ? c.jid : c.name;
-                                                    color: Theme.fg;
-                                                    font-size: 13.5px;
-                                                    font-weight: 600;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
+                                                VerticalLayout {
                                                     horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    Text {
+                                                        text: c.name == "" ? c.jid : c.name;
+                                                        color: Theme.fg;
+                                                        font-size: 13.5px;
+                                                        font-weight: 600;
+                                                        overflow: elide;
+                                                    }
+                                                    if c.account-label != "": Text {
+                                                        text: (c.platform == "telegram" ? "TG · " : "WA · ") + c.account-label;
+                                                        color: c.platform == "telegram" ? Theme.cyan : Theme.green;
+                                                        font-size: 10.5px;
+                                                        overflow: elide;
+                                                    }
                                                 }
                                                 Rectangle {
                                                     width: 72px;

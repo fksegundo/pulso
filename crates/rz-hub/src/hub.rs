@@ -378,13 +378,22 @@ impl AccountHub {
                 AccountBackend::WhatsApp(rz_client::Client::new(store, entry.media_dir.clone())?)
             }
             Platform::Telegram => {
-                let api_id = entry
-                    .tg_api_id
-                    .ok_or_else(|| HubError::InvalidInput("conta telegram sem api_id".into()))?;
-                let api_hash = entry
-                    .tg_api_hash
-                    .clone()
-                    .ok_or_else(|| HubError::InvalidInput("conta telegram sem api_hash".into()))?;
+                let env_id = std::env::var("PULSO_TG_API_ID")
+                    .ok()
+                    .and_then(|v| v.parse::<i32>().ok());
+                let env_hash = std::env::var("PULSO_TG_API_HASH").ok();
+                let api_id = entry.tg_api_id.or(env_id).ok_or_else(|| {
+                    HubError::InvalidInput(
+                        "conta telegram sem api_id — informe na criação ou exporte PULSO_TG_API_ID"
+                            .into(),
+                    )
+                })?;
+                let api_hash = entry.tg_api_hash.clone().or(env_hash).ok_or_else(|| {
+                    HubError::InvalidInput(
+                        "conta telegram sem api_hash — informe na criação ou exporte PULSO_TG_API_HASH"
+                            .into(),
+                    )
+                })?;
                 AccountBackend::Telegram(rz_telegram::TgClient::new(
                     store,
                     entry.media_dir.clone(),
@@ -561,7 +570,11 @@ fn spawn_event_bridge(
     }
 }
 
-fn translate_wa(
+/// Traduz um evento bruto do WhatsApp para o envelope unificado.
+/// Público para que consumidores fora do hub (ex.: pulso-api) serializem
+/// eventos no mesmo formato sem duplicar a lógica.
+#[must_use]
+pub fn translate_wa_event(
     account: &str,
     platform: Platform,
     event: rz_client::Event,
@@ -654,7 +667,9 @@ fn msg_to_stored_shape(msg: &rz_client::IncomingMessage) -> UnifiedMessage {
     }
 }
 
-fn translate_tg(
+/// Traduz um evento bruto do Telegram para o envelope unificado.
+#[must_use]
+pub fn translate_tg_event(
     account: &str,
     platform: Platform,
     event: rz_telegram::TgEvent,

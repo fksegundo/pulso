@@ -10,6 +10,7 @@ rz-client = { path = "../rz-client" }
 rz-store = { path = "../rz-store" }
 rz-control = { path = "../rz-control" }
 rz-hub = { path = "../rz-hub" }
+rz-telegram = { path = "../rz-telegram" }
 slint = { version = "=1.9.2", default-features = false, features = [
     "std",
     "backend-winit",

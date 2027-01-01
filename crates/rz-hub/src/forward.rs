@@ -58,36 +58,49 @@ impl AccountHub {
         msg_id: &str,
         to_chat: &str,
     ) -> Result<String> {
-        let msg = source
-            .store()
-            .message_by_id(msg_id)?
-            .ok_or_else(|| HubError::InvalidInput(format!("mensagem não encontrada: {msg_id}")))?;
-        let kind = msg.kind.as_str();
-        // texto puro reenvia como texto nas duas plataformas
-        if kind == "text" {
-            let body = msg
-                .body
-                .ok_or_else(|| HubError::InvalidInput("mensagem de texto sem corpo".into()))?;
-            return dest.send_text(to_chat, &body).await;
-        }
-        // mídia: garantir arquivo local e reenviar
-        let path = match msg.media_path.clone() {
-            Some(p) if std::path::Path::new(&p).exists() => p,
-            _ => {
-                // baixa sob demanda na conta de origem
-                source.download_media(&msg.chat_jid, msg_id).await?
-            }
-        };
-        let data = std::fs::read(&path)?;
-        let caption = msg.body.clone().unwrap_or_default();
-        let (kind, mime, filename) = media_descriptor(&msg, &path);
-        dest.send_media(to_chat, kind, &data, &caption, mime, filename)
-            .await
+        forward_between(source, dest, msg_id, to_chat).await
     }
 
     fn live_or_err(&self, id_or_label: &str) -> Result<crate::backend::AccountBackend> {
         self.backend(Some(id_or_label))
     }
+}
+
+/// Encaminha uma única mensagem entre dois backends quaisquer.
+///
+/// Extraída como função livre porque o `pulso-api` opera instâncias fora de
+/// um `AccountHub` — a lógica só precisa dos dois backends e do store.
+pub async fn forward_between(
+    source: &crate::backend::AccountBackend,
+    dest: &crate::backend::AccountBackend,
+    msg_id: &str,
+    to_chat: &str,
+) -> Result<String> {
+    let msg = source
+        .store()
+        .message_by_id(msg_id)?
+        .ok_or_else(|| HubError::InvalidInput(format!("mensagem não encontrada: {msg_id}")))?;
+    let kind = msg.kind.as_str();
+    // texto puro reenvia como texto nas duas plataformas
+    if kind == "text" {
+        let body = msg
+            .body
+            .ok_or_else(|| HubError::InvalidInput("mensagem de texto sem corpo".into()))?;
+        return dest.send_text(to_chat, &body).await;
+    }
+    // mídia: garantir arquivo local e reenviar
+    let path = match msg.media_path.clone() {
+        Some(p) if std::path::Path::new(&p).exists() => p,
+        _ => {
+            // baixa sob demanda na conta de origem
+            source.download_media(&msg.chat_jid, msg_id).await?
+        }
+    };
+    let data = std::fs::read(&path)?;
+    let caption = msg.body.clone().unwrap_or_default();
+    let (kind, mime, filename) = media_descriptor(&msg, &path);
+    dest.send_media(to_chat, kind, &data, &caption, mime, filename)
+        .await
 }
 
 /// Deduz tipo de mídia, mime e nome de arquivo a partir do que o store

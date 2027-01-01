@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use i_slint_backend_winit::winit::window::ResizeDirection;
 use i_slint_backend_winit::WinitWindowAccessor;
-use rz_client::{send_read_receipt, send_text, Client, Event};
+use rz_client::{send_read_receipt, Client, Event};
+use rz_hub::{AccountBackend, AccountHub};
 use rz_store::Store;
 use settings::AppSettings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -21,12 +22,73 @@ slint::include_modules!();
 #[derive(Clone)]
 struct UiChat {
     jid: String,
+    account: String,
+    platform: String,
+    account_label: String,
     name: String,
     preview: String,
     ts: i64,
     unread: i32,
     last_from_me: bool,
     last_status: String,
+}
+
+/// Evento envelopado com a conta de origem — o loop da UI nunca mistura
+/// conversas de contas diferentes mesmo quando o jid coincide.
+enum UiEvent {
+    Wa(String, Event),
+    Tg(String, rz_telegram::TgEvent),
+}
+
+/// Acesso multi-conta sobre o hub: resolve backend, cliente whatsapp e
+/// store da conta certa no momento do uso — contas adicionadas em runtime
+/// ficam utilizáveis sem rewiring dos callbacks.
+struct Accounts {
+    hub: Arc<AccountHub>,
+}
+
+impl Accounts {
+    fn entries(&self) -> Vec<rz_hub::AccountEntry> {
+        self.hub.accounts()
+    }
+
+    fn backend(&self, id_or_label: &str) -> Option<AccountBackend> {
+        self.hub.backend(Some(id_or_label)).ok()
+    }
+
+    /// Cliente whatsapp da conta — recursos exclusivos do WA degradam
+    /// para None em contas telegram (stories, presença granulada etc.)
+    fn wa(&self, id_or_label: &str) -> Option<Client> {
+        self.backend(id_or_label)
+            .and_then(|b| b.as_whatsapp().cloned())
+    }
+
+    fn store(&self, id_or_label: &str) -> Option<Arc<Store>> {
+        self.hub.store_of(id_or_label).ok()
+    }
+
+    fn default_id(&self) -> Option<String> {
+        self.hub.default_account().map(|e| e.id)
+    }
+
+    fn entry(&self, id_or_label: &str) -> Option<rz_hub::AccountEntry> {
+        self.entries()
+            .into_iter()
+            .find(|e| e.id == id_or_label || e.label == id_or_label)
+    }
+
+    fn media_dir(&self, id_or_label: &str) -> Option<PathBuf> {
+        self.entry(id_or_label).map(|e| e.media_dir)
+    }
+
+    /// Resolve a conta de uma conversa: para envio manual o alvo é a aba
+    /// ativa se houver conta específica, senão a conta padrão.
+    fn compose_account(&self, active_account: &str) -> Option<String> {
+        if !active_account.is_empty() {
+            return Some(active_account.to_string());
+        }
+        self.default_id()
+    }
 }
 
 /// Garante ícone e entrada `.desktop` em `~/.local/share` para que o Wayland/KDE
@@ -232,8 +294,17 @@ fn ui_chat_filter() -> i32 {
     *CHAT_FILTER.lock().unwrap()
 }
 
-fn load_chats(store: &Store, filter: &str, chat_filter: i32) -> (Vec<UiChat>, i32) {
-    let mut out = Vec::new();
+/// Conversas de uma conta, já com a identidade visual embutida.
+/// `needle`/chat_filter seguem a mesma lógica da era mono-conta.
+fn load_chats_one(
+    store: &Store,
+    account: &str,
+    platform: &str,
+    account_label: &str,
+    filter: &str,
+    chat_filter: i32,
+    out: &mut Vec<UiChat>,
+) -> i32 {
     let mut total_unread = 0i32;
     let needle = filter.trim().to_lowercase();
     if let Ok(chats) = store.chats() {
@@ -250,7 +321,11 @@ fn load_chats(store: &Store, filter: &str, chat_filter: i32) -> (Vec<UiChat>, i3
             if chat_filter == 1 && unread == 0 {
                 continue;
             }
-            if chat_filter == 2 && !jid.ends_with("@g.us") {
+            // grupos: whatsapp usa @g.us; telegram usa prefixo tg:chat/tg:channel
+            let is_group = jid.ends_with("@g.us")
+                || jid.starts_with("tg:chat:")
+                || jid.starts_with("tg:channel:");
+            if chat_filter == 2 && !is_group {
                 continue;
             }
             let display = name
@@ -284,6 +359,9 @@ fn load_chats(store: &Store, filter: &str, chat_filter: i32) -> (Vec<UiChat>, i3
             };
             out.push(UiChat {
                 jid,
+                account: account.to_string(),
+                platform: platform.to_string(),
+                account_label: account_label.to_string(),
                 name: display,
                 preview: preview.chars().take(60).collect(),
                 ts: last_ts,
@@ -292,6 +370,40 @@ fn load_chats(store: &Store, filter: &str, chat_filter: i32) -> (Vec<UiChat>, i3
                 last_status,
             });
         }
+    }
+    total_unread
+}
+
+/// Lista multi-conta: agrega todas as contas (visão "Todas") ou só a conta
+/// da aba ativa, mantendo a ordenação global por recência.
+fn load_chats(
+    accounts: &Accounts,
+    active_account: &str,
+    filter: &str,
+    chat_filter: i32,
+) -> (Vec<UiChat>, i32) {
+    let mut out = Vec::new();
+    let mut total_unread = 0i32;
+    for entry in accounts.entries() {
+        if !active_account.is_empty() && entry.id != active_account {
+            continue;
+        }
+        let Some(store) = accounts.store(&entry.id) else {
+            continue;
+        };
+        let platform = match entry.platform {
+            rz_hub::Platform::WhatsApp => "whatsapp",
+            rz_hub::Platform::Telegram => "telegram",
+        };
+        total_unread += load_chats_one(
+            &store,
+            &entry.id,
+            platform,
+            &entry.label,
+            filter,
+            chat_filter,
+            &mut out,
+        );
     }
     out.sort_by_key(|c| -c.ts);
     (out, total_unread)
@@ -315,6 +427,195 @@ fn qr_image(data: &str) -> Option<slint::Image> {
         buf[i * 4 + 3] = 255;
     }
     Some(slint::Image::from_rgba8(pixels))
+}
+
+/// Subtítulo "via WhatsApp · Apelido" do cabeçalho da conversa.
+fn via_label(accounts: &Accounts, account: &str) -> String {
+    accounts
+        .entry(account)
+        .map(|e| {
+            let plat = if e.platform == rz_hub::Platform::Telegram {
+                "Telegram"
+            } else {
+                "WhatsApp"
+            };
+            format!("via {plat} · {}", e.label)
+        })
+        .unwrap_or_default()
+}
+
+/// Conta whatsapp principal da UI para recursos WA-centricos (stories,
+/// perfil próprio): a da conversa aberta se for WA, senão a primeira WA.
+fn default_wa(accounts: &Accounts) -> Option<(Client, Arc<Store>)> {
+    let wa_entry = |e: &rz_hub::AccountEntry| e.platform == rz_hub::Platform::WhatsApp;
+    let entries = accounts.entries();
+    let pick = entries
+        .iter()
+        .find(|e| wa_entry(e) && Some(&e.id) == accounts.default_id().as_ref())
+        .or_else(|| entries.iter().find(|e| wa_entry(e)))?;
+    let client = accounts.wa(&pick.id)?;
+    let store = accounts.store(&pick.id)?;
+    Some((client, store))
+}
+
+/// Estado do modal "+ Nova Conta": qual conta está sendo autenticada e em
+/// que plataforma — os eventos de QR/auth são roteados para cá em vez da
+/// tela cheia de pareamento quando o modal está aberto para ela.
+type PendingAdd = Arc<std::sync::Mutex<Option<(String, String)>>>;
+
+/// QR novo chegou: se o modal de nova conta está aberto para esta conta o
+/// código vai para lá; senão cai na tela cheia de pareamento (primeiro uso).
+fn route_qr_to_ui(app: &AppWindow, account: &str, payload: &str, pending: &PendingAdd) {
+    let in_modal = pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|(id, _)| id == account);
+    if in_modal {
+        if let Some(img) = qr_image(payload) {
+            app.set_add_qr_image(img);
+            app.set_add_has_qr(true);
+        }
+        app.set_add_state(SharedString::from("qr"));
+    } else if let Some(img) = qr_image(payload) {
+        app.set_qr_image(img);
+        app.set_has_qr(true);
+        app.set_needs_pairing(true);
+    }
+}
+
+/// Login concluído: fecha o modal se era dessa conta e repovoa as abas.
+fn finish_add_modal(app: &AppWindow, account: &str, pending: &PendingAdd) {
+    let was_pending = {
+        let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(id, _)| id == account) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    };
+    if was_pending {
+        app.set_add_account_open(false);
+        app.set_add_state(SharedString::from("pick"));
+        app.set_add_status(SharedString::from(""));
+        app.set_add_has_qr(false);
+    }
+}
+
+/// Notificação de mensagem telegram — mesmo espírito da whatsapp, mas o
+/// corpo vem do texto plano do evento e o título leva o prefixo da conta.
+fn notify_tg(
+    msg: &rz_telegram::TgMessageEvent,
+    store: &Store,
+    account: &str,
+    accounts: &Accounts,
+    show_preview: bool,
+) {
+    let label = accounts
+        .entry(account)
+        .map(|e| e.label)
+        .unwrap_or_else(|| account.to_string());
+    let chat_name = chat_display_name(store, &msg.chat);
+    let body = if show_preview {
+        msg.text.clone().unwrap_or_else(|| {
+            if msg.has_media {
+                "mídia".into()
+            } else {
+                String::new()
+            }
+        })
+    } else {
+        "Nova mensagem".into()
+    };
+    let _ = notify_rust::Notification::new()
+        .summary(&format!("[TG · {label}] {chat_name}"))
+        .body(&body)
+        .show();
+}
+
+/// Abre uma ponte de eventos para cada conta ainda sem ponte: whatsapp e
+/// telegram alimentam o mesmo canal com envelopes distintos, preservando o
+/// detalhe nativo de cada plataforma (a UI whatsapp consome presença,
+/// recibos e progresso de sync que o evento unificado não carrega).
+fn spawn_account_bridges(
+    hub: &Arc<AccountHub>,
+    bridged: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    ev_tx: std_mpsc::Sender<UiEvent>,
+) {
+    for entry in hub.accounts() {
+        {
+            let set = bridged.lock().unwrap_or_else(|e| e.into_inner());
+            if set.contains(&entry.id) {
+                continue; // já tem ponte
+            }
+        }
+        let Ok(backend) = hub.backend(Some(&entry.id)) else {
+            continue; // sem credenciais ainda — retentativa no próximo scan
+        };
+        bridged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entry.id.clone());
+        match backend.platform() {
+            rz_hub::Platform::WhatsApp => {
+                let Some(mut rx) = backend.wa_events() else {
+                    continue;
+                };
+                let id = entry.id.clone();
+                let tx = ev_tx.clone();
+                std::thread::spawn(move || {
+                    let rt2 = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("rt");
+                    rt2.block_on(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(ev) => {
+                                    if tx.send(UiEvent::Wa(id.clone(), ev)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    tracing::warn!("ponte {id}: {n} eventos perdidos (lagged)");
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                });
+            }
+            rz_hub::Platform::Telegram => {
+                let Some(mut rx) = backend.tg_events() else {
+                    continue;
+                };
+                let id = entry.id.clone();
+                let tx = ev_tx.clone();
+                std::thread::spawn(move || {
+                    let rt2 = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("rt");
+                    rt2.block_on(async move {
+                        loop {
+                            match rx.recv().await {
+                                Ok(ev) => {
+                                    if tx.send(UiEvent::Tg(id.clone(), ev)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    tracing::warn!("ponte {id}: {n} eventos perdidos (lagged)");
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -341,6 +642,13 @@ fn main() -> anyhow::Result<()> {
         Ok(h) => std::sync::Arc::new(h),
         Err(e) => return Err(anyhow::anyhow!("abrir registro de contas: {e}")),
     };
+    // primeiro uso: nenhuma conta registrada — cria a whatsapp inicial no
+    // mesmo espírito do fluxo antigo de pareamento, sem fricção nova
+    if hub.accounts().is_empty() {
+        if let Err(e) = hub.add_account(rz_hub::Platform::WhatsApp, "principal", None, None) {
+            return Err(anyhow::anyhow!("criar conta inicial: {e}"));
+        }
+    }
     let backend = match hub.backend(None) {
         Ok(b) => b,
         Err(rz_hub::HubError::Store(rz_store::StoreError::Locked(lock_path))) => {
@@ -352,56 +660,54 @@ fn main() -> anyhow::Result<()> {
         }
         Err(e) => return Err(anyhow::anyhow!("instanciar conta padrão: {e}")),
     };
-    // a UI ainda é mono-conta nesta etapa: opera sobre o backend padrão,
-    // que para instalações existentes é a conta migrada in-place
-    let Some(client) = backend.as_whatsapp().cloned() else {
-        return Err(anyhow::anyhow!(
-            "conta padrão não é WhatsApp — a UI multi-conta chega na próxima etapa"
-        ));
-    };
-    let store = std::sync::Arc::clone(client.store());
-    let media_dir = client.media_dir().to_path_buf();
+    // configurações e staging seguem o store da conta padrão qualquer que
+    // seja a plataforma; recursos exclusivos de whatsapp resolvem a conta
+    // wa disponível na hora de usar (default_wa) — degradam sem ela
+    let store = std::sync::Arc::clone(backend.store());
+    let default_entry = hub.default_account();
+    let media_dir = default_entry
+        .as_ref()
+        .map(|e| e.media_dir.clone())
+        .unwrap_or_else(|| PathBuf::from("media"));
+    let client_opt = backend.as_whatsapp().cloned();
     let settings = Arc::new(std::sync::Mutex::new(AppSettings::load(&store)));
-    client.set_auto_download_media(
-        settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .auto_download_media,
-    );
+    if let Some(client) = &client_opt {
+        client.set_auto_download_media(
+            settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .auto_download_media,
+        );
+    }
+
+    let accounts = Arc::new(Accounts {
+        hub: Arc::clone(&hub),
+    });
 
     // runtime tokio em thread separada — a thread principal é do Slint
-    let client_clone = client.clone();
     let rt = tokio::runtime::Runtime::new()?;
     let rt_handle = rt.handle().clone();
-    std::thread::spawn(move || {
-        rt.block_on(async move {
-            let c = client_clone.clone();
-            tokio::spawn(async move {
-                if let Err(e) = c.connect().await {
-                    tracing::error!("falha ao conectar: {e}");
-                }
+    {
+        let hub_conn = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            rt.block_on(async move {
+                let h = hub_conn.clone();
+                tokio::spawn(async move {
+                    h.connect_all().await;
+                });
+                // mantém o runtime vivo para sempre
+                std::future::pending::<()>().await;
             });
-            // mantém o runtime vivo para sempre
-            std::future::pending::<()>().await;
         });
-    });
+    }
 
-    // canal de eventos do cliente → UI
-    let (ev_tx, ev_rx) = std_mpsc::channel::<Event>();
-    let mut events = client.events();
-    std::thread::spawn(move || {
-        let rt2 = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        rt2.block_on(async move {
-            while let Ok(ev) = events.recv().await {
-                if ev_tx.send(ev).is_err() {
-                    break;
-                }
-            }
-        });
-    });
+    // fan-in de eventos: uma ponte por conta, envelope com o id da conta.
+    // contas criadas em runtime ganham ponte pelo timer de rescan — inclusive
+    // as adicionadas pelo pulso-cli no socket de controle
+    let (ev_tx, ev_rx) = std_mpsc::channel::<UiEvent>();
+    let bridged: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    spawn_account_bridges(&hub, &bridged, ev_tx.clone());
 
     ensure_desktop_integration();
     let _ = slint::set_xdg_app_id("pulso");
@@ -428,7 +734,9 @@ fn main() -> anyhow::Result<()> {
     let tray_handle = tray::spawn(tray_tx, settings.lock().unwrap().language);
     app.set_app_version(SharedString::from(updater::CURRENT_VERSION));
     apply_quick_reactions(&app, &load_quick_reactions(&store));
-    load_my_profile(&app, &client, &store);
+    if let Some(client) = &client_opt {
+        load_my_profile(&app, client, &store);
+    }
     app.set_db_location(SharedString::from(path.to_string_lossy().as_ref()));
     app.set_has_camera(media_io::has_camera());
 
@@ -506,37 +814,40 @@ fn main() -> anyhow::Result<()> {
     });
 
     // estado do chat corrente compartilhado com o worker
-    let current_chat = Arc::new(std::sync::Mutex::new(String::new()));
+    // conversa ativa: (conta, jid) — a chave composta é o que permite
+    // a mesma pessoa aberta em duas contas sem ambiguidade de roteamento
+    let current_chat = Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+    // conta sendo autenticada no modal "+ Nova Conta": (id, plataforma)
+    let pending_add: PendingAdd = Arc::new(std::sync::Mutex::new(None));
 
     // avisos internos para a UI (falhas de envio etc.) — consumidos pelo timer
     let (notice_tx, notice_rx) = std::sync::mpsc::channel::<String>();
 
-    // worker de envio dedicado: recebe (jid, texto, resposta-a?) e manda no runtime
+    // worker de envio dedicado: recebe (conta, jid, texto, resposta-a?) — a
+    // abstração de backend faz texto e reply funcionarem igual nas duas plataformas
     let (send_tx, mut send_rx) =
-        tokio::sync::mpsc::channel::<(String, String, Option<(String, String)>)>(32);
-    let client_send = client.clone();
+        tokio::sync::mpsc::channel::<(String, String, String, Option<(String, String)>)>(32);
+    let acc_send = Arc::clone(&accounts);
     let notice_send = notice_tx.clone();
     rt_handle.spawn(async move {
-        while let Some((jid, text, reply)) = send_rx.recv().await {
-            if let Ok(jid) = jid.parse() {
-                let fut = match &reply {
-                    Some((qid, qsender)) => {
-                        rz_client::send_text_reply(&client_send, &jid, &text, qid, qsender).await
-                    }
-                    None => send_text(&client_send, &jid, &text).await,
-                };
-                match fut {
-                    Ok(id) => {
-                        tracing::info!("enviada {id}");
-                        let _ = notice_send.send("reload-chat".to_string());
-                    }
-                    Err(e) => {
-                        tracing::warn!("falha ao enviar: {e}");
-                        let _ = notice_send.send(format!("falha ao enviar: {e}"));
-                    }
+        while let Some((account, jid, text, reply)) = send_rx.recv().await {
+            let Some(backend) = acc_send.backend(&account) else {
+                let _ = notice_send.send(format!("conta desconhecida: {account}"));
+                continue;
+            };
+            let fut = match &reply {
+                Some((qid, _qsender)) => backend.send_reply(&jid, &text, qid).await,
+                None => backend.send_text(&jid, &text).await,
+            };
+            match fut {
+                Ok(id) => {
+                    tracing::info!("enviada {id}");
+                    let _ = notice_send.send("reload-chat".to_string());
                 }
-            } else {
-                let _ = notice_send.send(format!("destino inválido: {jid}"));
+                Err(e) => {
+                    tracing::warn!("falha ao enviar: {e}");
+                    let _ = notice_send.send(format!("falha ao enviar: {e}"));
+                }
             }
         }
     });
@@ -570,19 +881,19 @@ fn main() -> anyhow::Result<()> {
         Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
 
     // callbacks da UI
-    let store_cb = Arc::clone(&store);
+    let _store_cb = Arc::clone(&store);
     let rt_sel = Arc::clone(&reply_target);
     let et_sel = Arc::clone(&edit_target);
     let fs_sel = Arc::clone(&forward_selected);
     let cc = Arc::clone(&current_chat);
     let weak2 = weak.clone();
-    let client_read = client.clone();
+    let acc_sel = Arc::clone(&accounts);
     let rt_read = rt_handle.clone();
     let cfg_sel = Arc::clone(&settings);
     let gm_sel = Arc::clone(&group_members_cache);
     let notice_sel = notice_tx.clone();
     let md_sel = media_dir.clone();
-    app.on_chat_selected(move |jid| {
+    app.on_chat_selected(move |account, jid| {
         *rt_sel.lock().unwrap() = None;
         *et_sel.lock().unwrap() = None;
         fs_sel.lock().unwrap().clear();
@@ -597,43 +908,61 @@ fn main() -> anyhow::Result<()> {
             app.set_highlighted_msg_id(SharedString::from(""));
             app.set_group_feedback(SharedString::from(""));
         }
-        *cc.lock().unwrap() = jid.to_string();
-        let _ = store_cb.kv_set("ui:last_chat", jid.as_bytes());
-        let store = Arc::clone(&store_cb);
+        let account = account.to_string();
         let jid_string = jid.to_string();
+        *cc.lock().unwrap() = (account.clone(), jid_string.clone());
+        let Some(store) = acc_sel.store(&account) else {
+            tracing::warn!("chat_selected em conta desconhecida: {account}");
+            return;
+        };
+        let _ = store.kv_set("ui:last_chat", format!("{account}|{jid_string}").as_bytes());
+        // media_dir por conta — avatares e downloads nunca cruzam contas
+        let md = acc_sel
+            .media_dir(&account)
+            .unwrap_or_else(|| md_sel.clone());
         if let Some(app) = weak2.upgrade() {
-            load_messages_into(&app, &store, &md_sel, &jid);
-            set_current_chat_header(&app, &store, &jid);
+            load_messages_into(&app, &store, &md, &jid_string);
+            set_current_chat_header(&app, &store, &jid_string);
             apply_group_members_to_ui(&app, &gm_sel, &jid_string);
+            app.set_current_chat_account(SharedString::from(account.as_str()));
+            app.set_current_chat_via(SharedString::from(via_label(&acc_sel, &account)));
         }
         // marca como lida: zera contador e avisa o remetente (se habilitado)
         let _ = store.chat_set_unread(&jid_string, 0);
         if let Some(app) = weak2.upgrade() {
-            reload_chats(&app, &store, &ui_filter());
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_sel, &active, &ui_filter());
         }
         let send_receipts = cfg_sel.lock().unwrap().send_read_receipts;
-        let client = client_read.clone();
+        let backend = acc_sel.backend(&account);
+        let wa = acc_sel.wa(&account);
         let store2 = Arc::clone(&store);
         let gm_bg = Arc::clone(&gm_sel);
         let notice_bg = notice_sel.clone();
+        let jid_bg = jid_string.clone();
         rt_read.spawn(async move {
+            // leitura vai pela abstração — funciona igual nas duas plataformas
             if send_receipts {
-                let ids = store2
-                    .unread_message_ids(&jid_string, 50)
-                    .unwrap_or_default();
-                if let (Ok(chat_jid), false) = (jid_string.parse(), ids.is_empty()) {
-                    let _ = send_read_receipt(&client, &chat_jid, &ids, None).await;
+                if let Some(backend) = &backend {
+                    let ids = store2.unread_message_ids(&jid_bg, 50).unwrap_or_default();
+                    if !ids.is_empty() {
+                        let _ = backend.mark_read(&jid_bg, &ids).await;
+                    }
                 }
             }
-            if let Ok(chat_jid) = jid_string.parse::<rz_client::Jid>() {
-                if chat_jid.is_group() {
-                    if let Ok(members) = rz_client::group_members(&client, &chat_jid).await {
-                        let names = resolve_member_names(&client, &store2, &members);
-                        gm_bg.lock().unwrap().insert(jid_string.clone(), names);
-                        let _ = notice_bg.send("group-members".to_string());
+            // membros de grupo e presença granulada são whatsapp-only:
+            // telegram não expõe equivalente na UI atual
+            if let Some(client) = wa {
+                if let Ok(chat_jid) = jid_bg.parse::<rz_client::Jid>() {
+                    if chat_jid.is_group() {
+                        if let Ok(members) = rz_client::group_members(&client, &chat_jid).await {
+                            let names = resolve_member_names(&client, &store2, &members);
+                            gm_bg.lock().unwrap().insert(jid_bg.clone(), names);
+                            let _ = notice_bg.send("group-members".to_string());
+                        }
+                    } else {
+                        let _ = rz_client::subscribe_presence(&client, &chat_jid).await;
                     }
-                } else {
-                    let _ = rz_client::subscribe_presence(&client, &chat_jid).await;
                 }
             }
         });
@@ -643,12 +972,12 @@ fn main() -> anyhow::Result<()> {
     let send_tx2 = send_tx.clone();
     let rt_send = Arc::clone(&reply_target);
     let et_send = Arc::clone(&edit_target);
-    let client_edit = client.clone();
+    let acc_send_edit = Arc::clone(&accounts);
     let rt_edit = rt_handle.clone();
     let notice_edit = notice_tx.clone();
     let weak_send = weak.clone();
     app.on_send_message(move |text| {
-        let jid = cc2.lock().unwrap().clone();
+        let (cur_acc, jid) = cc2.lock().unwrap().clone();
         if jid.is_empty() {
             return;
         }
@@ -662,13 +991,13 @@ fn main() -> anyhow::Result<()> {
             if text.trim().is_empty() {
                 return;
             }
-            let client = client_edit.clone();
+            let backend = acc_send_edit.backend(&cur_acc);
             let notice = notice_edit.clone();
             rt_edit.spawn(async move {
-                if let Ok(j) = jid.parse() {
-                    match rz_client::send_edit(&client, &j, &mid, &text).await {
-                        Ok(id) => {
-                            tracing::info!("edição enviada {id}");
+                if let Some(backend) = backend {
+                    match backend.edit_message(&jid, &mid, &text).await {
+                        Ok(()) => {
+                            tracing::info!("edição enviada");
                             let _ = notice.send("reload-chat".to_string());
                             let _ = notice.send("toast:Mensagem editada".to_string());
                         }
@@ -682,21 +1011,25 @@ fn main() -> anyhow::Result<()> {
             return;
         }
         let reply = rt_send.lock().unwrap().take();
-        let _ = send_tx2.try_send((jid, text.to_string(), reply));
+        let _ = send_tx2.try_send((cur_acc, jid, text.to_string(), reply));
     });
 
     // menu de ações da bolha: responder / encaminhar / fixar / reagir / copiar / editar / apagar
-    let store_bc = Arc::clone(&store);
     let weak_bc = weak.clone();
     let rt_bc = Arc::clone(&reply_target);
     let et_bc = Arc::clone(&edit_target);
     let fs_bc = Arc::clone(&forward_selected);
     let cc_bc = Arc::clone(&current_chat);
-    let client_act = client.clone();
+    let acc_act = Arc::clone(&accounts);
     let rt_act = rt_handle.clone();
     let notice_act = notice_tx.clone();
     app.on_message_action(move |msg_id, action, arg| {
-        let chat = cc_bc.lock().unwrap().clone();
+        let (cur_acc, chat) = cc_bc.lock().unwrap().clone();
+        // a mensagem mora no store da conta da conversa aberta — não no da
+        // conta padrão, senão ações em outras contas falhariam silenciosas
+        let Some(store_bc) = acc_act.store(&cur_acc) else {
+            return;
+        };
         let Ok(Some(m)) = store_bc.message_by_id(msg_id.as_str()) else {
             return;
         };
@@ -756,23 +1089,15 @@ fn main() -> anyhow::Result<()> {
                 if let Some(app) = weak_bc.upgrade() {
                     apply_quick_reactions(&app, &updated);
                 }
-                let client = client_act.clone();
+                let backend = acc_act.backend(&cur_acc);
                 let notice = notice_act.clone();
                 let mid = m.msg_id.clone();
-                // participant do alvo: remetente da original; mensagens
-                // nossas em 1:1 não precisam de participant, mas o campo
-                // é ignorado fora de grupo
-                let sender = m.sender.parse().ok().or_else(|| chat.parse().ok());
-                let from_me = m.from_me;
+                let chat2 = chat.clone();
                 rt_act.spawn(async move {
-                    if let (Ok(chat_jid), Some(target)) = (chat.parse(), sender) {
-                        match rz_client::send_reaction(
-                            &client, &chat_jid, &mid, &target, &emoji, from_me,
-                        )
-                        .await
-                        {
-                            Ok(id) => {
-                                tracing::info!("reação enviada {id}");
+                    if let Some(backend) = backend {
+                        match backend.send_reaction(&chat2, &mid, &emoji).await {
+                            Ok(()) => {
+                                tracing::info!("reação enviada");
                                 let _ = notice.send("reload-chat".to_string());
                             }
                             Err(e) => tracing::warn!("falha reação: {e}"),
@@ -814,14 +1139,18 @@ fn main() -> anyhow::Result<()> {
                 let _ = notice_act.send("toast:Mensagem apagada para você".to_string());
             }
             "revoke" => {
-                let client = client_act.clone();
+                let backend = acc_act.backend(&cur_acc);
                 let notice = notice_act.clone();
                 let mid = m.msg_id.clone();
+                let chat2 = chat.clone();
                 rt_act.spawn(async move {
-                    if let Ok(chat_jid) = chat.parse() {
-                        match rz_client::send_revoke(&client, &chat_jid, &mid, true).await {
-                            Ok(id) => {
-                                tracing::info!("revogação enviada {id}");
+                    if let Some(backend) = backend {
+                        match backend
+                            .delete_messages(&chat2, std::slice::from_ref(&mid), true)
+                            .await
+                        {
+                            Ok(()) => {
+                                tracing::info!("revogação enviada");
                                 let _ = notice.send("reload-chat".to_string());
                             }
                             Err(e) => tracing::warn!("falha revogação: {e}"),
@@ -835,7 +1164,7 @@ fn main() -> anyhow::Result<()> {
 
     // indicador de digitação — throttle de 4s, expira sozinho no receptor
     let cc_ty = Arc::clone(&current_chat);
-    let client_ty = client.clone();
+    let acc_ty = Arc::clone(&accounts);
     let rt_ty = rt_handle.clone();
     let cfg_ty = Arc::clone(&settings);
     let last_typing = Arc::new(std::sync::Mutex::new(
@@ -845,7 +1174,7 @@ fn main() -> anyhow::Result<()> {
         if !cfg_ty.lock().unwrap().send_typing_indicator {
             return;
         }
-        let jid = cc_ty.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_ty.lock().unwrap().clone();
         if jid.is_empty() {
             return;
         }
@@ -856,10 +1185,10 @@ fn main() -> anyhow::Result<()> {
             }
             *last = std::time::Instant::now();
         }
-        let client = client_ty.clone();
+        let backend = acc_ty.backend(&cur_acc);
         rt_ty.spawn(async move {
-            if let Ok(jid) = jid.parse() {
-                let _ = rz_client::send_typing(&client, &jid, true).await;
+            if let Some(backend) = backend {
+                let _ = backend.set_typing(&jid, false).await;
             }
         });
     });
@@ -957,8 +1286,7 @@ fn main() -> anyhow::Result<()> {
 
     // 📄 abrir documento (ou baixar sob demanda se ainda não estiver em disco)
     let rt_doc_open = rt_handle.clone();
-    let client_doc_open = client.clone();
-    let store_doc_open = Arc::clone(&store);
+    let acc_doc_open = Arc::clone(&accounts);
     let notice_doc_open = notice_tx.clone();
     let cc_doc_open = Arc::clone(&current_chat);
     let weak_doc_open = weak.clone();
@@ -972,26 +1300,36 @@ fn main() -> anyhow::Result<()> {
             return;
         }
         let msg_id = msg_id.to_string();
-        let client = client_doc_open.clone();
-        let store = Arc::clone(&store_doc_open);
+        let acc = Arc::clone(&acc_doc_open);
+        let (cur_acc_open, _) = cc_doc_open.lock().unwrap().clone();
         let notice = notice_doc_open.clone();
         let cc = Arc::clone(&cc_doc_open);
         let weak = weak_doc_open.clone();
         let _ = notice.send("Baixando arquivo…".into());
         rt_doc_open.spawn(async move {
-            match ensure_local_media(&client, &store, &msg_id, &path_str).await {
+            let Some(backend) = acc.backend(&cur_acc_open) else {
+                let _ = notice.send("conta da conversa indisponível".into());
+                return;
+            };
+            let Some(store) = acc.store(&cur_acc_open) else {
+                return;
+            };
+            match ensure_local_media_backend(&backend, &store, &msg_id, &path_str).await {
                 Ok(local_path) => {
                     let _ = std::process::Command::new("xdg-open")
                         .arg("--")
                         .arg(&local_path)
                         .spawn();
-                    let cur = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let store_ui = Arc::clone(&store);
-                    let md_ui = client.media_dir().to_path_buf();
+                    let (cur_acc, cur) = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let acc_ui = Arc::clone(&acc);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = weak.upgrade() {
                             if !cur.is_empty() {
-                                load_messages_into(&app, &store_ui, &md_ui, &cur);
+                                if let (Some(st), Some(md)) =
+                                    (acc_ui.store(&cur_acc), acc_ui.media_dir(&cur_acc))
+                                {
+                                    load_messages_into(&app, &st, &md, &cur);
+                                }
                             }
                         }
                     });
@@ -1006,8 +1344,7 @@ fn main() -> anyhow::Result<()> {
 
     // ⬇ salvar documento/mídia em disco via diálogo nativo
     let rt_doc_save = rt_handle.clone();
-    let client_doc_save = client.clone();
-    let store_doc_save = Arc::clone(&store);
+    let acc_doc_save = Arc::clone(&accounts);
     let notice_doc_save = notice_tx.clone();
     let cc_doc_save = Arc::clone(&current_chat);
     let weak_doc_save = weak.clone();
@@ -1015,8 +1352,8 @@ fn main() -> anyhow::Result<()> {
         let msg_id = msg_id.to_string();
         let path_str = path.to_string();
         let suggested = suggested_name.to_string();
-        let client = client_doc_save.clone();
-        let store = Arc::clone(&store_doc_save);
+        let acc = Arc::clone(&acc_doc_save);
+        let (cur_acc_save, _) = cc_doc_save.lock().unwrap().clone();
         let notice = notice_doc_save.clone();
         let cc = Arc::clone(&cc_doc_save);
         let weak = weak_doc_save.clone();
@@ -1025,23 +1362,34 @@ fn main() -> anyhow::Result<()> {
             if need_download {
                 let _ = notice.send("Baixando arquivo…".into());
             }
-            let local_path = match ensure_local_media(&client, &store, &msg_id, &path_str).await {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("baixar documento {msg_id}: {e}");
-                    let _ = notice.send(format!("Falha ao baixar arquivo: {e}"));
-                    return;
-                }
+            let Some(backend) = acc.backend(&cur_acc_save) else {
+                let _ = notice.send("conta da conversa indisponível".into());
+                return;
             };
+            let Some(store) = acc.store(&cur_acc_save) else {
+                return;
+            };
+            let local_path =
+                match ensure_local_media_backend(&backend, &store, &msg_id, &path_str).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!("baixar documento {msg_id}: {e}");
+                        let _ = notice.send(format!("Falha ao baixar arquivo: {e}"));
+                        return;
+                    }
+                };
             if need_download {
-                let cur = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let store_ui = Arc::clone(&store);
+                let (cur_acc, cur) = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let acc_ui = Arc::clone(&acc);
                 let weak_ui = weak.clone();
-                let md_ui = client.media_dir().to_path_buf();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak_ui.upgrade() {
                         if !cur.is_empty() {
-                            load_messages_into(&app, &store_ui, &md_ui, &cur);
+                            if let (Some(st), Some(md)) =
+                                (acc_ui.store(&cur_acc), acc_ui.media_dir(&cur_acc))
+                            {
+                                load_messages_into(&app, &st, &md, &cur);
+                            }
                         }
                     }
                 });
@@ -1086,7 +1434,7 @@ fn main() -> anyhow::Result<()> {
     let cc_rec = Arc::clone(&current_chat);
     let md_vs = media_dir.clone();
     app.on_voice_start(move || {
-        if cc_rec.lock().unwrap().is_empty() {
+        if cc_rec.lock().unwrap().1.is_empty() {
             return;
         }
         let mut slot = rec_start.lock().unwrap();
@@ -1123,7 +1471,7 @@ fn main() -> anyhow::Result<()> {
     let rec_send = Arc::clone(&recorder);
     let weak_rs = weak.clone();
     let cc_rs = Arc::clone(&current_chat);
-    let client_rs = client.clone();
+    let acc_rs = Arc::clone(&accounts);
     let rt_rs = rt_handle.clone();
     let notice_rs = notice_tx.clone();
     app.on_voice_stop_send(move || {
@@ -1134,12 +1482,13 @@ fn main() -> anyhow::Result<()> {
             app.set_recording_audio(false);
             app.set_recording_duration(SharedString::from("00:00"));
         }
-        let jid = cc_rs.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_rs.lock().unwrap().clone();
         if jid.is_empty() {
             r.cancel();
             return;
         }
-        let client = client_rs.clone();
+        let backend = acc_rs.backend(&cur_acc);
+        let store = acc_rs.store(&cur_acc);
         let rt = rt_rs.clone();
         let notice = notice_rs.clone();
         std::thread::spawn(move || match r.stop() {
@@ -1148,20 +1497,24 @@ fn main() -> anyhow::Result<()> {
                     return;
                 };
                 rt.spawn(async move {
-                    let Ok(jid) = jid.parse() else { return };
-                    match rz_client::send_audio(
-                        &client,
-                        &jid,
-                        &data,
-                        "audio/ogg; codecs=opus",
-                        true,
-                    )
-                    .await
+                    let Some(backend) = backend else { return };
+                    match backend
+                        .send_media(
+                            &jid,
+                            rz_hub::MediaKind::Voice,
+                            &data,
+                            "",
+                            "audio/ogg; codecs=opus",
+                            "voice.ogg",
+                        )
+                        .await
                     {
                         Ok(id) => {
                             tracing::info!("mensagem de voz enviada {id}");
                             let local = path.to_string_lossy().into_owned();
-                            let _ = client.store().message_set_media_path(&id, &local);
+                            if let Some(store) = store {
+                                let _ = store.message_set_media_path(&id, &local);
+                            }
                             let _ = notice.send("reload-chat".to_string());
                         }
                         Err(e) => {
@@ -1177,47 +1530,80 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    // nova conversa por número
-    let store_nc = Arc::clone(&store);
+    // nova conversa por número/usuário — a conta alvo é a da aba ativa
+    // (ou a padrão na visão "Todas"); telegram resolve @username pelo backend
     let weak_nc = weak.clone();
     let cc_nc = Arc::clone(&current_chat);
-    let md_nc = media_dir.clone();
+    let acc_nc = Arc::clone(&accounts);
+    let rt_nc = rt_handle.clone();
     app.on_new_chat(move |input| {
-        let digits: String = input.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() < 8 {
+        let input = input.trim().to_string();
+        if input.len() < 3 {
             return;
         }
-        let jid = format!("{digits}@s.whatsapp.net");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let _ = store_nc.upsert_chat(&jid, None, now);
-        *cc_nc.lock().unwrap() = jid.clone();
-        if let Some(app) = weak_nc.upgrade() {
-            reload_chats(&app, &store_nc, "");
-            load_messages_into(&app, &store_nc, &md_nc, &jid);
-            set_current_chat_header(&app, &store_nc, &jid);
-        }
+        let Some(app) = weak_nc.upgrade() else { return };
+        let active = app.get_active_account().to_string();
+        let Some(account) = acc_nc.compose_account(&active) else {
+            return;
+        };
+        let Some(backend) = acc_nc.backend(&account) else {
+            return;
+        };
+        let acc2 = Arc::clone(&acc_nc);
+        let cc2 = Arc::clone(&cc_nc);
+        let weak2 = weak_nc.clone();
+        rt_nc.spawn(async move {
+            // resolve_chat normaliza: número vira jid whatsapp, @user vira
+            // peer telegram — cada plataforma no seu formato canônico
+            let Ok(chat) = backend.resolve_chat(&input).await else {
+                return;
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let Some(store) = acc2.store(&account) else {
+                return;
+            };
+            let _ = store.upsert_chat(&chat, None, now);
+            *cc2.lock().unwrap() = (account.clone(), chat.clone());
+            let md = acc2.media_dir(&account).unwrap_or_default();
+            let acc3 = Arc::clone(&acc2);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak2.upgrade() {
+                    let active_now = app.get_active_account().to_string();
+                    if !active_now.is_empty() && active_now != account {
+                        app.set_active_account(SharedString::from(account.as_str()));
+                    }
+                    let active = app.get_active_account().to_string();
+                    reload_chats(&app, &acc3, &active, "");
+                    load_messages_into(&app, &store, &md, &chat);
+                    app.set_current_chat_account(SharedString::from(account.as_str()));
+                    app.set_current_chat_via(SharedString::from(via_label(&acc3, &account)));
+                    set_current_chat_header(&app, &store, &chat);
+                }
+            });
+        });
     });
 
-    // busca global na sidebar: conversas + contatos do WhatsApp (nome/número) + mensagens
+    // busca global na sidebar: conversas + contatos + mensagens de TODAS
+    // as contas visíveis na aba — resultados carregam conta e plataforma
     let weak_s = weak.clone();
-    let store_s = Arc::clone(&store);
+    let acc_s = Arc::clone(&accounts);
     app.on_search_changed(move |text| {
         let q = text.to_string();
         *SEARCH_FILTER.lock().unwrap() = q.clone();
         if let Some(app) = weak_s.upgrade() {
-            reload_chats(&app, &store_s, &q);
-            update_global_search_results(&app, &store_s, &q);
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_s, &active, &q);
+            update_global_search_results(&app, &acc_s, &active, &q);
         }
     });
 
     // abrir conversa a partir de contato encontrado na busca ou cartão de contato recebido
-    let store_oc = Arc::clone(&store);
     let cc_oc = Arc::clone(&current_chat);
     let weak_oc = weak.clone();
-    let md_oc = media_dir.clone();
+    let acc_oc = Arc::clone(&accounts);
     app.on_open_contact_chat(move |jid_or_phone, display_name| {
         let raw = jid_or_phone.trim();
         let jid = if raw.contains('@') {
@@ -1229,37 +1615,77 @@ fn main() -> anyhow::Result<()> {
             }
             format!("{digits}@s.whatsapp.net")
         };
+        // contatos sincronizados são whatsapp — a conversa abre na conta da
+        // aba ativa se for whatsapp, senão na conta whatsapp padrão
+        let Some(app) = weak_oc.upgrade() else { return };
+        let active = app.get_active_account().to_string();
+        let account = acc_oc
+            .compose_account(&active)
+            .filter(|a| acc_oc.wa(a).is_some())
+            .or_else(|| {
+                acc_oc
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.platform == rz_hub::Platform::WhatsApp)
+                    .map(|e| e.id)
+            });
+        let Some(account) = account else { return };
+        let Some(store) = acc_oc.store(&account) else {
+            return;
+        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let name_opt = (!display_name.trim().is_empty()).then(|| display_name.trim());
-        let _ = store_oc.upsert_chat(&jid, name_opt, now);
-        *cc_oc.lock().unwrap() = jid.clone();
+        let _ = store.upsert_chat(&jid, name_opt, now);
+        *cc_oc.lock().unwrap() = (account.clone(), jid.clone());
         *SEARCH_FILTER.lock().unwrap() = String::new();
-        if let Some(app) = weak_oc.upgrade() {
-            app.set_active_tab(0);
-            app.set_search_contacts(ModelRc::new(VecModel::from(Vec::<ContactItem>::new())));
-            app.set_search_messages(ModelRc::new(VecModel::from(Vec::<SearchMsgItem>::new())));
-            reload_chats(&app, &store_oc, "");
-            load_messages_into(&app, &store_oc, &md_oc, &jid);
-            set_current_chat_header(&app, &store_oc, &jid);
+        let md = acc_oc.media_dir(&account).unwrap_or_default();
+        let acc2 = Arc::clone(&acc_oc);
+        app.set_active_tab(0);
+        app.set_search_contacts(ModelRc::new(VecModel::from(Vec::<ContactItem>::new())));
+        app.set_search_messages(ModelRc::new(VecModel::from(Vec::<SearchMsgItem>::new())));
+        // a aba ativa passa a ser a da conversa — abrir contato na visão de
+        // outra conta esconderia a conversa recém-aberta da lista filtrada
+        let active_now = app.get_active_account().to_string();
+        if !active_now.is_empty() && active_now != account {
+            app.set_active_account(SharedString::from(account.as_str()));
         }
+        let active = app.get_active_account().to_string();
+        reload_chats(&app, &acc2, &active, "");
+        load_messages_into(&app, &store, &md, &jid);
+        set_current_chat_header(&app, &store, &jid);
+        app.set_current_chat_account(SharedString::from(account.as_str()));
+        app.set_current_chat_via(SharedString::from(via_label(&acc2, &account)));
     });
 
     // abrir conversa e destacar mensagem vinda da busca global
-    let store_osm = Arc::clone(&store);
+    let acc_osm = Arc::clone(&accounts);
     let cc_osm = Arc::clone(&current_chat);
     let weak_osm = weak.clone();
-    let md_osm = media_dir.clone();
-    app.on_open_search_message(move |chat_jid, msg_id| {
+    app.on_open_search_message(move |account, chat_jid, msg_id| {
+        let account = account.to_string();
         let jid = chat_jid.to_string();
         let mid = msg_id.to_string();
-        *cc_osm.lock().unwrap() = jid.clone();
+        let Some(store) = acc_osm.store(&account) else {
+            return;
+        };
+        let md = acc_osm.media_dir(&account).unwrap_or_default();
+        *cc_osm.lock().unwrap() = (account.clone(), jid.clone());
         if let Some(app) = weak_osm.upgrade() {
             app.set_active_tab(0);
-            load_messages_into(&app, &store_osm, &md_osm, &jid);
-            set_current_chat_header(&app, &store_osm, &jid);
+            load_messages_into(&app, &store, &md, &jid);
+            set_current_chat_header(&app, &store, &jid);
+            app.set_current_chat_account(SharedString::from(account.as_str()));
+            app.set_current_chat_via(SharedString::from(via_label(&acc_osm, &account)));
+            // aba coerente com a conta da mensagem encontrada
+            let active_now = app.get_active_account().to_string();
+            if !active_now.is_empty() && active_now != account {
+                app.set_active_account(SharedString::from(account.as_str()));
+                let active = app.get_active_account().to_string();
+                reload_chats(&app, &acc_osm, &active, "");
+            }
             app.set_highlighted_msg_id(SharedString::from(mid.as_str()));
             sync_search_match_flags(&app, &[mid]);
         }
@@ -1267,12 +1693,15 @@ fn main() -> anyhow::Result<()> {
 
     // busca dentro da conversa ativa
     let cc_cs = Arc::clone(&current_chat);
-    let store_cs = Arc::clone(&store);
+    let acc_cs = Arc::clone(&accounts);
     let icm_cs = Arc::clone(&in_chat_matches);
     let weak_cs = weak.clone();
     app.on_chat_search_changed(move |query| {
         let q = query.trim().to_string();
-        let jid = cc_cs.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_cs.lock().unwrap().clone();
+        let Some(store_cs) = acc_cs.store(&cur_acc) else {
+            return;
+        };
         if jid.is_empty() || q.is_empty() {
             *icm_cs.lock().unwrap() = (Vec::new(), 0);
             if let Some(app) = weak_cs.upgrade() {
@@ -1366,11 +1795,11 @@ fn main() -> anyhow::Result<()> {
     });
 
     let cc_sc = Arc::clone(&current_chat);
-    let client_sc = client.clone();
+    let acc_sc = Arc::clone(&accounts);
     let rt_sc = rt_handle.clone();
     let notice_sc = notice_tx.clone();
     app.on_send_contact(move |name, phone| {
-        let jid_s = cc_sc.lock().unwrap().clone();
+        let (cur_acc, jid_s) = cc_sc.lock().unwrap().clone();
         if jid_s.is_empty() {
             return;
         }
@@ -1379,7 +1808,12 @@ fn main() -> anyhow::Result<()> {
         if name.is_empty() {
             return;
         }
-        let client = client_sc.clone();
+        // cartão de contato vcard é whatsapp-only — telegram tem formato próprio
+        // ainda não coberto pela abstração
+        let Some(client) = acc_sc.wa(&cur_acc) else {
+            let _ = notice_sc.send("compartilhar contato ainda é whatsapp-only".into());
+            return;
+        };
         let notice = notice_sc.clone();
         rt_sc.spawn(async move {
             if let Ok(jid) = jid_s.parse() {
@@ -1400,11 +1834,12 @@ fn main() -> anyhow::Result<()> {
 
     // filtros rápidos da sidebar (Todas / Não lidas / Grupos)
     let weak_f = weak.clone();
-    let store_f = Arc::clone(&store);
+    let acc_f = Arc::clone(&accounts);
     app.on_filter_changed(move |filter| {
         *CHAT_FILTER.lock().unwrap() = filter;
         if let Some(app) = weak_f.upgrade() {
-            reload_chats(&app, &store_f, &ui_filter());
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_f, &active, &ui_filter());
         }
     });
 
@@ -1541,23 +1976,29 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    // perfil do contato: forçar atualização da foto
+    // perfil do contato: forçar atualização da foto — backend unificado
+    // (telegram baixa a foto do peer pela nuvem)
     let cc_av = Arc::clone(&current_chat);
-    let client_av = client.clone();
+    let acc_av = Arc::clone(&accounts);
     let rt_av = rt_handle.clone();
     app.on_refresh_contact_avatar(move || {
-        let jid = cc_av.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_av.lock().unwrap().clone();
         if jid.is_empty() {
             return;
         }
-        let client = client_av.clone();
-        rt_av.spawn(async move {
-            rz_client::avatar::refresh_profile_picture_bg(&client, &jid);
-        });
+        if let Some(client) = acc_av.wa(&cur_acc) {
+            rt_av.spawn(async move {
+                rz_client::avatar::refresh_profile_picture_bg(&client, &jid);
+            });
+        } else if let Some(backend) = acc_av.backend(&cur_acc) {
+            rt_av.spawn(async move {
+                let _ = backend.download_avatar(&jid).await;
+            });
+        }
     });
 
-    // meu perfil: nome, recado e foto
-    let client_mn = client.clone();
+    // meu perfil: nome, recado e foto — wa-only, resolve a conta na hora
+    let acc_mn = Arc::clone(&accounts);
     let rt_mn = rt_handle.clone();
     let weak_mn = weak.clone();
     let notice_mn = notice_tx.clone();
@@ -1570,7 +2011,10 @@ fn main() -> anyhow::Result<()> {
             app.set_my_initial(SharedString::from(initial_of(&name)));
             app.set_my_profile_feedback(SharedString::from("Salvando nome…"));
         }
-        let client = client_mn.clone();
+        let Some((client, _)) = default_wa(&acc_mn) else {
+            let _ = notice_mn.send("profile-feedback:recurso whatsapp — sem conta wa".into());
+            return;
+        };
         let notice = notice_mn.clone();
         rt_mn.spawn(async move {
             match rz_client::avatar::update_pushname(&client, &name).await {
@@ -1584,7 +2028,7 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    let client_ma = client.clone();
+    let acc_ma = Arc::clone(&accounts);
     let rt_ma = rt_handle.clone();
     let weak_ma = weak.clone();
     let notice_ma = notice_tx.clone();
@@ -1593,7 +2037,10 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = weak_ma.upgrade() {
             app.set_my_profile_feedback(SharedString::from("Salvando recado…"));
         }
-        let client = client_ma.clone();
+        let Some((client, _)) = default_wa(&acc_ma) else {
+            let _ = notice_ma.send("profile-feedback:recurso whatsapp — sem conta wa".into());
+            return;
+        };
         let notice = notice_ma.clone();
         rt_ma.spawn(async move {
             match rz_client::avatar::set_profile_status(&client, &about).await {
@@ -1607,12 +2054,15 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    let client_mp = client.clone();
+    let acc_mp = Arc::clone(&accounts);
     let rt_mp = rt_handle.clone();
     let notice_mp = notice_tx.clone();
     let md_ma = media_dir.clone();
     app.on_change_my_avatar(move || {
-        let client = client_mp.clone();
+        let Some((client, _)) = default_wa(&acc_mp) else {
+            let _ = notice_mp.send("profile-feedback:recurso whatsapp — sem conta wa".into());
+            return;
+        };
         let rt = rt_mp.clone();
         let notice = notice_mp.clone();
         let md_ma_inner = md_ma.clone();
@@ -1648,30 +2098,35 @@ fn main() -> anyhow::Result<()> {
     });
 
     // stories / status do whatsapp (status@broadcast)
-    let store_st = Arc::clone(&store);
-    let client_st_l = client.clone();
+    let acc_st = Arc::clone(&accounts);
     let weak_stories = weak.clone();
     app.on_stories_load(move || {
         if let Some(app) = weak_stories.upgrade() {
-            reload_stories(&app, &client_st_l, &store_st, None);
+            if let Some((cl, st)) = default_wa(&acc_st) {
+                reload_stories(&app, &cl, &st, None);
+            }
         }
     });
 
-    let store_st2 = Arc::clone(&store);
-    let client_st_l2 = client.clone();
+    let acc_st2 = Arc::clone(&accounts);
     let weak_stories2 = weak.clone();
     app.on_story_select_author(move |author_jid| {
         if let Some(app) = weak_stories2.upgrade() {
-            reload_stories(&app, &client_st_l2, &store_st2, Some(author_jid.as_str()));
+            if let Some((cl, st)) = default_wa(&acc_st2) {
+                reload_stories(&app, &cl, &st, Some(author_jid.as_str()));
+            }
         }
     });
 
-    let client_pts = client.clone();
+    let acc_pts = Arc::clone(&accounts);
     let rt_pts = rt_handle.clone();
     let notice_pts = notice_tx.clone();
     app.on_post_text_status(move |text| {
         let text = text.to_string();
-        let client = client_pts.clone();
+        let Some((client, _)) = default_wa(&acc_pts) else {
+            let _ = notice_pts.send("erro status: recurso whatsapp — sem conta wa".into());
+            return;
+        };
         let notice = notice_pts.clone();
         rt_pts.spawn(async move {
             match rz_client::post_text_status(&client, &text).await {
@@ -1685,11 +2140,14 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    let client_pis = client.clone();
+    let acc_pis = Arc::clone(&accounts);
     let rt_pis = rt_handle.clone();
     let notice_pis = notice_tx.clone();
     app.on_post_image_status(move || {
-        let client = client_pis.clone();
+        let Some((client, _)) = default_wa(&acc_pis) else {
+            let _ = notice_pis.send("erro imagem status: recurso whatsapp — sem conta wa".into());
+            return;
+        };
         let rt = rt_pis.clone();
         let notice = notice_pis.clone();
         std::thread::spawn(move || {
@@ -1730,12 +2188,14 @@ fn main() -> anyhow::Result<()> {
 
     // desafixar mensagem pelo X da faixa no topo
     let cc_unp = Arc::clone(&current_chat);
-    let store_unp = Arc::clone(&store);
+    let acc_unp = Arc::clone(&accounts);
     let weak_unp = weak.clone();
     app.on_unpin_message(move || {
-        let chat = cc_unp.lock().unwrap().clone();
+        let (cur_acc, chat) = cc_unp.lock().unwrap().clone();
         if !chat.is_empty() {
-            let _ = store_unp.kv_delete(&format!("pin:{chat}"));
+            if let Some(store_unp) = acc_unp.store(&cur_acc) {
+                let _ = store_unp.kv_delete(&format!("pin:{chat}"));
+            }
         }
         if let Some(app) = weak_unp.upgrade() {
             app.set_pinned_msg_id(SharedString::from(""));
@@ -1743,118 +2203,72 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    // encaminhar mensagens selecionadas para 1 ou mais conversas
+    // encaminhar mensagens selecionadas: o destino chega como "conta|jid"
+    // e o hub cuida do cross-account — texto vai como texto, mídia é
+    // baixada na conta de origem e reenviada pela de destino, mesmo
+    // entre whatsapp e telegram
     let fs_send = Arc::clone(&forward_selected);
-    let client_fw = client.clone();
-    let store_fw = Arc::clone(&store);
+    let hub_fw = Arc::clone(&hub);
+    let acc_fw = Arc::clone(&accounts);
     let rt_fw = rt_handle.clone();
     let weak_fw = weak.clone();
     let notice_fw = notice_tx.clone();
-    app.on_forward_to_chat(move |target_jid| {
+    let cc_fw = Arc::clone(&current_chat);
+    app.on_forward_to_chat(move |target_key| {
         let ids = fs_send.lock().unwrap().clone();
         if ids.is_empty() {
             return;
         }
+        let target_str = target_key.to_string();
+        let mut parts = target_str.splitn(2, '|');
+        let (to_account, to_chat) = match (parts.next(), parts.next()) {
+            (Some(a), Some(j)) if !j.is_empty() => (a.to_string(), j.to_string()),
+            _ => {
+                // formato legado sem conta: usa a conta da conversa aberta
+                let (cur_acc, _) = cc_fw.lock().unwrap().clone();
+                (cur_acc, target_str.clone())
+            }
+        };
+        let (cur_acc, _) = cc_fw.lock().unwrap().clone();
+        let from_account = cur_acc;
+        let Some(store_src) = acc_fw.store(&from_account) else {
+            return;
+        };
         let mut msgs: Vec<rz_store::StoredMessage> = ids
             .iter()
-            .filter_map(|id| store_fw.message_by_id(id).ok().flatten())
+            .filter_map(|id| store_src.message_by_id(id).ok().flatten())
             .collect();
         if msgs.is_empty() {
             return;
         }
         msgs.sort_by_key(|m| m.ts);
-        let target_str = target_jid.to_string();
-        let target_name = chat_display_name(&store_fw, &target_str);
+        let target_name = acc_fw
+            .store(&to_account)
+            .map(|st| chat_display_name(&st, &to_chat))
+            .unwrap_or_else(|| to_chat.clone());
+        let total = msgs.len();
         if let Some(app) = weak_fw.upgrade() {
             app.set_forward_status(SharedString::from(format!(
                 "Encaminhando {} para {target_name}…",
-                if msgs.len() == 1 {
+                if total == 1 {
                     "1 mensagem".to_string()
                 } else {
-                    format!("{} mensagens", msgs.len())
+                    format!("{total} mensagens")
                 }
             )));
         }
-        let client = client_fw.clone();
+        let hub2 = Arc::clone(&hub_fw);
         let notice = notice_fw.clone();
         rt_fw.spawn(async move {
-            let Ok(jid) = target_str.parse::<rz_client::Jid>() else {
-                return;
-            };
-            let total = msgs.len();
-            let mut sent = 0usize;
-            let mut last_err = None;
-            for m in msgs {
-                let res = if let Some(path) = m.media_path.as_deref() {
-                    if let Ok(data) = std::fs::read(path) {
-                        match m.kind.as_str() {
-                            "image" => {
-                                let mime = if path.ends_with(".png") {
-                                    "image/png"
-                                } else {
-                                    "image/jpeg"
-                                };
-                                rz_client::send_image(&client, &jid, &data, mime, m.body.as_deref())
-                                    .await
-                            }
-                            "audio" | "ptt" => {
-                                rz_client::send_audio(
-                                    &client,
-                                    &jid,
-                                    &data,
-                                    "audio/ogg; codecs=opus",
-                                    m.kind == "ptt",
-                                )
-                                .await
-                            }
-                            "video" => {
-                                rz_client::send_video(
-                                    &client,
-                                    &jid,
-                                    &data,
-                                    "video/mp4",
-                                    m.body.as_deref(),
-                                )
-                                .await
-                            }
-                            "gif" => {
-                                rz_client::send_gif(&client, &jid, &data, m.body.as_deref()).await
-                            }
-                            "sticker" => rz_client::send_sticker(&client, &jid, &data).await,
-                            _ => {
-                                let fname = std::path::Path::new(path)
-                                    .file_name()
-                                    .map(|f| f.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "arquivo".into());
-                                rz_client::send_document(
-                                    &client,
-                                    &jid,
-                                    &data,
-                                    "application/octet-stream",
-                                    &fname,
-                                    None,
-                                )
-                                .await
-                            }
-                        }
-                    } else {
-                        send_text(&client, &jid, m.body.as_deref().unwrap_or("")).await
-                    }
-                } else {
-                    send_text(&client, &jid, m.body.as_deref().unwrap_or("")).await
-                };
-                match res {
-                    Ok(id) => {
-                        if let Some(p) = m.media_path.as_deref() {
-                            let _ = client.store().message_set_media_path(&id, p);
-                        }
-                        sent += 1;
-                    }
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                    }
-                }
-            }
+            let outcomes = hub2
+                .forward(&from_account, &ids, &to_account, &to_chat)
+                .await
+                .unwrap_or_default();
+            let sent = outcomes.iter().filter(|o| o.error.is_none()).count();
+            let last_err = outcomes
+                .iter()
+                .find_map(|o| o.error.clone())
+                .unwrap_or_default();
             if sent == total {
                 let msg = if total == 1 {
                     format!("forward-ok:Encaminhada para {target_name}!")
@@ -1865,41 +2279,30 @@ fn main() -> anyhow::Result<()> {
                 let _ = notice.send("reload-chat".to_string());
             } else if sent > 0 {
                 let _ = notice.send(format!(
-                    "forward-ok:{sent}/{total} encaminhadas para {target_name} (erro: {})",
-                    last_err.unwrap_or_default()
+                    "forward-ok:{sent}/{total} encaminhadas para {target_name} (erro: {last_err})",
                 ));
                 let _ = notice.send("reload-chat".to_string());
             } else {
                 let _ = notice.send(format!(
                     "forward-ok:Erro ao encaminhar: {}",
-                    last_err.unwrap_or_else(|| "falha desconhecida".into())
+                    if last_err.is_empty() {
+                        "falha desconhecida".to_string()
+                    } else {
+                        last_err
+                    }
                 ));
             }
         });
     });
 
-    let fs_close = Arc::clone(&forward_selected);
-    let weak_fwc = weak.clone();
-    app.on_forward_close(move || {
-        fs_close.lock().unwrap().clear();
-        if let Some(app) = weak_fwc.upgrade() {
-            app.set_forward_modal_open(false);
-            app.set_forward_status(SharedString::from(""));
-            app.set_forward_select_mode(false);
-            app.set_forward_selected_count(0);
-            app.set_reply_text(SharedString::from(""));
-            sync_selected_flags(&app, &[]);
-        }
-    });
-
-    // editar nome do grupo
+    // editar nome do grupo — group_set_title é unificado (wa e telegram)
     let cc_rg = Arc::clone(&current_chat);
-    let client_rg = client.clone();
+    let acc_rg = Arc::clone(&accounts);
     let rt_rg = rt_handle.clone();
     let weak_rg = weak.clone();
     let notice_rg = notice_tx.clone();
     app.on_rename_group(move |new_name| {
-        let jid_s = cc_rg.lock().unwrap().clone();
+        let (cur_acc, jid_s) = cc_rg.lock().unwrap().clone();
         let trimmed = new_name.trim().to_string();
         if jid_s.is_empty() || trimmed.is_empty() {
             return;
@@ -1907,11 +2310,11 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = weak_rg.upgrade() {
             app.set_group_feedback(SharedString::from("Atualizando nome do grupo…"));
         }
-        let client = client_rg.clone();
+        let backend = acc_rg.backend(&cur_acc);
         let notice = notice_rg.clone();
         rt_rg.spawn(async move {
-            if let Ok(jid) = jid_s.parse::<rz_client::Jid>() {
-                match rz_client::set_group_subject(&client, &jid, &trimmed).await {
+            if let Some(backend) = backend {
+                match backend.group_set_title(&jid_s, &trimmed).await {
                     Ok(()) => {
                         let _ = notice.send("group-renamed".to_string());
                     }
@@ -1923,18 +2326,20 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    // anexo tipado: imagem / áudio / vídeo / documento
+    // anexo tipado: imagem / áudio / vídeo / documento — send_media unificado
+    // cobre as duas plataformas; o mime orienta a renderização inline no destino
     let cc3 = Arc::clone(&current_chat);
-    let client_attach = client.clone();
+    let acc_attach = Arc::clone(&accounts);
     let rt_attach = rt_handle.clone();
     let notice_attach = notice_tx.clone();
     app.on_attach_typed(move |kind| {
-        let jid = cc3.lock().unwrap().clone();
+        let (cur_acc, jid) = cc3.lock().unwrap().clone();
         if jid.is_empty() {
             return;
         }
         let kind = kind.to_string();
-        let client = client_attach.clone();
+        let backend = acc_attach.backend(&cur_acc);
+        let store = acc_attach.store(&cur_acc);
         let rt = rt_attach.clone();
         let notice = notice_attach.clone();
         std::thread::spawn(move || {
@@ -1965,8 +2370,8 @@ fn main() -> anyhow::Result<()> {
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
             rt.spawn(async move {
-                let Ok(jid) = jid.parse() else { return };
-                let result = match kind.as_str() {
+                let Some(backend) = backend else { return };
+                let (mk, mime) = match kind.as_str() {
                     "image" => {
                         let mime = if ext == "png" {
                             "image/png"
@@ -1975,7 +2380,7 @@ fn main() -> anyhow::Result<()> {
                         } else {
                             "image/jpeg"
                         };
-                        rz_client::send_image(&client, &jid, &data, mime, None).await
+                        (rz_hub::MediaKind::Image, mime.to_string())
                     }
                     "audio" => {
                         let mime = match ext.as_str() {
@@ -1984,22 +2389,27 @@ fn main() -> anyhow::Result<()> {
                             "wav" => "audio/wav",
                             _ => "audio/ogg; codecs=opus",
                         };
-                        rz_client::send_audio(&client, &jid, &data, mime, false).await
+                        (rz_hub::MediaKind::Audio, mime.to_string())
                     }
-                    "video" => rz_client::send_video(&client, &jid, &data, "video/mp4", None).await,
+                    "video" => (rz_hub::MediaKind::Video, "video/mp4".to_string()),
                     _ => {
                         let mime = mime_guess::from_path(&path)
                             .first_raw()
                             .unwrap_or("application/octet-stream")
                             .to_string();
-                        rz_client::send_document(&client, &jid, &data, &mime, &filename, None).await
+                        (rz_hub::MediaKind::Document, mime)
                     }
                 };
-                match result {
+                match backend
+                    .send_media(&jid, mk, &data, "", &mime, &filename)
+                    .await
+                {
                     Ok(id) => {
                         tracing::info!("mídia enviada {id}");
                         let local = path.to_string_lossy().into_owned();
-                        let _ = client.store().message_set_media_path(&id, &local);
+                        if let Some(store) = store {
+                            let _ = store.message_set_media_path(&id, &local);
+                        }
                         let _ = notice.send("reload-chat".to_string());
                     }
                     Err(e) => {
@@ -2131,7 +2541,7 @@ fn main() -> anyhow::Result<()> {
     let pp_send = Arc::clone(&pending_photo);
     let weak_cs = weak.clone();
     let cc_cam = Arc::clone(&current_chat);
-    let client_cam = client.clone();
+    let acc_cam = Arc::clone(&accounts);
     let rt_cam = rt_handle.clone();
     let notice_cam = notice_tx.clone();
     app.on_camera_send(move || {
@@ -2146,23 +2556,36 @@ fn main() -> anyhow::Result<()> {
             app.set_camera_captured(false);
             app.set_camera_has_frame(false);
         }
-        let jid = cc_cam.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_cam.lock().unwrap().clone();
         if jid.is_empty() {
             let _ = std::fs::remove_file(path);
             return;
         }
-        let client = client_cam.clone();
+        let backend = acc_cam.backend(&cur_acc);
+        let store = acc_cam.store(&cur_acc);
         let notice = notice_cam.clone();
         rt_cam.spawn(async move {
             let Ok(data) = std::fs::read(&path) else {
                 return;
             };
-            let Ok(jid) = jid.parse() else { return };
-            match rz_client::send_image(&client, &jid, &data, "image/jpeg", None).await {
+            let Some(backend) = backend else { return };
+            match backend
+                .send_media(
+                    &jid,
+                    rz_hub::MediaKind::Image,
+                    &data,
+                    "",
+                    "image/jpeg",
+                    "camera.jpg",
+                )
+                .await
+            {
                 Ok(id) => {
                     tracing::info!("foto da câmera enviada {id}");
                     let local = path.to_string_lossy().into_owned();
-                    let _ = client.store().message_set_media_path(&id, &local);
+                    if let Some(store) = store {
+                        let _ = store.message_set_media_path(&id, &local);
+                    }
                     let _ = notice.send("reload-chat".to_string());
                 }
                 Err(e) => {
@@ -2186,7 +2609,7 @@ fn main() -> anyhow::Result<()> {
     let notice_paste = notice_tx.clone();
     let md_pc = media_dir.clone();
     app.on_paste_clipboard_image(move || {
-        let jid = cc_paste.lock().map(|g| g.clone()).unwrap_or_default();
+        let (_, jid) = cc_paste.lock().map(|g| g.clone()).unwrap_or_default();
         if jid.is_empty() {
             return false;
         }
@@ -2296,7 +2719,7 @@ fn main() -> anyhow::Result<()> {
     let pg_send = Arc::clone(&paste_gen);
     let weak_ps = weak.clone();
     let cc_ps = Arc::clone(&current_chat);
-    let client_ps = client.clone();
+    let acc_ps = Arc::clone(&accounts);
     let rt_ps = rt_handle.clone();
     let notice_ps = notice_tx.clone();
     app.on_paste_image_send(move |caption| {
@@ -2312,32 +2735,38 @@ fn main() -> anyhow::Result<()> {
         let Some(pasted) = pasted else {
             return;
         };
-        let jid = cc_ps.lock().map(|g| g.clone()).unwrap_or_default();
+        let (cur_acc, jid) = cc_ps.lock().map(|g| g.clone()).unwrap_or_default();
         if jid.is_empty() {
             let _ = std::fs::remove_file(pasted.path);
             return;
         }
         let caption_trimmed = caption.trim().to_string();
-        let caption_opt = if caption_trimmed.is_empty() {
-            None
-        } else {
-            Some(caption_trimmed)
-        };
-        let client = client_ps.clone();
+        let backend = acc_ps.backend(&cur_acc);
+        let store = acc_ps.store(&cur_acc);
         let notice = notice_ps.clone();
         rt_ps.spawn(async move {
             let Ok(data) = std::fs::read(&pasted.path) else {
                 let _ = notice.send("falha ao ler imagem colada".to_string());
                 return;
             };
-            let Ok(jid) = jid.parse() else { return };
-            match rz_client::send_image(&client, &jid, &data, &pasted.mime, caption_opt.as_deref())
+            let Some(backend) = backend else { return };
+            match backend
+                .send_media(
+                    &jid,
+                    rz_hub::MediaKind::Image,
+                    &data,
+                    &caption_trimmed,
+                    &pasted.mime,
+                    "colada.png",
+                )
                 .await
             {
                 Ok(id) => {
                     tracing::info!("imagem colada enviada {id}");
                     let local = pasted.path.to_string_lossy().into_owned();
-                    let _ = client.store().message_set_media_path(&id, &local);
+                    if let Some(store) = store {
+                        let _ = store.message_set_media_path(&id, &local);
+                    }
                     let _ = notice.send("reload-chat".to_string());
                 }
                 Err(e) => {
@@ -2371,36 +2800,50 @@ fn main() -> anyhow::Result<()> {
     });
 
     let cc_gif = Arc::clone(&current_chat);
-    let client_gif = client.clone();
+    let acc_gif = Arc::clone(&accounts);
     let rt_gif = rt_handle.clone();
     let notice_gif = notice_tx.clone();
     app.on_gif_send(move |mp4_url| {
-        let jid = cc_gif.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_gif.lock().unwrap().clone();
         if jid.is_empty() {
             return;
         }
         let url = mp4_url.to_string();
-        let client = client_gif.clone();
+        let backend = acc_gif.backend(&cur_acc);
+        let store = acc_gif.store(&cur_acc);
+        let md = acc_gif.media_dir(&cur_acc);
         let notice = notice_gif.clone();
         rt_gif.spawn(async move {
-            let Ok(jid) = jid.parse() else { return };
+            let Some(backend) = backend else { return };
             match media_io::download_gif_mp4(&url).await {
-                Ok(bytes) => match rz_client::send_gif(&client, &jid, &bytes, None).await {
-                    Ok(id) => {
-                        tracing::info!("GIF enviado {id}");
-                        let local = client.media_dir().join(format!("{id}.mp4"));
-                        let _ = std::fs::create_dir_all(client.media_dir());
-                        let _ = std::fs::write(&local, &bytes);
-                        let _ = client
-                            .store()
-                            .message_set_media_path(&id, &local.to_string_lossy());
-                        let _ = notice.send("reload-chat".to_string());
+                Ok(bytes) => {
+                    match backend
+                        .send_media(
+                            &jid,
+                            rz_hub::MediaKind::Gif,
+                            &bytes,
+                            "",
+                            "video/mp4",
+                            "gif.mp4",
+                        )
+                        .await
+                    {
+                        Ok(id) => {
+                            tracing::info!("GIF enviado {id}");
+                            if let (Some(store), Some(md)) = (store, md) {
+                                let local = md.join(format!("{id}.mp4"));
+                                let _ = std::fs::create_dir_all(&md);
+                                let _ = std::fs::write(&local, &bytes);
+                                let _ = store.message_set_media_path(&id, &local.to_string_lossy());
+                            }
+                            let _ = notice.send("reload-chat".to_string());
+                        }
+                        Err(e) => {
+                            tracing::warn!("falha ao enviar GIF: {e}");
+                            let _ = notice.send(format!("falha ao enviar GIF: {e}"));
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!("falha ao enviar GIF: {e}");
-                        let _ = notice.send(format!("falha ao enviar GIF: {e}"));
-                    }
-                },
+                }
                 Err(e) => {
                     tracing::warn!("falha ao baixar GIF: {e}");
                     let _ = notice.send(format!("falha ao baixar GIF: {e}"));
@@ -2430,17 +2873,18 @@ fn main() -> anyhow::Result<()> {
     });
 
     let cc_st = Arc::clone(&current_chat);
-    let client_st = client.clone();
+    let acc_st = Arc::clone(&accounts);
     let rt_st = rt_handle.clone();
     let notice_st = notice_tx.clone();
     let md_ss = media_dir.clone();
     app.on_sticker_send(move |path| {
-        let jid = cc_st.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_st.lock().unwrap().clone();
         if jid.is_empty() {
             return;
         }
         let path = PathBuf::from(path.as_str());
-        let client = client_st.clone();
+        let backend = acc_st.backend(&cur_acc);
+        let store = acc_st.store(&cur_acc);
         let rt = rt_st.clone();
         let notice = notice_st.clone();
         let md_ss_inner = md_ss.clone();
@@ -2448,13 +2892,24 @@ fn main() -> anyhow::Result<()> {
             move || match media_io::image_to_webp_sticker(&md_ss_inner, &path) {
                 Ok(webp) => {
                     rt.spawn(async move {
-                        let Ok(jid) = jid.parse() else { return };
-                        match rz_client::send_sticker(&client, &jid, &webp).await {
+                        let Some(backend) = backend else { return };
+                        match backend
+                            .send_media(
+                                &jid,
+                                rz_hub::MediaKind::Sticker,
+                                &webp,
+                                "",
+                                "image/webp",
+                                "sticker.webp",
+                            )
+                            .await
+                        {
                             Ok(id) => {
                                 tracing::info!("figurinha enviada {id}");
-                                let _ = client
-                                    .store()
-                                    .message_set_media_path(&id, &path.to_string_lossy());
+                                if let Some(store) = store {
+                                    let _ =
+                                        store.message_set_media_path(&id, &path.to_string_lossy());
+                                }
                                 let _ = notice.send("reload-chat".to_string());
                             }
                             Err(e) => {
@@ -2472,16 +2927,17 @@ fn main() -> anyhow::Result<()> {
     });
 
     let cc_st2 = Arc::clone(&current_chat);
-    let client_st2 = client.clone();
+    let acc_st2 = Arc::clone(&accounts);
     let rt_st2 = rt_handle.clone();
     let notice_st2 = notice_tx.clone();
     let md_sp = media_dir.clone();
     app.on_sticker_pick_new(move || {
-        let jid = cc_st2.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_st2.lock().unwrap().clone();
         if jid.is_empty() {
             return;
         }
-        let client = client_st2.clone();
+        let backend = acc_st2.backend(&cur_acc);
+        let store = acc_st2.store(&cur_acc);
         let rt = rt_st2.clone();
         let notice = notice_st2.clone();
         let md_sp_inner = md_sp.clone();
@@ -2496,12 +2952,24 @@ fn main() -> anyhow::Result<()> {
             match media_io::image_to_webp_sticker(&md_sp_inner, &path) {
                 Ok(webp) => {
                     rt.spawn(async move {
-                        let Ok(jid) = jid.parse() else { return };
-                        match rz_client::send_sticker(&client, &jid, &webp).await {
+                        let Some(backend) = backend else { return };
+                        match backend
+                            .send_media(
+                                &jid,
+                                rz_hub::MediaKind::Sticker,
+                                &webp,
+                                "",
+                                "image/webp",
+                                "sticker.webp",
+                            )
+                            .await
+                        {
                             Ok(id) => {
                                 tracing::info!("nova figurinha enviada {id}");
                                 let local = path.to_string_lossy().into_owned();
-                                let _ = client.store().message_set_media_path(&id, &local);
+                                if let Some(store) = store {
+                                    let _ = store.message_set_media_path(&id, &local);
+                                }
                                 let _ = notice.send("reload-chat".to_string());
                             }
                             Err(e) => {
@@ -2517,15 +2985,402 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    // timer da UI: processa eventos do cliente + recarrega lista quando suja
-    let store_ui = Arc::clone(&store);
+    // ---------- multi-conta: abas da sidebar e modal "+ Nova Conta" ----------
+
+    // troca de aba: fecha a conversa aberta (ela pertence a outra conta) e
+    // filtra a lista — "" é a visão "Todas" agregada
+    let weak_tab = weak.clone();
+    let acc_tab = Arc::clone(&accounts);
+    let cc_tab = Arc::clone(&current_chat);
+    app.on_account_tab_selected(move |account| {
+        let account = account.to_string();
+        if let Some(app) = weak_tab.upgrade() {
+            app.set_active_account(SharedString::from(account.as_str()));
+            // a conversa aberta some ao trocar de conta — reabrir é um clique.
+            // na visão "Todas" ela continua válida porque a lista a mostra
+            if !account.is_empty() {
+                let (cur_acc, _) = cc_tab.lock().unwrap().clone();
+                if cur_acc != account {
+                    *cc_tab.lock().unwrap() = (String::new(), String::new());
+                    app.set_current_chat_name(SharedString::from(""));
+                    app.set_current_chat_jid(SharedString::from(""));
+                    app.set_current_chat_account(SharedString::from(""));
+                    app.set_current_chat_via(SharedString::from(""));
+                    app.set_messages(ModelRc::new(VecModel::from(Vec::<MessageItem>::new())));
+                }
+            }
+            reload_chats(&app, &acc_tab, &account, &ui_filter());
+        }
+    });
+
+    // criar conta nova: registra no hub, conecta em background e dirige o
+    // modal pelo estado — whatsapp cai direto no QR; telegram escolhe o fluxo
+    let weak_add = weak.clone();
+    let acc_add = Arc::clone(&accounts);
+    let hub_add = Arc::clone(&hub);
+    let rt_add = rt_handle.clone();
+    let pending_add_cb = Arc::clone(&pending_add);
+    app.on_add_account(move |platform| {
+        let platform_str = platform.to_string();
+        let parsed = match platform_str.as_str() {
+            "telegram" => rz_hub::Platform::Telegram,
+            _ => rz_hub::Platform::WhatsApp,
+        };
+        // rótulo automático numerado — o usuário renomeia depois nas configurações
+        let count = acc_add
+            .entries()
+            .iter()
+            .filter(|e| e.platform == parsed)
+            .count();
+        let label = match parsed {
+            rz_hub::Platform::Telegram => format!("Telegram {}", count + 1),
+            _ => format!("WhatsApp {}", count + 1),
+        };
+        let tg_creds = if parsed == rz_hub::Platform::Telegram {
+            let id = std::env::var("PULSO_TG_API_ID")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok());
+            let hash = std::env::var("PULSO_TG_API_HASH").ok();
+            if id.is_none() || hash.is_none() {
+                if let Some(app) = weak_add.upgrade() {
+                    app.set_add_status(SharedString::from(
+                        "Configure PULSO_TG_API_ID e PULSO_TG_API_HASH no ambiente (my.telegram.org)",
+                    ));
+                }
+                return;
+            }
+            (id, hash)
+        } else {
+            (None, None)
+        };
+        let entry = match hub_add.add_account(parsed, &label, tg_creds.0, tg_creds.1) {
+            Ok(e) => e,
+            Err(e) => {
+                if let Some(app) = weak_add.upgrade() {
+                    app.set_add_status(SharedString::from(format!("erro ao criar conta: {e}")));
+                }
+                return;
+            }
+        };
+        *pending_add_cb.lock().unwrap() = Some((entry.id.clone(), platform_str.clone()));
+        if let Some(app) = weak_add.upgrade() {
+            app.set_add_platform(SharedString::from(platform_str.as_str()));
+            app.set_add_status(SharedString::from(""));
+            app.set_add_has_qr(false);
+            // whatsapp vai direto para o QR; telegram escolhe telefone/bot/QR
+            app.set_add_state(SharedString::from(if parsed == rz_hub::Platform::Telegram {
+                "tg-phone"
+            } else {
+                "qr"
+            }));
+        }
+        let hub2 = Arc::clone(&hub_add);
+        let id = entry.id.clone();
+        rt_add.spawn(async move {
+            if let Err(e) = hub2.connect_account(Some(&id)).await {
+                tracing::warn!("conectar conta nova {id}: {e}");
+            }
+        });
+    });
+
+    // fechar o modal desiste da conta pendente de auth — a conta continua
+    // registrada e tentando sozinha; o usuário pode terminar o login depois
+    let pending_close = Arc::clone(&pending_add);
+    let weak_close = weak.clone();
+    app.on_add_account_close(move || {
+        *pending_close.lock().unwrap() = None;
+        if let Some(app) = weak_close.upgrade() {
+            app.set_add_account_open(false);
+            app.set_add_state(SharedString::from("pick"));
+            app.set_add_status(SharedString::from(""));
+            app.set_add_has_qr(false);
+        }
+    });
+
+    // auth telegram dirigida pelo modal — cada passo alimenta o backend e o
+    // estado seguinte chega por evento (StateChanged/Authorized) ou erro direto
+    let acc_ph = Arc::clone(&accounts);
+    let pending_ph = Arc::clone(&pending_add);
+    let rt_ph = rt_handle.clone();
+    let weak_ph = weak.clone();
+    app.on_add_auth_phone(move |phone| {
+        let Some((account, _)) = pending_ph.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(backend) = acc_ph.backend(&account) else {
+            return;
+        };
+        let phone = phone.trim().to_string();
+        let weak2 = weak_ph.clone();
+        rt_ph.spawn(async move {
+            match backend.tg_auth_phone(&phone).await {
+                Ok(()) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak2.upgrade() {
+                            app.set_add_state(SharedString::from("tg-code"));
+                            app.set_add_status(SharedString::from(""));
+                        }
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("erro ao enviar código: {e}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak2.upgrade() {
+                            app.set_add_status(SharedString::from(msg));
+                        }
+                    });
+                }
+            }
+        });
+    });
+
+    let acc_cd = Arc::clone(&accounts);
+    let pending_cd = Arc::clone(&pending_add);
+    let rt_cd = rt_handle.clone();
+    let weak_cd = weak.clone();
+    app.on_add_auth_code(move |code| {
+        let Some((account, _)) = pending_cd.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(backend) = acc_cd.backend(&account) else {
+            return;
+        };
+        let code = code.trim().to_string();
+        let weak2 = weak_cd.clone();
+        rt_cd.spawn(async move {
+            match backend.tg_auth_code(&code).await {
+                Ok(rz_telegram::AuthOutcome::Done) => {
+                    // o evento Authorized fecha o modal — nada a fazer aqui
+                }
+                Ok(rz_telegram::AuthOutcome::NeedPassword { hint }) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak2.upgrade() {
+                            app.set_add_state(SharedString::from("tg-password"));
+                            app.set_add_password_hint(SharedString::from(format!("dica: {hint}")));
+                            app.set_add_status(SharedString::from(""));
+                        }
+                    });
+                }
+                Ok(rz_telegram::AuthOutcome::NeedCode) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak2.upgrade() {
+                            app.set_add_status(SharedString::from(
+                                "código incorreto — tente de novo",
+                            ));
+                        }
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("erro no código: {e}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak2.upgrade() {
+                            app.set_add_status(SharedString::from(msg));
+                        }
+                    });
+                }
+            }
+        });
+    });
+
+    let acc_pw = Arc::clone(&accounts);
+    let pending_pw = Arc::clone(&pending_add);
+    let rt_pw = rt_handle.clone();
+    let weak_pw = weak.clone();
+    app.on_add_auth_password(move |password| {
+        let Some((account, _)) = pending_pw.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(backend) = acc_pw.backend(&account) else {
+            return;
+        };
+        let password = password.to_string();
+        let weak2 = weak_pw.clone();
+        rt_pw.spawn(async move {
+            if let Err(e) = backend.tg_auth_password(&password).await {
+                let msg = format!("senha incorreta ou erro: {e}");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak2.upgrade() {
+                        app.set_add_status(SharedString::from(msg));
+                    }
+                });
+            }
+            // sucesso chega pelo evento Authorized → finish_add_modal
+        });
+    });
+
+    let acc_bt = Arc::clone(&accounts);
+    let pending_bt = Arc::clone(&pending_add);
+    let rt_bt = rt_handle.clone();
+    let weak_bt = weak.clone();
+    app.on_add_auth_bot(move |token| {
+        let Some((account, _)) = pending_bt.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(backend) = acc_bt.backend(&account) else {
+            return;
+        };
+        let token = token.trim().to_string();
+        let weak2 = weak_bt.clone();
+        rt_bt.spawn(async move {
+            if let Err(e) = backend.tg_auth_bot(&token).await {
+                let msg = format!("token inválido ou erro: {e}");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak2.upgrade() {
+                        app.set_add_status(SharedString::from(msg));
+                    }
+                });
+            }
+        });
+    });
+
+    let acc_qr = Arc::clone(&accounts);
+    let pending_qr = Arc::clone(&pending_add);
+    let rt_qr = rt_handle.clone();
+    let weak_qr = weak.clone();
+    app.on_add_auth_qr(move || {
+        let Some((account, _)) = pending_qr.lock().unwrap().clone() else {
+            return;
+        };
+        let Some(backend) = acc_qr.backend(&account) else {
+            return;
+        };
+        let weak2 = weak_qr.clone();
+        rt_qr.spawn(async move {
+            match backend.tg_auth_qr().await {
+                Ok(_url) => {
+                    // o token chega pelo evento QrToken → route_qr_to_ui
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak2.upgrade() {
+                            app.set_add_state(SharedString::from("qr"));
+                        }
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("erro ao iniciar QR: {e}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak2.upgrade() {
+                            app.set_add_status(SharedString::from(msg));
+                        }
+                    });
+                }
+            }
+        });
+    });
+
+    // gestão de contas nas configurações: padrão, conexão, remoção e
+    // renomear — cada ação reflete nas abas e na lista na hora
+    let hub_sd = Arc::clone(&hub);
+    let acc_sd = Arc::clone(&accounts);
+    let weak_sd = weak.clone();
+    app.on_account_set_default(move |id| {
+        if let Err(e) = hub_sd.set_default_account(&id) {
+            tracing::warn!("definir conta padrão: {e}");
+        }
+        if let Some(app) = weak_sd.upgrade() {
+            reload_account_tabs(&app, &acc_sd);
+        }
+    });
+
+    let hub_tc = Arc::clone(&hub);
+    let acc_tc = Arc::clone(&accounts);
+    let weak_tc = weak.clone();
+    let rt_tc = rt_handle.clone();
+    app.on_account_toggle_connection(move |id| {
+        let id = id.to_string();
+        let connected = hub_tc
+            .state_of(&id)
+            .is_some_and(|st| matches!(st, rz_hub::AccountState::Connected));
+        let hub2 = Arc::clone(&hub_tc);
+        let acc2 = Arc::clone(&acc_tc);
+        let weak2 = weak_tc.clone();
+        rt_tc.spawn(async move {
+            let res = if connected {
+                hub2.disconnect_account(Some(&id)).await
+            } else {
+                hub2.connect_account(Some(&id)).await
+            };
+            if let Err(e) = res {
+                tracing::warn!("alternar conexão de {id}: {e}");
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak2.upgrade() {
+                    reload_account_tabs(&app, &acc2);
+                }
+            });
+        });
+    });
+
+    let hub_rm = Arc::clone(&hub);
+    let acc_rm = Arc::clone(&accounts);
+    let weak_rm = weak.clone();
+    let rt_rm = rt_handle.clone();
+    let cc_rm = Arc::clone(&current_chat);
+    app.on_account_remove(move |id| {
+        // remover a conta da conversa aberta fecha a conversa — a chave
+        // composta deixaria de resolver
+        let (cur_acc, _) = cc_rm.lock().unwrap().clone();
+        let closing = cur_acc == id.as_str();
+        let id = id.to_string();
+        let hub2 = Arc::clone(&hub_rm);
+        let acc2 = Arc::clone(&acc_rm);
+        let weak2 = weak_rm.clone();
+        rt_rm.spawn(async move {
+            if let Err(e) = hub2.remove_account(&id).await {
+                tracing::warn!("remover conta {id}: {e}");
+            }
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak2.upgrade() {
+                    if closing {
+                        app.set_current_chat_name(SharedString::from(""));
+                        app.set_current_chat_jid(SharedString::from(""));
+                        app.set_current_chat_account(SharedString::from(""));
+                        app.set_current_chat_via(SharedString::from(""));
+                        app.set_messages(ModelRc::new(VecModel::from(Vec::<MessageItem>::new())));
+                    }
+                    reload_account_tabs(&app, &acc2);
+                    let active = app.get_active_account().to_string();
+                    reload_chats(&app, &acc2, &active, &ui_filter());
+                }
+            });
+        });
+    });
+
+    let hub_rn = Arc::clone(&hub);
+    let acc_rn = Arc::clone(&accounts);
+    let weak_rn = weak.clone();
+    app.on_account_rename(move |id, label| {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            if let Err(e) = hub_rn.rename_account(&id, trimmed) {
+                tracing::warn!("renomear conta: {e}");
+            }
+        }
+        if let Some(app) = weak_rn.upgrade() {
+            reload_account_tabs(&app, &acc_rn);
+        }
+    });
+
+    // timer da UI: processa eventos envelopados por conta + recarrega a
+    // lista quando suja. store/client/mídia são resolvidos por evento —
+    // cada conta tem o seu, e a visão "Todas" mistura sem ambiguidade
     let mut dirty_chats = true;
     let mut presence_until: Option<std::time::Instant> = None;
     let mut toast_until: Option<std::time::Instant> = None;
-    let paired = client.is_paired();
-    app.set_needs_pairing(!paired);
+    // tela cheia de pareamento só no primeiro uso: nenhuma conta conectada
+    // e a padrão (legada) sem pareamento — contas extras usam o QR do modal
+    let any_paired = accounts.entries().iter().any(|e| {
+        accounts.store(&e.id).is_some_and(|st| {
+            let wa_paired = st.device().ok().flatten().is_some_and(|d| d.jid.is_some());
+            let tg_paired = st.tg_session().ok().flatten().is_some();
+            wa_paired || tg_paired
+        })
+    });
+    app.set_needs_pairing(!any_paired);
     let weak3 = weak.clone();
-    let client_timer = client.clone();
+    let acc_timer = Arc::clone(&accounts);
+    let bridged_timer = Arc::clone(&bridged);
+    let hub_timer = Arc::clone(&hub);
+    let ev_tx_timer = ev_tx.clone();
     let rt_timer = rt_handle.clone();
     let cfg_timer = Arc::clone(&settings);
     let mp_timer = Arc::clone(&media_player);
@@ -2575,7 +3430,6 @@ fn main() -> anyhow::Result<()> {
         },
     );
 
-    let md_timer = media_dir.clone();
     timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(400),
@@ -2620,9 +3474,13 @@ fn main() -> anyhow::Result<()> {
                 if note == "reload-chat" {
                     // envio confirmado: mostra a mensagem na hora em vez de
                     // esperar a cópia DSM voltar do servidor
-                    let cur = current_chat.lock().unwrap().clone();
+                    let (cur_acc, cur) = current_chat.lock().unwrap().clone();
                     if !cur.is_empty() {
-                        load_messages_into(&app, &store_ui, &md_timer, &cur);
+                        if let (Some(st), Some(md)) =
+                            (acc_timer.store(&cur_acc), acc_timer.media_dir(&cur_acc))
+                        {
+                            load_messages_into(&app, &st, &md, &cur);
+                        }
                     }
                     dirty_chats = true;
                 } else if note == "camera-close" {
@@ -2661,23 +3519,29 @@ fn main() -> anyhow::Result<()> {
                     }
                 } else if let Some(msg) = note.strip_prefix("profile-feedback:") {
                     app.set_my_profile_feedback(SharedString::from(msg));
-                    load_my_profile(&app, &client_timer, &store_ui);
+                    if let Some((cl, st)) = default_wa(&acc_timer) {
+                        load_my_profile(&app, &cl, &st);
+                    }
                 } else if let Some(msg) = note.strip_prefix("forward-ok:") {
                     app.set_forward_status(SharedString::from(msg));
                 } else if let Some(msg) = note.strip_prefix("group-feedback:") {
                     app.set_group_feedback(SharedString::from(msg));
                 } else if note == "group-members" {
-                    let cur = current_chat.lock().unwrap().clone();
+                    let (_, cur) = current_chat.lock().unwrap().clone();
                     apply_group_members_to_ui(&app, &gm_timer, &cur);
                 } else if note == "group-renamed" {
-                    let cur = current_chat.lock().unwrap().clone();
+                    let (cur_acc, cur) = current_chat.lock().unwrap().clone();
                     if !cur.is_empty() {
-                        set_current_chat_header(&app, &store_ui, &cur);
+                        if let Some(st) = acc_timer.store(&cur_acc) {
+                            set_current_chat_header(&app, &st, &cur);
+                        }
                     }
                     app.set_group_feedback(SharedString::from("Nome do grupo atualizado!"));
                     dirty_chats = true;
                 } else if note == "reload-stories" {
-                    reload_stories(&app, &client_timer, &store_ui, None);
+                    if let Some((cl, st)) = default_wa(&acc_timer) {
+                        reload_stories(&app, &cl, &st, None);
+                    }
                 } else if note == "update-found" {
                     app.set_update_busy(false);
                     if let Some(rel) = pr_timer.lock().unwrap().clone() {
@@ -2714,160 +3578,268 @@ fn main() -> anyhow::Result<()> {
                     app.set_status_text(SharedString::from(note));
                 }
             }
+            // pontes de contas novas (adicionadas pelo modal ou pelo CLI)
+            spawn_account_bridges(&hub_timer, &bridged_timer, ev_tx_timer.clone());
             while let Ok(ev) = ev_rx.try_recv() {
                 match ev {
-                    Event::QrCode(qr) => {
-                        if let Some(img) = qr_image(&qr) {
-                            app.set_qr_image(img);
-                            app.set_has_qr(true);
-                        }
-                        app.set_needs_pairing(true);
-                    }
-                    Event::PairSuccess { jid } => {
-                        app.set_status_text(SharedString::from(format!("pareado: {jid}")));
-                        app.set_needs_pairing(false);
-                        dirty_chats = true;
-                    }
-                    Event::Connected => {
-                        app.set_connected(true);
-                        app.set_needs_pairing(false);
-                        app.set_status_text(SharedString::from("conectado"));
-                        dirty_chats = true;
-                        is_connected = true;
-                        load_my_profile(&app, &client_timer, &store_ui);
-                        if let Some(own_jid) = client_timer.device().jid {
-                            let own = own_jid
-                                .parse::<rz_client::Jid>()
-                                .map(|p| p.to_non_ad().to_string())
-                                .unwrap_or(own_jid);
-                            let c = client_timer.clone();
-                            rt_timer.spawn(async move {
-                                rz_client::avatar::fetch_profile_picture_bg(&c, &own);
-                            });
-                        }
-                    }
-                    Event::Disconnected { reason } => {
-                        app.set_connected(false);
-                        app.set_status_text(SharedString::from(format!("desconectado: {reason}")));
-                        is_connected = false;
-                    }
-                    Event::LoggedOut => {
-                        app.set_connected(false);
-                        app.set_needs_pairing(true);
-                        app.set_status_text(SharedString::from("sessão revogada — pareie de novo"));
-                    }
-                    Event::Message(msg) => {
-                        dirty_chats = true;
-                        let cur = current_chat.lock().unwrap().clone();
-                        let cfg_snap = cfg_timer.lock().unwrap().clone();
-                        if cur == msg.chat {
-                            load_messages_into(&app, &store_ui, &md_timer, &cur);
-                            // conversa aberta: não vira badge e já sai lida (se habilitado)
-                            if !msg.from_me {
-                                let _ = store_ui.chat_set_unread(&cur, 0);
-                                if cfg_snap.send_read_receipts {
-                                    let client = client_timer.clone();
-                                    let chat = cur.clone();
-                                    let mid = msg.id.clone();
-                                    rt_timer.spawn(async move {
-                                        if let Ok(j) = chat.parse() {
-                                            let _ =
-                                                send_read_receipt(&client, &j, &[mid], None).await;
-                                        }
-                                    });
+                    UiEvent::Tg(account, tg_ev) => {
+                        use rz_telegram::TgEvent as T;
+                        match tg_ev {
+                            T::QrToken(token) => {
+                                let payload = format!("tg://login?token={token}");
+                                route_qr_to_ui(&app, &account, &payload, &pending_add);
+                            }
+                            T::Message(msg) => {
+                                dirty_chats = true;
+                                let Some(st) = acc_timer.store(&account) else { continue };
+                                let md = acc_timer.media_dir(&account).unwrap_or_default();
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let cfg_snap = cfg_timer.lock().unwrap().clone();
+                                if cur_acc == account && cur == msg.chat {
+                                    load_messages_into(&app, &st, &md, &cur);
+                                    if !msg.from_me {
+                                        let _ = st.chat_set_unread(&cur, 0);
+                                    }
+                                }
+                                // notificação com prefixo da conta — em multi-conta
+                                // o usuário precisa saber onde caiu a mensagem
+                                if !msg.from_me && cur != msg.chat && cfg_snap.notifications_enabled {
+                                    notify_tg(&msg, &st, &account, &acc_timer, cfg_snap.notifications_preview);
                                 }
                             }
-                        }
-                        // notificação desktop só faz sentido para outras
-                        // conversas — a aberta já está na tela do usuário
-                        if !msg.from_me && cur != msg.chat && cfg_snap.notifications_enabled {
-                            notify(&msg, &store_ui, cfg_snap.notifications_preview);
-                        }
-                    }
-                    Event::HistorySyncProgress { total, .. } => {
-                        dirty_chats = true;
-                        app.set_status_text(SharedString::from(format!(
-                            "sincronizando histórico… {total}%"
-                        )));
-                    }
-                    Event::OfflineSyncCompleted { .. } => {
-                        dirty_chats = true;
-                    }
-                    Event::MediaReady { chat, .. } => {
-                        let cur = current_chat.lock().unwrap().clone();
-                        if cur == chat {
-                            load_messages_into(&app, &store_ui, &md_timer, &cur);
-                        }
-                    }
-                    Event::AvatarReady { chat, .. } => {
-                        dirty_chats = true;
-                        load_my_profile(&app, &client_timer, &store_ui);
-                        let cur = current_chat.lock().unwrap().clone();
-                        if cur == chat {
-                            set_current_chat_header(&app, &store_ui, &cur);
-                        }
-                    }
-                    Event::IdentityChanged { address } => {
-                        tracing::warn!("código de segurança mudou para {address}");
-                        if AppSettings::load(&store_ui).notifications_enabled {
-                            let _ = notify_rust::Notification::new()
-                                .summary("Pulso — Segurança")
-                                .body(&format!(
-                                    "A chave de criptografia de {address} mudou. Verifique o código de segurança se não esperava esta alteração."
-                                ))
-                                .show();
+                            T::Authorized { .. } => {
+                                app.set_needs_pairing(false);
+                                finish_add_modal(&app, &account, &pending_add);
+                                dirty_chats = true;
+                            }
+                            T::StateChanged(state) => {
+                                let st_name = format!("{state:?}").to_lowercase();
+                                if matches!(state, rz_telegram::TgState::Connected) {
+                                    app.set_needs_pairing(false);
+                                    finish_add_modal(&app, &account, &pending_add);
+                                    dirty_chats = true;
+                                }
+                                let _ = &st_name;
+                                reload_account_tabs(&app, &acc_timer);
+                            }
+                            T::ChatInvalidated => {
+                                dirty_chats = true;
+                            }
+                            T::MessagesDeleted { .. } | T::AvatarReady { .. } => {
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                if cur_acc == account && !cur.is_empty() {
+                                    if let (Some(st), Some(md)) =
+                                        (acc_timer.store(&account), acc_timer.media_dir(&account))
+                                    {
+                                        load_messages_into(&app, &st, &md, &cur);
+                                    }
+                                }
+                                dirty_chats = true;
+                            }
+                            T::LoggedOut => {
+                                app.set_status_text(SharedString::from(format!(
+                                    "[{account}] sessão telegram encerrada"
+                                )));
+                                reload_account_tabs(&app, &acc_timer);
+                            }
                         }
                     }
-                    Event::AppStateSynced => {
-                        reload_chats(&app, &store_ui, &ui_filter());
-                        let cur = current_chat.lock().unwrap().clone();
-                        if !cur.is_empty() {
-                            load_messages_into(&app, &store_ui, &md_timer, &cur);
+                    UiEvent::Wa(account, wa_ev) => {
+                        let Some(store_ev) = acc_timer.store(&account) else {
+                            continue;
+                        };
+                        let md_ev = acc_timer.media_dir(&account).unwrap_or_default();
+                        match wa_ev {
+                            Event::QrCode(qr) => {
+                                route_qr_to_ui(&app, &account, &qr, &pending_add);
+                            }
+                            Event::PairSuccess { jid } => {
+                                app.set_status_text(SharedString::from(format!(
+                                    "[{account}] pareado: {jid}"
+                                )));
+                                app.set_needs_pairing(false);
+                                finish_add_modal(&app, &account, &pending_add);
+                                dirty_chats = true;
+                            }
+                            Event::Connected => {
+                                app.set_connected(true);
+                                app.set_needs_pairing(false);
+                                app.set_status_text(SharedString::from(format!(
+                                    "[{account}] conectado"
+                                )));
+                                dirty_chats = true;
+                                is_connected = true;
+                                reload_account_tabs(&app, &acc_timer);
+                                if let Some(client) = acc_timer.wa(&account) {
+                                    if let Some((cl, st)) = default_wa(&acc_timer) {
+                                        load_my_profile(&app, &cl, &st);
+                                    }
+                                    if let Some(own_jid) = client.device().jid {
+                                        let own = own_jid
+                                            .parse::<rz_client::Jid>()
+                                            .map(|p| p.to_non_ad().to_string())
+                                            .unwrap_or(own_jid);
+                                        let c = client.clone();
+                                        rt_timer.spawn(async move {
+                                            rz_client::avatar::fetch_profile_picture_bg(&c, &own);
+                                        });
+                                    }
+                                }
+                            }
+                            Event::Disconnected { reason } => {
+                                app.set_status_text(SharedString::from(format!(
+                                    "[{account}] desconectado: {reason}"
+                                )));
+                                reload_account_tabs(&app, &acc_timer);
+                            }
+                            Event::LoggedOut => {
+                                app.set_status_text(SharedString::from(format!(
+                                    "[{account}] sessão revogada — pareie de novo"
+                                )));
+                                reload_account_tabs(&app, &acc_timer);
+                            }
+                            Event::Message(msg) => {
+                                dirty_chats = true;
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let cfg_snap = cfg_timer.lock().unwrap().clone();
+                                let open_here = cur_acc == account && cur == msg.chat;
+                                if open_here {
+                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                    // conversa aberta: não vira badge e já sai lida (se habilitado)
+                                    if !msg.from_me {
+                                        let _ = store_ev.chat_set_unread(&cur, 0);
+                                        if cfg_snap.send_read_receipts {
+                                            if let Some(client) = acc_timer.wa(&account) {
+                                                let chat = cur.clone();
+                                                let mid = msg.id.clone();
+                                                rt_timer.spawn(async move {
+                                                    if let Ok(j) = chat.parse() {
+                                                        let _ = send_read_receipt(
+                                                            &client, &j, &[mid], None,
+                                                        )
+                                                        .await;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                // notificação desktop só faz sentido para outras
+                                // conversas — a aberta já está na tela do usuário
+                                if !msg.from_me && !open_here && cfg_snap.notifications_enabled {
+                                    let label = acc_timer
+                                        .entry(&account)
+                                        .map(|e| e.label)
+                                        .unwrap_or_default();
+                                    notify(
+                                        &msg,
+                                        &store_ev,
+                                        cfg_snap.notifications_preview,
+                                        &label,
+                                    );
+                                }
+                            }
+                            Event::HistorySyncProgress { total, .. } => {
+                                dirty_chats = true;
+                                app.set_status_text(SharedString::from(format!(
+                                    "[{account}] sincronizando histórico… {total}%"
+                                )));
+                            }
+                            Event::OfflineSyncCompleted { .. } => {
+                                dirty_chats = true;
+                            }
+                            Event::MediaReady { chat, .. } => {
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                if cur_acc == account && cur == chat {
+                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                }
+                            }
+                            Event::AvatarReady { chat, .. } => {
+                                dirty_chats = true;
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                if cur_acc == account && cur == chat {
+                                    set_current_chat_header(&app, &store_ev, &cur);
+                                }
+                            }
+                            Event::IdentityChanged { address } => {
+                                tracing::warn!("código de segurança mudou para {address}");
+                                if cfg_timer.lock().unwrap().notifications_enabled {
+                                    let _ = notify_rust::Notification::new()
+                                        .summary("Pulso — Segurança")
+                                        .body(&format!(
+                                            "A chave de criptografia de {address} mudou. Verifique o código de segurança se não esperava esta alteração."
+                                        ))
+                                        .show();
+                                }
+                            }
+                            Event::AppStateSynced => {
+                                dirty_chats = true;
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                if cur_acc == account && !cur.is_empty() {
+                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                }
+                            }
+                            Event::Presence { chat, state, .. } => {
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                if cur_acc == account && cur == chat {
+                                    let (label, timeout) = match state.as_str() {
+                                        "composing" => ("digitando…", true),
+                                        "recording" => ("gravando áudio…", true),
+                                        "available" => ("online", false),
+                                        _ => ("", false),
+                                    };
+                                    app.set_presence_text(SharedString::from(label));
+                                    presence_until = if timeout {
+                                        Some(
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_secs(10),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                }
+                            }
+                            Event::Receipt { chat, .. }
+                            | Event::Reaction { chat, .. }
+                            | Event::MessageRevoked { chat, .. }
+                            | Event::MessageEdited { chat, .. } => {
+                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                if cur_acc == account && cur == chat {
+                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                }
+                                dirty_chats = true;
+                            }
+                            _ => {}
                         }
                     }
-                    Event::Presence { chat, state, .. } => {
-                        let cur = current_chat.lock().unwrap().clone();
-                        if cur == chat {
-                            let (label, timeout) = match state.as_str() {
-                                "composing" => ("digitando…", true),
-                                "recording" => ("gravando áudio…", true),
-                                "available" => ("online", false),
-                                _ => ("", false),
-                            };
-                            app.set_presence_text(SharedString::from(label));
-                            presence_until = if timeout {
-                                Some(std::time::Instant::now() + std::time::Duration::from_secs(10))
-                            } else {
-                                None
-                            };
-                        }
-                    }
-                    Event::Receipt { chat, .. }
-                    | Event::Reaction { chat, .. }
-                    | Event::MessageRevoked { chat, .. }
-                    | Event::MessageEdited { chat, .. } => {
-                        let cur = current_chat.lock().unwrap().clone();
-                        if cur == chat {
-                            load_messages_into(&app, &store_ui, &md_timer, &cur);
-                        }
-                        reload_chats(&app, &store_ui, &ui_filter());
-                    }
-                    _ => {}
                 }
             }
             if dirty_chats {
                 dirty_chats = false;
-                reload_chats(&app, &store_ui, &ui_filter());
+                let active = app.get_active_account().to_string();
+                reload_chats(&app, &acc_timer, &active, &ui_filter());
+                reload_account_tabs(&app, &acc_timer);
                 tray_timer.set_unread(app.get_total_unread());
-                // avatares faltando: fetch em background, uma vez por chat.
-                // o spawn interno precisa do runtime — a thread da UI não tem
+                // avatares faltando: fetch em background, uma vez por chat e
+                // por conta whatsapp — telegram baixa sob demanda no backend
                 if is_connected {
-                    if let Ok(chats) = store_ui.chats() {
-                        for (jid, _, _, _) in chats {
-                            let client = client_timer.clone();
-                            rt_timer.spawn(async move {
-                                rz_client::avatar::fetch_profile_picture_bg(&client, &jid);
-                            });
+                    for entry in acc_timer.entries() {
+                        if entry.platform != rz_hub::Platform::WhatsApp {
+                            continue;
+                        }
+                        let Some(client) = acc_timer.wa(&entry.id) else {
+                            continue;
+                        };
+                        let Some(store) = acc_timer.store(&entry.id) else {
+                            continue;
+                        };
+                        if let Ok(chats) = store.chats() {
+                            for (jid, _, _, _) in chats {
+                                let client = client.clone();
+                                rt_timer.spawn(async move {
+                                    rz_client::avatar::fetch_profile_picture_bg(&client, &jid);
+                                });
+                            }
                         }
                     }
                 }
@@ -2875,33 +3847,58 @@ fn main() -> anyhow::Result<()> {
         },
     );
 
-    // carga inicial — perfil próprio, stories e última conversa
-    load_my_profile(&app, &client, &store);
-    reload_stories(&app, &client, &store, None);
+    // carga inicial — perfil próprio e stories seguem a conta whatsapp
+    // principal; a lista já nasce agregando todas as contas ("Todas")
+    if let Some((cl, st)) = default_wa(&accounts) {
+        load_my_profile(&app, &cl, &st);
+        reload_stories(&app, &cl, &st, None);
+    }
     let reopen_last = settings.lock().unwrap().reopen_last_chat;
-    reload_chats(&app, &store, "");
+    reload_chats(&app, &accounts, "", "");
+    reload_account_tabs(&app, &accounts);
     if reopen_last {
-        if let Ok(Some(last)) = store.kv_get("ui:last_chat") {
-            if let Ok(last) = String::from_utf8(last) {
-                if !last.is_empty() {
-                    *cc_init.lock().unwrap() = last.clone();
-                    load_messages_into(&app, &store, &media_dir, &last);
-                    set_current_chat_header(&app, &store, &last);
-                    if last.ends_with("@g.us") {
-                        let c = client.clone();
-                        let s = Arc::clone(&store);
-                        let gm = Arc::clone(&group_members_cache);
-                        let n = notice_tx.clone();
-                        let l = last.clone();
-                        rt_handle.spawn(async move {
-                            if let Ok(gjid) = l.parse::<rz_client::Jid>() {
-                                if let Ok(members) = rz_client::group_members(&c, &gjid).await {
-                                    let names = resolve_member_names(&c, &s, &members);
-                                    gm.lock().unwrap().insert(l, names);
-                                    let _ = n.send("group-members".to_string());
+        // última conversa é por conta — cada store guarda a sua no formato
+        // "conta|jid"; a da conta padrão manda na reabertura
+        if let Some(def) = accounts.default_id() {
+            if let Some(store) = accounts.store(&def) {
+                if let Ok(Some(last)) = store.kv_get("ui:last_chat") {
+                    if let Ok(last) = String::from_utf8(last) {
+                        let mut parts = last.splitn(2, '|');
+                        let (acc, jid) = match (parts.next(), parts.next()) {
+                            (Some(a), Some(j)) => (a.to_string(), j.to_string()),
+                            _ => (def.clone(), last.clone()), // formato legado sem conta
+                        };
+                        if !jid.is_empty() {
+                            let acc_store =
+                                accounts.store(&acc).unwrap_or_else(|| Arc::clone(&store));
+                            let md = accounts.media_dir(&acc).unwrap_or_default();
+                            *cc_init.lock().unwrap() = (acc.clone(), jid.clone());
+                            load_messages_into(&app, &acc_store, &md, &jid);
+                            set_current_chat_header(&app, &acc_store, &jid);
+                            app.set_current_chat_account(SharedString::from(acc.as_str()));
+                            app.set_current_chat_via(SharedString::from(via_label(
+                                &accounts, &acc,
+                            )));
+                            if jid.ends_with("@g.us") {
+                                if let Some(c) = accounts.wa(&acc) {
+                                    let s2 = Arc::clone(&acc_store);
+                                    let gm = Arc::clone(&group_members_cache);
+                                    let n = notice_tx.clone();
+                                    let l = jid.clone();
+                                    rt_handle.spawn(async move {
+                                        if let Ok(gjid) = l.parse::<rz_client::Jid>() {
+                                            if let Ok(members) =
+                                                rz_client::group_members(&c, &gjid).await
+                                            {
+                                                let names = resolve_member_names(&c, &s2, &members);
+                                                gm.lock().unwrap().insert(l, names);
+                                                let _ = n.send("group-members".to_string());
+                                            }
+                                        }
+                                    });
                                 }
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -2945,7 +3942,12 @@ fn copy_to_clipboard(text: &str) {
     });
 }
 
-fn notify(msg: &rz_client::IncomingMessage, store: &Store, show_preview: bool) {
+fn notify(
+    msg: &rz_client::IncomingMessage,
+    store: &Store,
+    show_preview: bool,
+    account_label: &str,
+) {
     let body = if show_preview {
         msg.text
             .clone()
@@ -2972,6 +3974,11 @@ fn notify(msg: &rz_client::IncomingMessage, store: &Store, show_preview: bool) {
         .flatten()
         .or_else(|| store.chat_name(&msg.chat).ok().flatten())
         .unwrap_or(fallback);
+    let summary = if account_label.is_empty() {
+        summary
+    } else {
+        format!("[WA · {account_label}] {summary}")
+    };
     let _ = notify_rust::Notification::new()
         .summary(&summary)
         .body(&body)
@@ -3475,18 +4482,30 @@ fn set_current_chat_header(app: &AppWindow, store: &Store, jid: &str) {
     app.set_pinned_text(SharedString::from(""));
 }
 
-fn reload_chats(app: &AppWindow, store: &Store, filter: &str) {
-    let (chats, total_unread) = load_chats(store, filter, ui_chat_filter());
+/// Recarrega a lista de conversas respeitando a aba ativa: "" agrega todas
+/// as contas (visão "Todas"), senão só a conta selecionada. Cada linha
+/// carrega conta/plataforma para a pílula visual e o roteamento de clique.
+fn reload_chats(app: &AppWindow, accounts: &Accounts, active_account: &str, filter: &str) {
+    let (chats, total_unread) = load_chats(accounts, active_account, filter, ui_chat_filter());
     let model = VecModel::from_iter(chats.iter().map(|c| {
-        let (avatar, has_avatar) = avatar_image(store, &c.jid);
+        let (avatar, has_avatar) = accounts
+            .store(&c.account)
+            .map(|st| avatar_image(&st, &c.jid))
+            .unwrap_or_default();
+        let is_group = c.jid.ends_with("@g.us")
+            || c.jid.starts_with("tg:chat:")
+            || c.jid.starts_with("tg:channel:");
         ChatItem {
             jid: SharedString::from(&*c.jid),
+            account: SharedString::from(&*c.account),
+            platform: SharedString::from(&*c.platform),
+            account_label: SharedString::from(&*c.account_label),
             name: SharedString::from(&*c.name),
             initial: SharedString::from(initial_of(&c.name)),
             preview: SharedString::from(&*c.preview),
             timestamp: SharedString::from(fmt_chat_ts(c.ts)),
             unread: c.unread,
-            is_group: c.jid.ends_with("@g.us"),
+            is_group,
             avatar,
             has_avatar,
             color_index: avatar_color_index(&c.jid),
@@ -3496,6 +4515,48 @@ fn reload_chats(app: &AppWindow, store: &Store, filter: &str) {
     }));
     app.set_chats(ModelRc::new(model));
     app.set_total_unread(total_unread);
+}
+
+/// Publica o modelo de abas de contas na sidebar: cada entrada com não
+/// lidas agregadas da própria conta e estado de conexão ao vivo.
+fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
+    let states: std::collections::HashMap<String, rz_hub::AccountState> = accounts
+        .hub
+        .accounts_with_state()
+        .into_iter()
+        .map(|(e, st)| (e.id, st))
+        .collect();
+    let tabs = VecModel::from_iter(accounts.entries().into_iter().map(|e| {
+        let unread = accounts
+            .store(&e.id)
+            .and_then(|st| st.chats().ok())
+            .map(|chats| {
+                chats
+                    .iter()
+                    .map(|(_, _, _, u)| *u as i32)
+                    .fold(0i32, i32::saturating_add)
+            })
+            .unwrap_or(0);
+        let state = states.get(&e.id);
+        let connected = matches!(state, Some(rz_hub::AccountState::Connected));
+        AccountTabItem {
+            id: SharedString::from(e.id.as_str()),
+            label: SharedString::from(e.label.as_str()),
+            platform: SharedString::from(match e.platform {
+                rz_hub::Platform::WhatsApp => "whatsapp",
+                rz_hub::Platform::Telegram => "telegram",
+            }),
+            unread,
+            connected,
+            state: SharedString::from(
+                state
+                    .map(rz_hub::AccountState::name)
+                    .unwrap_or("disconnected"),
+            ),
+            is_default: accounts.default_id().as_deref() == Some(e.id.as_str()),
+        }
+    }));
+    app.set_accounts(ModelRc::new(tabs));
 }
 
 /// Agrega o mapa remetente→emoji para exibição: emojis únicos, com
@@ -3680,7 +4741,16 @@ fn build_contact_items(store: &Store, query: &str, limit: usize) -> ModelRc<Cont
     ModelRc::new(VecModel::from(items))
 }
 
-fn update_global_search_results(app: &AppWindow, store: &Store, query: &str) {
+/// Busca global agregada: contatos e mensagens de todas as contas visíveis
+/// na aba ativa. Mensagens carregam conta+plataforma para o clique abrir a
+/// conversa na conta certa — sem isso um resultado de telegram abriria no
+/// store errado e pareceria vazio.
+fn update_global_search_results(
+    app: &AppWindow,
+    accounts: &Accounts,
+    active_account: &str,
+    query: &str,
+) {
     use slint::Model;
     let q = query.trim();
     if q.is_empty() {
@@ -3693,48 +4763,79 @@ fn update_global_search_results(app: &AppWindow, store: &Store, query: &str) {
     let existing: std::collections::HashSet<String> = {
         let model = app.get_chats();
         (0..model.row_count())
-            .filter_map(|i| model.row_data(i).map(|c| c.jid.to_string()))
-            .collect()
-    };
-
-    let contacts: Vec<ContactItem> = store
-        .search_contacts(q, 20)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(jid, _)| !existing.contains(jid))
-        .map(|(jid, name)| ContactItem {
-            initial: SharedString::from(initial_of(&name)),
-            color_index: avatar_color_index(&jid),
-            phone: SharedString::from(resolve_phone_display(store, &jid)),
-            jid: SharedString::from(jid),
-            name: SharedString::from(name),
-        })
-        .collect();
-    app.set_search_contacts(ModelRc::new(VecModel::from(contacts)));
-
-    let msgs: Vec<SearchMsgItem> = if q.chars().count() >= 2 {
-        store
-            .search_messages(q, 25)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| {
-                let cname = chat_display_name(store, &m.chat_jid);
-                let snippet: String = preview_text(&m.kind, m.body.as_deref())
-                    .chars()
-                    .take(70)
-                    .collect();
-                SearchMsgItem {
-                    chat_jid: SharedString::from(m.chat_jid),
-                    chat_name: SharedString::from(cname),
-                    msg_id: SharedString::from(m.msg_id),
-                    snippet: SharedString::from(snippet),
-                    timestamp: SharedString::from(fmt_chat_ts(m.ts)),
-                }
+            .filter_map(|i| {
+                model
+                    .row_data(i)
+                    .map(|c| format!("{}|{}", c.account, c.jid))
             })
             .collect()
-    } else {
-        Vec::new()
     };
+
+    let mut contacts: Vec<ContactItem> = Vec::new();
+    let mut msgs: Vec<(i64, SearchMsgItem)> = Vec::new();
+    for entry in accounts.entries() {
+        if !active_account.is_empty() && entry.id != active_account {
+            continue;
+        }
+        let Some(store) = accounts.store(&entry.id) else {
+            continue;
+        };
+        // contatos sincronizados só existem no whatsapp — telegram resolve
+        // usuários sob demanda pela nuvem, não por lista local
+        if entry.platform == rz_hub::Platform::WhatsApp {
+            contacts.extend(
+                store
+                    .search_contacts(q, 20)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(jid, _)| !existing.contains(&format!("{}|{}", entry.id, jid)))
+                    .map(|(jid, name)| ContactItem {
+                        initial: SharedString::from(initial_of(&name)),
+                        color_index: avatar_color_index(&jid),
+                        phone: SharedString::from(resolve_phone_display(&store, &jid)),
+                        jid: SharedString::from(jid),
+                        name: SharedString::from(name),
+                    }),
+            );
+        }
+        if q.chars().count() >= 2 {
+            let platform = match entry.platform {
+                rz_hub::Platform::WhatsApp => "whatsapp",
+                rz_hub::Platform::Telegram => "telegram",
+            };
+            msgs.extend(
+                store
+                    .search_messages(q, 25)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| {
+                        let ts = m.ts;
+                        let cname = chat_display_name(&store, &m.chat_jid);
+                        let snippet: String = preview_text(&m.kind, m.body.as_deref())
+                            .chars()
+                            .take(70)
+                            .collect();
+                        (
+                            ts,
+                            SearchMsgItem {
+                                chat_jid: SharedString::from(m.chat_jid),
+                                account: SharedString::from(entry.id.as_str()),
+                                platform: SharedString::from(platform),
+                                account_label: SharedString::from(entry.label.as_str()),
+                                chat_name: SharedString::from(cname),
+                                msg_id: SharedString::from(m.msg_id),
+                                snippet: SharedString::from(snippet),
+                                timestamp: SharedString::from(fmt_chat_ts(ts)),
+                            },
+                        )
+                    }),
+            );
+        }
+    }
+    // os mais recentes primeiro, independente da conta de origem
+    msgs.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    let msgs: Vec<SearchMsgItem> = msgs.into_iter().map(|(_, m)| m).collect();
+    app.set_search_contacts(ModelRc::new(VecModel::from(contacts)));
     app.set_search_messages(ModelRc::new(VecModel::from(msgs)));
 }
 
@@ -3777,6 +4878,40 @@ fn sync_selected_flags(app: &AppWindow, selected_ids: &[String]) {
 /// Garante que o arquivo de mídia/documento exista localmente; se `current_path`
 /// estiver vazio ou não existir em disco, baixa sob demanda a partir do `raw`
 /// armazenado no SQLite e atualiza `media_path`.
+/// Download unificado: delega ao backend da conta — whatsapp usa o raw
+/// protobuf guardado, telegram baixa pelo upload.getFile da nuvem.
+async fn ensure_local_media_backend(
+    backend: &AccountBackend,
+    store: &Store,
+    msg_id: &str,
+    current_path: &str,
+) -> Result<String, String> {
+    if backend.as_telegram().is_some() {
+        if !current_path.is_empty() && std::path::Path::new(current_path).exists() {
+            return Ok(current_path.to_string());
+        }
+        let stored = store
+            .message_by_id(msg_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "mensagem não encontrada".to_string())?;
+        if let Some(p) = stored.media_path.as_deref() {
+            if !p.is_empty() && std::path::Path::new(p).exists() {
+                return Ok(p.to_string());
+            }
+        }
+        let downloaded = backend
+            .download_media(&stored.chat_jid, msg_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = store.message_set_media_path(msg_id, &downloaded);
+        return Ok(downloaded);
+    }
+    let Some(client) = backend.as_whatsapp() else {
+        return Err("backend indisponível".into());
+    };
+    ensure_local_media(client, store, msg_id, current_path).await
+}
+
 async fn ensure_local_media(
     client: &Client,
     store: &Store,
