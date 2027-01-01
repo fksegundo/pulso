@@ -865,12 +865,27 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                     _ => None,
                 };
                 if let Some(status) = status {
+                    let rcpt_ts = node
+                        .attr_string("t")
+                        .and_then(|t| t.parse::<i64>().ok())
+                        .unwrap_or_else(|| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs() as i64)
+                        });
+                    let ts_str = rcpt_ts.to_string();
                     let _ = shared.store.message_set_status(&id, status);
+                    let _ = shared
+                        .store
+                        .kv_set(&format!("rcpt:{status}:{id}"), ts_str.as_bytes());
                     // recibos com <list> cobrem várias mensagens de uma vez
                     if let Some(list) = node.get_child("list") {
                         for item in list.child_nodes() {
                             if let Some(item_id) = item.attr_string("id") {
                                 let _ = shared.store.message_set_status(&item_id, status);
+                                let _ = shared
+                                    .store
+                                    .kv_set(&format!("rcpt:{status}:{item_id}"), ts_str.as_bytes());
                             }
                         }
                     }
@@ -1157,18 +1172,19 @@ impl Client {
     }
 }
 
-/// Rotinas pós-login: upload de prekeys se necessário e modo ativo.
+/// Rotinas pós-login: ativa entrega em tempo real, presença online e upload
+/// de prekeys se necessário.
 async fn post_login_tasks(shared: Arc<Shared>) {
     let client = Client::from_shared(shared);
-    if let Err(e) = prekey::ensure_prekeys_uploaded(&client).await {
-        tracing::warn!("falha no upload de prekeys: {e}");
-    }
+    // ativa entrega em tempo real primeiro para não atrasar mensagens/recibos
+    // caso o check de prekeys demore
     let server = Jid::new("", rz_binary::SERVER_USER);
-    if let Err(e) = client
+    match client
         .send_iq("passive", "set", &server, vec![Node::new("active")])
         .await
     {
-        tracing::warn!("falha ao ativar: {e}");
+        Ok(_) => tracing::info!("sessão ativa no servidor (passive=false)"),
+        Err(e) => tracing::warn!("falha ao ativar: {e}"),
     }
     // presença online — sem isso outros clientes não sabem que existimos
     // e recibos/presença deles não chegam. o pushname próprio é o que o
@@ -1197,6 +1213,9 @@ async fn post_login_tasks(shared: Arc<Shared>) {
     }
     if let Err(e) = crate::message::send_presence(&client, true).await {
         tracing::warn!("falha ao enviar presença: {e}");
+    }
+    if let Err(e) = prekey::ensure_prekeys_uploaded(&client).await {
+        tracing::warn!("falha no upload de prekeys: {e}");
     }
     // appstate sync: contatos, pins, mutes. o telefone pode demorar horas
     // para responder ao pedido de chaves (tela apagada, doze etc.) — o loop

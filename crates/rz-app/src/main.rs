@@ -4,6 +4,7 @@ mod media_io;
 mod settings;
 mod tray;
 mod updater;
+mod video_player;
 
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
@@ -306,10 +307,13 @@ fn ui_chat_filter() -> i32 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+static CHAT_PAGE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(80);
+static MSG_PAGE_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(80);
+
 /// Conversas de uma conta, já com a identidade visual embutida.
 /// `needle`/`chat_filter` seguem a mesma lógica da era mono-conta.
-/// Limita os itens renderizados aos mais recentes para manter a UI instantânea
-/// mesmo em contas com milhares de conversas sincronizadas.
+/// Suporta infinite-scroll (cresce sob demanda com `CHAT_PAGE_LIMIT`), mantendo
+/// a busca sobre todo o banco local.
 fn load_chats_one(
     store: &Store,
     account: &str,
@@ -318,14 +322,16 @@ fn load_chats_one(
     filter: &str,
     chat_filter: i32,
     out: &mut Vec<UiChat>,
-) -> i32 {
-    const MAX_VISIBLE_CHATS: usize = 120;
-    const MAX_SEARCH_CHATS: usize = 80;
+) -> (i32, bool) {
+    const MAX_SEARCH_CHATS: usize = 120;
 
     let mut total_unread = 0i32;
+    let mut has_more = false;
     let needle = filter.trim().to_lowercase();
     let max_items = if needle.is_empty() {
-        MAX_VISIBLE_CHATS
+        CHAT_PAGE_LIMIT
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(80)
     } else {
         MAX_SEARCH_CHATS
     };
@@ -359,6 +365,7 @@ fn load_chats_one(
         let mut added = 0usize;
         for (jid, name, last_ts, unread) in candidates {
             if added >= max_items {
+                has_more = true;
                 break;
             }
             let display = name
@@ -405,19 +412,23 @@ fn load_chats_one(
             added += 1;
         }
     }
-    total_unread
+    (total_unread, has_more)
 }
 
 /// Lista multi-conta: agrega todas as contas (visão "Todas") ou só a conta
-/// da aba ativa, mantendo a ordenação global por recência e teto de itens.
+/// da aba ativa, mantendo a ordenação global por recência e paginação sob demanda.
 fn load_chats(
     accounts: &Accounts,
     active_account: &str,
     filter: &str,
     chat_filter: i32,
-) -> (Vec<UiChat>, i32) {
+) -> (Vec<UiChat>, i32, bool) {
+    let page_limit = CHAT_PAGE_LIMIT
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(80);
     let mut out = Vec::new();
     let mut total_unread = 0i32;
+    let mut has_more = false;
     for entry in accounts.entries() {
         let Some(store) = accounts.store(&entry.id) else {
             continue;
@@ -438,7 +449,7 @@ fn load_chats(
             rz_hub::Platform::WhatsApp => "whatsapp",
             rz_hub::Platform::Telegram => "telegram",
         };
-        total_unread += load_chats_one(
+        let (acc_unread, acc_more) = load_chats_one(
             &store,
             &entry.id,
             platform,
@@ -447,10 +458,15 @@ fn load_chats(
             chat_filter,
             &mut out,
         );
+        total_unread += acc_unread;
+        has_more |= acc_more;
     }
     out.sort_by_key(|c| -c.ts);
-    out.truncate(120);
-    (out, total_unread)
+    if out.len() > page_limit {
+        out.truncate(page_limit);
+        has_more = true;
+    }
+    (out, total_unread, has_more)
 }
 
 fn qr_image(data: &str) -> Option<slint::Image> {
@@ -1175,7 +1191,9 @@ fn main() -> anyhow::Result<()> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        MSG_PAGE_LIMIT.store(80, std::sync::atomic::Ordering::Relaxed);
         if let Some(app) = weak2.upgrade() {
+            app.set_chat_loading_older(false);
             app.set_reply_text(SharedString::from(""));
             app.set_is_editing(false);
             app.set_forward_select_mode(false);
@@ -1648,7 +1666,6 @@ fn main() -> anyhow::Result<()> {
         let path_str = path.to_string();
         if !path_str.is_empty() && std::path::Path::new(&path_str).exists() {
             let _ = std::process::Command::new("xdg-open")
-                .arg("--")
                 .arg(&path_str)
                 .spawn();
             return;
@@ -1674,7 +1691,6 @@ fn main() -> anyhow::Result<()> {
             match ensure_local_media_backend(&backend, &store, &msg_id, &path_str).await {
                 Ok(local_path) => {
                     let _ = std::process::Command::new("xdg-open")
-                        .arg("--")
                         .arg(&local_path)
                         .spawn();
                     let (cur_acc, cur) = cc
@@ -2380,10 +2396,7 @@ fn main() -> anyhow::Result<()> {
                     updater::GITHUB_REPO
                 )
             });
-        let _ = std::process::Command::new("xdg-open")
-            .arg("--")
-            .arg(url)
-            .spawn();
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     });
 
     let weak_dis = weak.clone();
@@ -2517,14 +2530,18 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
-    // stories / status do whatsapp (status@broadcast)
+    // stories / status do whatsapp (status@broadcast) + player inline de vídeo
+    let story_video = video_player::VideoPlayer::new();
+
     let acc_st = Arc::clone(&accounts);
     let weak_stories = weak.clone();
     let rt_st = rt_handle.clone();
     let notice_st = notice_tx.clone();
+    let sv_load = story_video.clone();
     app.on_stories_load(move || {
         if let Some(app) = weak_stories.upgrade() {
             reload_stories(&app, &acc_st, None, false);
+            sync_story_video_playback(&app, &sv_load, &weak_stories);
             let cur = app.get_selected_story_author().to_string();
             let prio = (!cur.is_empty()).then_some(cur);
             spawn_missing_story_media(&acc_st, &rt_st, &notice_st, prio.as_deref());
@@ -2535,21 +2552,25 @@ fn main() -> anyhow::Result<()> {
     let weak_stories2 = weak.clone();
     let rt_st2 = rt_handle.clone();
     let notice_st2 = notice_tx.clone();
+    let sv_sel = story_video.clone();
     app.on_story_select_author(move |author_jid| {
         if let Some(app) = weak_stories2.upgrade() {
             let author = author_jid.to_string();
             reload_stories(&app, &acc_st2, Some(author.as_str()), false);
             mark_current_story_seen(&app, &acc_st2);
             reload_stories(&app, &acc_st2, Some(author.as_str()), true);
+            sync_story_video_playback(&app, &sv_sel, &weak_stories2);
             spawn_missing_story_media(&acc_st2, &rt_st2, &notice_st2, Some(author.as_str()));
         }
     });
 
     let acc_st_flt = Arc::clone(&accounts);
     let weak_stories_flt = weak.clone();
+    let sv_flt = story_video.clone();
     app.on_story_filter_changed(move |_filter| {
         if let Some(app) = weak_stories_flt.upgrade() {
             reload_stories(&app, &acc_st_flt, None, false);
+            sync_story_video_playback(&app, &sv_flt, &weak_stories_flt);
         }
     });
 
@@ -2557,6 +2578,7 @@ fn main() -> anyhow::Result<()> {
     let weak_stories_next = weak.clone();
     let rt_st_next = rt_handle.clone();
     let notice_st_next = notice_tx.clone();
+    let sv_next = story_video.clone();
     app.on_story_next(move || {
         if let Some(app) = weak_stories_next.upgrade() {
             let entries = app.get_story_entries();
@@ -2568,6 +2590,7 @@ fn main() -> anyhow::Result<()> {
                 let cur = app.get_selected_story_author().to_string();
                 let sel = (!cur.is_empty()).then_some(cur);
                 reload_stories(&app, &acc_st_next, sel.as_deref(), true);
+                sync_story_video_playback(&app, &sv_next, &weak_stories_next);
                 return;
             }
             // fim dos status deste contato — avança automaticamente para o próximo
@@ -2594,6 +2617,7 @@ fn main() -> anyhow::Result<()> {
                 reload_stories(&app, &acc_st_next, Some(next_jid.as_str()), false);
                 mark_current_story_seen(&app, &acc_st_next);
                 reload_stories(&app, &acc_st_next, Some(next_jid.as_str()), true);
+                sync_story_video_playback(&app, &sv_next, &weak_stories_next);
                 spawn_missing_story_media(
                     &acc_st_next,
                     &rt_st_next,
@@ -2608,11 +2632,13 @@ fn main() -> anyhow::Result<()> {
     let weak_stories_prev = weak.clone();
     let rt_st_prev = rt_handle.clone();
     let notice_st_prev = notice_tx.clone();
+    let sv_prev = story_video.clone();
     app.on_story_prev(move || {
         if let Some(app) = weak_stories_prev.upgrade() {
             let idx = app.get_story_index();
             if idx > 0 {
                 app.set_story_index(idx - 1);
+                sync_story_video_playback(&app, &sv_prev, &weak_stories_prev);
                 return;
             }
             let authors = app.get_story_authors();
@@ -2626,6 +2652,7 @@ fn main() -> anyhow::Result<()> {
                             reload_stories(&app, &acc_st_prev, Some(prev_jid.as_str()), false);
                             mark_current_story_seen(&app, &acc_st_prev);
                             reload_stories(&app, &acc_st_prev, Some(prev_jid.as_str()), true);
+                            sync_story_video_playback(&app, &sv_prev, &weak_stories_prev);
                             spawn_missing_story_media(
                                 &acc_st_prev,
                                 &rt_st_prev,
@@ -2638,6 +2665,202 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
+    });
+
+    let sv_mute = story_video.clone();
+    let weak_sv_mute = weak.clone();
+    app.on_story_video_toggle_mute(move || {
+        sv_mute.toggle_mute(weak_sv_mute.clone());
+    });
+
+    let sv_pause = story_video.clone();
+    let weak_sv_pause = weak.clone();
+    app.on_story_video_toggle_pause(move || {
+        sv_pause.toggle_pause(weak_sv_pause.clone());
+    });
+
+    let sv_seek = story_video.clone();
+    let weak_sv_seek = weak.clone();
+    app.on_story_video_seek(move |frac| {
+        sv_seek.seek(weak_sv_seek.clone(), frac);
+    });
+
+    let sv_stop = story_video.clone();
+    let weak_sv_stop = weak.clone();
+    app.on_story_video_stop(move || {
+        sv_stop.stop(Some(&weak_sv_stop));
+    });
+
+    // Infinite-scroll da lista de conversas
+    let acc_more = Arc::clone(&accounts);
+    let weak_more = weak.clone();
+    app.on_load_more_chats(move || {
+        CHAT_PAGE_LIMIT.fetch_add(80, std::sync::atomic::Ordering::Relaxed);
+        if let Some(app) = weak_more.upgrade() {
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_more, &active, &ui_filter());
+        }
+    });
+
+    // Paginação + backfill sob demanda de mensagens antigas da conversa ativa
+    let acc_older = Arc::clone(&accounts);
+    let cc_older = Arc::clone(&current_chat);
+    let weak_older = weak.clone();
+    let rt_older = rt_handle.clone();
+    let notice_older = notice_tx.clone();
+    let md_older = media_dir.clone();
+    app.on_load_older_messages(move || {
+        let (cur_acc, cur_jid) = cc_older
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if cur_jid.is_empty() {
+            return;
+        }
+        let Some(store) = acc_older.store(&cur_acc) else {
+            return;
+        };
+        let cur_limit = MSG_PAGE_LIMIT
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(80);
+        let probe = store
+            .messages_for_chat(&cur_jid, (cur_limit + 1) as u32, None)
+            .unwrap_or_default();
+        if probe.len() > cur_limit {
+            MSG_PAGE_LIMIT.store(cur_limit + 80, std::sync::atomic::Ordering::Relaxed);
+            let md = acc_older
+                .media_dir(&cur_acc)
+                .unwrap_or_else(|| md_older.clone());
+            if let Some(app) = weak_older.upgrade() {
+                load_messages_into(&app, &store, &md, &cur_jid);
+            }
+            return;
+        }
+        // já chegou na mensagem mais antiga local — dispara backfill remoto
+        let Some(oldest) = probe.last().cloned() else {
+            return;
+        };
+        if let Some(app) = weak_older.upgrade() {
+            app.set_chat_loading_older(true);
+        }
+        let acc = Arc::clone(&acc_older);
+        let notice = notice_older.clone();
+        rt_older.spawn(async move {
+            if let Some(wa) = acc.wa(&cur_acc) {
+                let _ = rz_client::history::request_history_on_demand(
+                    &wa,
+                    &cur_jid,
+                    &oldest.msg_id,
+                    oldest.from_me,
+                    oldest.ts,
+                    50,
+                )
+                .await;
+                MSG_PAGE_LIMIT.fetch_add(80, std::sync::atomic::Ordering::Relaxed);
+                let _ = notice.send("older-loaded".to_string());
+            } else if let Some(rz_hub::AccountBackend::Telegram(tg)) = acc.backend(&cur_acc) {
+                let offset_id = oldest.msg_id.parse::<i32>().unwrap_or(0);
+                let _ = tg.backfill(&cur_jid, 50, offset_id).await;
+                MSG_PAGE_LIMIT.fetch_add(80, std::sync::atomic::Ordering::Relaxed);
+                let _ = notice.send("older-loaded".to_string());
+            } else {
+                let _ = notice.send("older-loaded".to_string());
+            }
+        });
+    });
+
+    // Perfil editável por conta conectada (dentro de Configurações → Contas)
+    let acc_pn = Arc::clone(&accounts);
+    let rt_pn = rt_handle.clone();
+    let notice_pn = notice_tx.clone();
+    app.on_account_save_profile_name(move |acc_id, name| {
+        let acc_id = acc_id.to_string();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let Some(client) = acc_pn.wa(&acc_id) else {
+            let _ = notice_pn.send("perfil editável apenas para contas WhatsApp".into());
+            return;
+        };
+        let notice = notice_pn.clone();
+        rt_pn.spawn(async move {
+            match rz_client::avatar::update_pushname(&client, &name).await {
+                Ok(()) => {
+                    let _ = notice.send("reload-accounts".to_string());
+                    let _ = notice.send("Nome de exibição atualizado!".to_string());
+                }
+                Err(e) => {
+                    let _ = notice.send(format!("Erro ao salvar nome: {e}"));
+                }
+            }
+        });
+    });
+
+    let acc_pa = Arc::clone(&accounts);
+    let rt_pa = rt_handle.clone();
+    let notice_pa = notice_tx.clone();
+    app.on_account_save_profile_about(move |acc_id, about| {
+        let acc_id = acc_id.to_string();
+        let about = about.trim().to_string();
+        let Some(client) = acc_pa.wa(&acc_id) else {
+            let _ = notice_pa.send("perfil editável apenas para contas WhatsApp".into());
+            return;
+        };
+        let notice = notice_pa.clone();
+        rt_pa.spawn(async move {
+            match rz_client::avatar::set_profile_status(&client, &about).await {
+                Ok(()) => {
+                    let _ = notice.send("reload-accounts".to_string());
+                    let _ = notice.send("Recado atualizado!".to_string());
+                }
+                Err(e) => {
+                    let _ = notice.send(format!("Erro ao salvar recado: {e}"));
+                }
+            }
+        });
+    });
+
+    let acc_pav = Arc::clone(&accounts);
+    let rt_pav = rt_handle.clone();
+    let notice_pav = notice_tx.clone();
+    let md_pav = media_dir.clone();
+    app.on_account_change_avatar(move |acc_id| {
+        let acc_id = acc_id.to_string();
+        let Some(client) = acc_pav.wa(&acc_id) else {
+            let _ = notice_pav.send("foto editável apenas para contas WhatsApp".into());
+            return;
+        };
+        let md = acc_pav.media_dir(&acc_id).unwrap_or_else(|| md_pav.clone());
+        let rt = rt_pav.clone();
+        let notice = notice_pav.clone();
+        std::thread::spawn(move || {
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("Escolher foto de perfil")
+                .add_filter("Imagens", &["jpg", "jpeg", "png", "webp"])
+                .pick_file()
+            else {
+                return;
+            };
+            match media_io::image_to_avatar_jpeg(&md, &path) {
+                Ok(jpeg) => {
+                    rt.spawn(async move {
+                        match rz_client::avatar::set_profile_picture(&client, &jpeg).await {
+                            Ok(_) => {
+                                let _ = notice.send("reload-accounts".to_string());
+                                let _ = notice.send("Foto de perfil atualizada!".to_string());
+                            }
+                            Err(e) => {
+                                let _ = notice.send(format!("Erro ao atualizar foto: {e}"));
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    let _ = notice.send(format!("Erro ao processar imagem: {e}"));
+                }
+            }
+        });
     });
 
     let acc_pts = Arc::clone(&accounts);
@@ -4129,6 +4352,7 @@ fn main() -> anyhow::Result<()> {
     app.set_needs_pairing(!any_paired && any_unpaired_wa && !first_run);
     let weak3 = weak.clone();
     let acc_timer = Arc::clone(&accounts);
+    let sv_timer = story_video;
     let bridged_timer = Arc::clone(&bridged);
     let hub_timer = Arc::clone(&hub);
     let ev_tx_timer = ev_tx;
@@ -4289,6 +4513,24 @@ fn main() -> anyhow::Result<()> {
                     dirty_chats = true;
                 } else if note == "reload-stories" {
                     reload_stories(&app, &acc_timer, None, true);
+                    if app.get_active_tab() == 2 && !app.get_story_video_active() {
+                        sync_story_video_playback(&app, &sv_timer, &app.as_weak());
+                    }
+                } else if note == "reload-accounts" {
+                    reload_account_tabs(&app, &acc_timer);
+                } else if note == "older-loaded" {
+                    app.set_chat_loading_older(false);
+                    let (cur_acc, cur) = current_chat
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if !cur.is_empty() {
+                        if let (Some(st), Some(md)) =
+                            (acc_timer.store(&cur_acc), acc_timer.media_dir(&cur_acc))
+                        {
+                            load_messages_into(&app, &st, &md, &cur);
+                        }
+                    }
                 } else if note == "update-found" {
                     app.set_update_busy(false);
                     let rel_cloned = pr_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -5331,6 +5573,32 @@ fn mark_story_seen(accounts: &Accounts, msg_id: &str) {
     }
 }
 
+fn sync_story_video_playback(
+    app: &AppWindow,
+    player: &video_player::VideoPlayer,
+    weak: &slint::Weak<AppWindow>,
+) {
+    if app.get_active_tab() != 2 {
+        player.stop(Some(weak));
+        return;
+    }
+    let idx = app.get_story_index();
+    let entries = app.get_story_entries();
+    if idx >= 0 {
+        if let Some(entry) = entries.row_data(idx as usize) {
+            if entry.kind.as_str() == "video" {
+                let path = entry.media_path.to_string();
+                if !path.is_empty() && std::path::Path::new(&path).exists() {
+                    let muted = app.get_story_video_muted();
+                    player.play(weak.clone(), path, 0.0, muted);
+                    return;
+                }
+            }
+        }
+    }
+    player.stop(Some(weak));
+}
+
 fn mark_current_story_seen(app: &AppWindow, accounts: &Accounts) {
     let idx = app.get_story_index();
     if idx < 0 {
@@ -5613,7 +5881,9 @@ fn reload_chats(app: &AppWindow, accounts: &Accounts, active_account: &str, filt
             (e.id.clone(), (fg, bg))
         })
         .collect();
-    let (chats, total_unread) = load_chats(accounts, active_account, filter, ui_chat_filter());
+    let (chats, total_unread, has_more) =
+        load_chats(accounts, active_account, filter, ui_chat_filter());
+    app.set_chat_has_more(has_more);
     let model = VecModel::from_iter(chats.iter().map(|c| {
         let (avatar, has_avatar) = accounts
             .store(&c.account)
@@ -5679,6 +5949,60 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
         let state = states.get(&e.id);
         let connected = matches!(state, Some(rz_hub::AccountState::Connected));
         let (badge_color, badge_bg, color_hex) = account_badge_colors(&e, i);
+        let (profile_name, profile_phone, profile_about, profile_avatar, profile_has_avatar) =
+            if e.platform == rz_hub::Platform::WhatsApp {
+                let wa_jid = accounts
+                    .wa(&e.id)
+                    .and_then(|cl| cl.device().jid)
+                    .map(|j| {
+                        j.parse::<rz_client::Jid>()
+                            .map(|p| p.to_non_ad().to_string())
+                            .unwrap_or(j)
+                    })
+                    .unwrap_or_default();
+                let name = store_opt
+                    .as_ref()
+                    .and_then(|st| st.kv_get("pushname").ok().flatten())
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| e.label.clone());
+                let about = store_opt
+                    .as_ref()
+                    .and_then(|st| st.kv_get("my_about").ok().flatten())
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default();
+                let phone = if wa_jid.is_empty() {
+                    String::new()
+                } else {
+                    store_opt
+                        .as_ref()
+                        .map_or_else(String::new, |st| resolve_phone_display(st, &wa_jid))
+                };
+                let (av, has_av) = if wa_jid.is_empty() {
+                    (slint::Image::default(), false)
+                } else {
+                    store_opt
+                        .as_ref()
+                        .map(|st| avatar_image(st, &wa_jid))
+                        .unwrap_or_default()
+                };
+                (name, phone, about, av, has_av)
+            } else {
+                let tg_phone = store_opt
+                    .as_ref()
+                    .and_then(|st| st.tg_session().ok().flatten())
+                    .and_then(|s| s.user_id)
+                    .filter(|&id| id > 0)
+                    .map(|id| format!("Telegram ID {id}"))
+                    .unwrap_or_default();
+                (
+                    e.label.clone(),
+                    tg_phone,
+                    String::new(),
+                    slint::Image::default(),
+                    false,
+                )
+            };
         AccountTabItem {
             id: SharedString::from(e.id.as_str()),
             label: SharedString::from(e.label.as_str()),
@@ -5696,6 +6020,13 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
             send_read_receipts: acc_cfg.send_read_receipts,
             send_typing_indicator: acc_cfg.send_typing_indicator,
             show_delivery_status: acc_cfg.show_delivery_status,
+            profile_initial: SharedString::from(initial_of(&profile_name)),
+            profile_color_index: avatar_color_index(&e.id),
+            profile_name: SharedString::from(profile_name),
+            profile_phone: SharedString::from(profile_phone),
+            profile_about: SharedString::from(profile_about),
+            profile_avatar,
+            profile_has_avatar,
         }
     }));
     let any_connected = states
@@ -5738,10 +6069,82 @@ fn aggregate_reactions(raw: Option<&str>) -> String {
         .join(" ")
 }
 
+fn fmt_full_datetime(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let tm = local_tm(ts);
+    format!(
+        "{:02}/{:02}/{:04} {:02}:{:02}",
+        tm.tm_mday,
+        tm.tm_mon + 1,
+        tm.tm_year + 1900,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
+fn read_receipt_ts(store: &Store, kind: &str, msg_id: &str) -> Option<i64> {
+    store
+        .kv_get(&format!("rcpt:{kind}:{msg_id}"))
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+fn build_status_tooltip(store: &Store, m: &rz_store::StoredMessage) -> String {
+    if !m.from_me {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    let sent_dt = fmt_full_datetime(m.ts);
+    match m.status.as_str() {
+        "failed" => lines.push("Falha ao enviar".to_string()),
+        "pending" => lines.push("Enviando…".to_string()),
+        _ => {
+            if !sent_dt.is_empty() {
+                lines.push(format!("Enviado em {sent_dt}"));
+            }
+        }
+    }
+    if matches!(m.status.as_str(), "delivered" | "read" | "played") {
+        if let Some(dt) = read_receipt_ts(store, "delivered", &m.msg_id)
+            .map(fmt_full_datetime)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("Entregue em {dt}"));
+        } else {
+            lines.push("Entregue".to_string());
+        }
+    }
+    if matches!(m.status.as_str(), "read" | "played") {
+        let key = if m.status == "played" {
+            "played"
+        } else {
+            "read"
+        };
+        if let Some(dt) = read_receipt_ts(store, key, &m.msg_id)
+            .or_else(|| read_receipt_ts(store, "read", &m.msg_id))
+            .map(fmt_full_datetime)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("Lido em {dt}"));
+        } else {
+            lines.push("Lido".to_string());
+        }
+    }
+    lines.join("\n")
+}
+
 fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Path, chat_jid: &str) {
+    let limit = MSG_PAGE_LIMIT
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(80) as u32;
     let mut msgs = store
-        .messages_for_chat(chat_jid, 200, None)
+        .messages_for_chat(chat_jid, limit, None)
         .unwrap_or_default();
+    app.set_chat_can_load_older(!msgs.is_empty());
     msgs.reverse(); // o banco vem em ordem decrescente
 
     // estatísticas e mídias recentes para o painel de perfil do contato/grupo
@@ -5881,6 +6284,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             kind: SharedString::from(&*m.kind),
             kind_label: SharedString::from(display_kind_label),
             status: SharedString::from(&*m.status),
+            status_tooltip: SharedString::from(build_status_tooltip(store, m)),
             media,
             has_media,
             media_path: SharedString::from(m.media_path.clone().unwrap_or_default()),

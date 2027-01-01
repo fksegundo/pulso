@@ -3295,11 +3295,18 @@ pub async fn send_presence(client: &Client, available: bool) -> Result<()> {
             "unavailable"
         },
     );
-    if let Ok(Some(pushname)) = client.store().kv_get("pushname") {
-        let name = String::from_utf8_lossy(&pushname).into_owned();
-        if !name.is_empty() {
-            node = node.attr("name", name);
-        }
+    if available {
+        // o servidor ignora `<presence type="available"/>` sem atributo `name`
+        // (whatsmeow presence.go) — garante fallback em contas recém-pareadas
+        let name = client
+            .store()
+            .kv_get("pushname")
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Pulso".to_string());
+        node = node.attr("name", name);
     }
     client.send_node(&node).await
 }
