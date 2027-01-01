@@ -1,6 +1,6 @@
 //! Primitivas de derivação e cifragem do Signal Protocol (HKDF/HMAC/AES-CBC).
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes::Aes256;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -76,11 +76,11 @@ pub fn expand_sender_keys(seed: &[u8; 32]) -> Result<([u8; 32], [u8; 16])> {
 }
 
 pub fn encrypt_cbc(key: &[u8; 32], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
-    cbc::Encryptor::<Aes256>::new(key.into(), iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plaintext)
+    cbc::Encryptor::<Aes256>::new(key.into(), iv.into()).encrypt_padded_vec::<Pkcs7>(plaintext)
 }
 
 pub fn decrypt_cbc(key: &[u8; 32], iv: &[u8; 16], ciphertext: &[u8]) -> Result<Vec<u8>> {
     cbc::Decryptor::<Aes256>::new(key.into(), iv.into())
-        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        .decrypt_padded_vec::<Pkcs7>(ciphertext)
         .map_err(|_| SignalError::InvalidCiphertext)
 }

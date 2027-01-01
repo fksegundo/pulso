@@ -19,14 +19,13 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 base64 = "0.22"
 serde_json = "1"
-aes = "0.8"
-cbc = { version = "0.1", features = ["block-padding"] }
-cipher = { version = "0.4", features = ["alloc"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 hkdf = "0.12"
 thiserror = "2"
 tracing = "0.1"
 rustls = { version = "0.23", features = ["ring"] }
-getrandom = "0.3"
+getrandom = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream", "json"] }
 bytes = "1"
 subtle = "2"

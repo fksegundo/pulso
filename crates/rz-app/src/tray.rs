@@ -16,7 +16,7 @@ pub enum TrayCommand {
 
 #[derive(Clone)]
 pub struct TrayHandle {
-    handle: Option<ksni::Handle<PulsoTray>>,
+    handle: Option<Arc<ksni::blocking::Handle<PulsoTray>>>,
     active: Arc<AtomicBool>,
 }
 
@@ -73,7 +73,7 @@ impl ksni::Tray for PulsoTray {
         }]
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         let _ = self.tx.send(TrayCommand::Show);
     }
 
@@ -92,7 +92,7 @@ impl ksni::Tray for PulsoTray {
         vec![
             StandardItem {
                 label: open_label.into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     let _ = this.tx.send(TrayCommand::Show);
                 }),
                 ..Default::default()
@@ -101,7 +101,7 @@ impl ksni::Tray for PulsoTray {
             ksni::MenuItem::Separator,
             StandardItem {
                 label: quit_label.into(),
-                activate: Box::new(|this: &mut Self| {
+                activate: Box::new(|this: &mut Self, _| {
                     let _ = this.tx.send(TrayCommand::Quit);
                 }),
                 ..Default::default()
@@ -114,25 +114,25 @@ impl ksni::Tray for PulsoTray {
 /// Inicia o serviço da bandeja em segundo plano. Em ambientes sem DBus/SNI,
 /// degrada silenciosamente e `is_active()` retorna `false`.
 pub fn spawn(tx: Sender<TrayCommand>, lang: i32) -> TrayHandle {
+    use ksni::blocking::TrayMethods;
     let tray = PulsoTray {
         tx,
         unread: 0,
         lang: lang.clamp(0, 2),
         icon_argb: build_pulso_icon_argb32(),
     };
-    let service = ksni::TrayService::new(tray);
-    let handle = service.handle();
-    let active = Arc::new(AtomicBool::new(true));
-    let active_bg = Arc::clone(&active);
-    std::thread::spawn(move || {
-        if let Err(e) = service.run() {
+    match tray.spawn() {
+        Ok(handle) => TrayHandle {
+            handle: Some(Arc::new(handle)),
+            active: Arc::new(AtomicBool::new(true)),
+        },
+        Err(e) => {
             tracing::warn!("bandeja do sistema indisponível: {e}");
-            active_bg.store(false, Ordering::Relaxed);
+            TrayHandle {
+                handle: None,
+                active: Arc::new(AtomicBool::new(false)),
+            }
         }
-    });
-    TrayHandle {
-        handle: Some(handle),
-        active,
     }
 }
 

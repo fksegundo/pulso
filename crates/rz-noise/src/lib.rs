@@ -3,8 +3,8 @@
 //!
 //! Sans-io: este crate só transforma bytes. Quem dirige o socket é o rz-client.
 
-use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Key, Nonce};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -49,7 +49,7 @@ fn generate_iv(counter: u32) -> [u8; 12] {
 }
 
 fn aes(key: &[u8; 32]) -> Aes256Gcm {
-    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+    Aes256Gcm::new(key.into())
 }
 
 fn extract_expand(salt: &[u8; 32], data: &[u8]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
