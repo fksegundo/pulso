@@ -160,6 +160,10 @@ CREATE TABLE IF NOT EXISTS tg_peers (
 );
 CREATE INDEX IF NOT EXISTS idx_tg_peers_username ON tg_peers(username COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_tg_peers_phone ON tg_peers(phone);
+UPDATE chats
+   SET last_ts = COALESCE((SELECT MAX(ts) FROM messages WHERE messages.chat_jid = chats.jid), 0)
+ WHERE last_ts = 0
+   AND EXISTS (SELECT 1 FROM messages WHERE messages.chat_jid = chats.jid);
 ";
 
 /// Credenciais do dispositivo — tudo que o pareamento produz e o login reusa.

@@ -110,11 +110,10 @@ fn import_history(client: &Client, history: &wa::HistorySync) {
         }
         tracing::debug!("importando conversa: {} msgs", conv.messages.len());
         let name = conv.display_name.as_deref().or(conv.name.as_deref());
-        let last_ts = conv.last_msg_timestamp.unwrap_or(0) as i64;
-        let _ = store.upsert_chat(chat_jid, name, last_ts);
-        if let Some(unread) = conv.unread_count {
-            let _ = store.chat_set_unread(chat_jid, unread);
-        }
+        let mut best_ts = conv
+            .last_msg_timestamp
+            .or(conv.conversation_timestamp)
+            .unwrap_or(0) as i64;
 
         for entry in &conv.messages {
             let Some(wmi) = &entry.message else { continue };
@@ -134,6 +133,9 @@ fn import_history(client: &Client, history: &wa::HistorySync) {
                     .unwrap_or_else(|| remote_jid.clone())
             };
             let ts = wmi.message_timestamp.unwrap_or(0) as i64;
+            if ts > best_ts {
+                best_ts = ts;
+            }
             let (kind, body) = wmi.message.as_ref().map_or_else(
                 || ("other".into(), None),
                 |m| {
@@ -163,6 +165,10 @@ fn import_history(client: &Client, history: &wa::HistorySync) {
                 reactions: None,
             };
             let _ = store.insert_message(&stored);
+        }
+        let _ = store.upsert_chat(chat_jid, name, best_ts);
+        if let Some(unread) = conv.unread_count {
+            let _ = store.chat_set_unread(chat_jid, unread);
         }
     }
 

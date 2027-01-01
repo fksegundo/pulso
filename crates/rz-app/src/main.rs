@@ -4264,12 +4264,22 @@ fn main() -> anyhow::Result<()> {
                             }
                             Event::HistorySyncProgress { total, .. } => {
                                 dirty_chats = true;
-                                app.set_status_text(SharedString::from(format!(
-                                    "[{account}] sincronizando histórico… {total}%"
-                                )));
+                                reload_account_tabs(&app, &acc_timer);
+                                if total >= 100 {
+                                    app.set_status_text(SharedString::from(""));
+                                } else {
+                                    app.set_status_text(SharedString::from(format!(
+                                        "[{account}] sincronizando histórico… {total}%"
+                                    )));
+                                    toast_until = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(12),
+                                    );
+                                }
                             }
                             Event::OfflineSyncCompleted { .. } => {
                                 dirty_chats = true;
+                                app.set_status_text(SharedString::from(""));
                             }
                             Event::MediaReady { chat, .. } => {
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
