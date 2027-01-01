@@ -4442,6 +4442,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rz-telegram"
+version = "0.3.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "rz-mtproto",
+ "rz-store",
+ "rz-tl",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "rz-tl"
 version = "0.3.1"
 dependencies = [

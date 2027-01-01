@@ -101,6 +101,11 @@ pub fn input_peer_self() -> Object {
 }
 
 #[must_use]
+pub fn input_peer_empty() -> Object {
+    Object::new("inputPeerEmpty")
+}
+
+#[must_use]
 pub fn input_peer_user(user_id: i64, access_hash: i64) -> Object {
     Object::new("inputPeerUser")
         .field("user_id", user_id)
@@ -117,6 +122,11 @@ pub fn input_peer_channel(channel_id: i64, access_hash: i64) -> Object {
     Object::new("inputPeerChannel")
         .field("channel_id", channel_id)
         .field("access_hash", access_hash)
+}
+
+#[must_use]
+pub fn input_user_self() -> Object {
+    Object::new("inputUserSelf")
 }
 
 #[must_use]

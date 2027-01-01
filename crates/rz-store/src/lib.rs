@@ -1737,7 +1737,9 @@ mod tests {
         assert_eq!(loaded.pts, 100);
         assert_eq!(loaded.api_id, Some(12345));
         // cursores atualizam sem perder identidade
-        store.tg_save_update_cursors(200, 100, 60, 1700000100).unwrap();
+        store
+            .tg_save_update_cursors(200, 100, 60, 1700000100)
+            .unwrap();
         let loaded = store.tg_session().unwrap().unwrap();
         assert_eq!(loaded.pts, 200);
         assert_eq!(loaded.user_id, Some(123456789), "identidade preservada");
@@ -1790,7 +1792,9 @@ mod tests {
         let by_phone = store.tg_resolve_peer("+5511987654321").unwrap().unwrap();
         assert_eq!(by_phone.peer_key, "tg:user:111");
         // chave canônica convive nas tabelas compartilhadas de chat/mensagem
-        store.upsert_chat(&user.peer_key, user.display_name().as_deref(), 42).unwrap();
+        store
+            .upsert_chat(&user.peer_key, user.display_name().as_deref(), 42)
+            .unwrap();
         let chats = store.list_chats().unwrap();
         assert_eq!(chats[0].jid, "tg:user:111");
         // upsert preserva access_hash quando novo valor é None
@@ -1799,7 +1803,11 @@ mod tests {
         update.updated = 1700000001;
         store.upsert_tg_peer(&update).unwrap();
         let reloaded = store.tg_peer("tg:user:111").unwrap().unwrap();
-        assert_eq!(reloaded.access_hash, Some(987654321), "access_hash preservado");
+        assert_eq!(
+            reloaded.access_hash,
+            Some(987654321),
+            "access_hash preservado"
+        );
     }
 
     #[test]

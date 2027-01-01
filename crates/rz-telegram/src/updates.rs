@@ -1,0 +1,261 @@
+//! Processamento de updates: conversão de objetos TL em eventos internos,
+//! persistência de mensagens e manutenção dos cursores pts/qts/seq.
+//!
+//! Invariante crítica (mesma do Signal no WhatsApp): os cursores são
+//! persistidos **antes** de confirmar o processamento, senão um crash no
+//! meio do lote perde updates para sempre — o Telegram não reenvia o que
+//! já foi confirmado pelo seq.
+
+use rz_store::{tg_peer_key, StoredMessage};
+use rz_tl::{Object, Value};
+
+use crate::{TgClient, TgEvent, TgMessageEvent};
+
+/// Ponto de entrada: despacha pelo tipo do envelope de updates.
+pub(crate) fn process(client: &TgClient, obj: &Object) {
+    match obj.name.as_str() {
+        "updates" | "updatesCombined" => {
+            // lacuna de seq antes de processar — recupera em segundo plano
+            let seq_start = obj.get_i64("seq_start").unwrap_or(0);
+            let seq_end = obj.get_i64("seq").unwrap_or(0);
+            if client.check_seq_gap(seq_start, seq_end) {
+                tracing::info!(seq_start, seq_end, "lacuna de seq — recuperando difference");
+                let this = client.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = this.recover_difference().await {
+                        tracing::warn!(%e, "recuperação de difference falhou");
+                    }
+                });
+            }
+            if let Some(users) = obj.get_vector("users") {
+                crate::peers::ingest_users(client, users);
+            }
+            if let Some(chats) = obj.get_vector("chats") {
+                crate::peers::ingest_chats(client, chats);
+            }
+            if let Some(updates) = obj.get_vector("updates") {
+                for update in updates {
+                    if let Value::Object(u) = update {
+                        process_update(client, u);
+                    }
+                }
+            }
+            persist_cursors_from_envelope(client, obj);
+        }
+        "updateShort" => {
+            if let Some(Value::Object(u)) = obj.get("update") {
+                process_update(client, u);
+            }
+        }
+        "updateShortMessage" | "updateShortChatMessage" => {
+            process_short_message(client, obj);
+        }
+        "updateShortSentMessage" => {
+            // confirmação de envio nosso — a persistência otimista já cobriu
+        }
+        "updatesTooLong" => {
+            // lacuna grande demais: buscar difference (módulo updates avançado)
+            tracing::info!("updatesTooLong — difference recovery necessário");
+        }
+        _ => {
+            tracing::debug!(name = %obj.name, "envelope de updates desconhecido");
+        }
+    }
+}
+
+fn persist_cursors_from_envelope(client: &TgClient, obj: &Object) {
+    let store = client.store();
+    let Ok(Some(mut sess)) = store.tg_session() else {
+        return;
+    };
+    if let Some(seq) = obj.get_i64("seq") {
+        sess.seq = seq;
+    }
+    if let Some(date) = obj.get_i64("date") {
+        sess.date = date;
+    }
+    if obj.get_i64("seq").is_some() || obj.get_i64("date").is_some() {
+        if let Err(e) = store.save_tg_session(&sess) {
+            tracing::warn!(%e, "falha ao persistir cursores de updates");
+        }
+    }
+}
+
+/// Um update individual dentro do envelope.
+pub(crate) fn process_update_pub(client: &TgClient, update: &Object) {
+    process_update(client, update);
+}
+
+fn process_update(client: &TgClient, update: &Object) {
+    match update.name.as_str() {
+        "updateNewMessage"
+        | "updateNewChannelMessage"
+        | "updateEditMessage"
+        | "updateEditChannelMessage" => {
+            if let Some(Value::Object(msg)) = update.get("message") {
+                ingest_message(client, msg, update.name.contains("Edit"));
+            }
+            persist_pts(client, update);
+        }
+        "updateDeleteMessages" | "updateDeleteChannelMessages" => {
+            let ids: Vec<i32> = update
+                .get_vector("messages")
+                .map(|v| v.iter().filter_map(Value::as_i32).collect())
+                .unwrap_or_default();
+            for id in &ids {
+                let _ = client.store().message_delete_local(&id.to_string());
+            }
+            client.emit(TgEvent::MessagesDeleted {
+                chat: String::new(),
+                ids,
+            });
+            persist_pts(client, update);
+        }
+        "updateUserTyping" | "updateChatUserTyping" | "updateChannelUserTyping" => {}
+        "updateReadHistoryInbox"
+        | "updateReadHistoryOutbox"
+        | "updateReadChannelInbox"
+        | "updateReadChannelOutbox" => {
+            persist_pts(client, update);
+        }
+        "updateLoginToken" => {
+            // QR confirmado no telefone — o fluxo de auth está esperando
+            client.emit(TgEvent::ChatInvalidated);
+        }
+        _ => {
+            tracing::trace!(name = %update.name, "update ignorado");
+        }
+    }
+}
+
+fn persist_pts(client: &TgClient, update: &Object) {
+    // pts por update: avança o cursor global; canais têm pts próprio
+    // (kv tg:pts:<channel>) — implementado com o backfill de canais
+    let Some(pts) = update.get_i64("pts") else {
+        return;
+    };
+    let pts_count = update.get_i64("pts_count").unwrap_or(1);
+    let store = client.store();
+    if let Ok(Some(mut sess)) = store.tg_session() {
+        if pts - pts_count + 1 > sess.pts {
+            sess.pts = pts;
+            let _ = store.save_tg_session(&sess);
+        }
+    }
+}
+
+/// updateShortMessage/ChatMessage: forma compacta de DM/grupo legado.
+fn process_short_message(client: &TgClient, obj: &Object) {
+    let is_chat = obj.name == "updateShortChatMessage";
+    let (peer_key, sender) = if is_chat {
+        let chat_id = obj.get_i64("chat_id").unwrap_or(0);
+        let from = obj.get_i64("from_id").unwrap_or(0);
+        (tg_peer_key("chat", chat_id), tg_peer_key("user", from))
+    } else {
+        let user_id = obj.get_i64("user_id").unwrap_or(0);
+        (tg_peer_key("user", user_id), tg_peer_key("user", user_id))
+    };
+    let event = TgMessageEvent {
+        chat: peer_key,
+        msg_id: obj.get_i32("id").unwrap_or(0),
+        sender,
+        ts: obj.get_i64("date").unwrap_or(0),
+        from_me: obj.bool_field("out"),
+        text: obj.get_str("message").map(str::to_string),
+        has_media: false,
+    };
+    persist_message_event(client, &event);
+    client.emit(TgEvent::Message(event));
+}
+
+/// Mensagem completa (construtor message) dentro de updateNewMessage.
+fn ingest_message(client: &TgClient, msg: &Object, edited: bool) {
+    ingest_message_impl(client, msg, edited, "");
+}
+
+/// Variante para backfill: `chat_hint` cobre mensagens sem peer legível.
+pub(crate) fn ingest_message_pub(client: &TgClient, msg: &Object, chat_hint: &str) {
+    ingest_message_impl(client, msg, false, chat_hint);
+}
+
+fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint: &str) {
+    if msg.name != "message" {
+        // messageEmpty/messageService: serviço vira linha de sistema depois
+        return;
+    }
+    let peer = msg.get_object("peer_id");
+    let mut chat = peer.map(peer_key_of).unwrap_or_default();
+    if chat.is_empty() {
+        chat = chat_hint.to_string();
+    }
+    if chat.is_empty() {
+        return;
+    }
+    let from = msg.get_object("from_id").map(peer_key_of);
+    let event = TgMessageEvent {
+        chat,
+        msg_id: msg.get_i32("id").unwrap_or(0),
+        sender: from.unwrap_or_default(),
+        ts: msg.get_i64("date").unwrap_or(0),
+        from_me: msg.bool_field("out"),
+        text: msg.get_str("message").map(str::to_string),
+        has_media: msg
+            .get("media")
+            .is_some_and(|m| m.as_object().is_some_and(|o| o.name != "messageMediaEmpty")),
+    };
+    if let Some(Value::Object(media)) = msg.get("media") {
+        crate::media::capture_media_meta(client, event.msg_id, media);
+    }
+    if edited {
+        if let Some(text) = &event.text {
+            let _ = client
+                .store()
+                .message_edit_body(&event.msg_id.to_string(), text);
+        }
+    } else {
+        persist_message_event(client, &event);
+    }
+    client.emit(TgEvent::Message(event));
+}
+
+/// peer key canônico de um objeto peerUser/peerChat/peerChannel.
+#[must_use]
+pub fn peer_key_of(peer: &Object) -> String {
+    match peer.name.as_str() {
+        "peerUser" => peer.get_i64("user_id").map(|id| tg_peer_key("user", id)),
+        "peerChat" => peer.get_i64("chat_id").map(|id| tg_peer_key("chat", id)),
+        "peerChannel" => peer
+            .get_i64("channel_id")
+            .map(|id| tg_peer_key("channel", id)),
+        _ => None,
+    }
+    .unwrap_or_default()
+}
+
+fn persist_message_event(client: &TgClient, event: &TgMessageEvent) {
+    let stored = StoredMessage {
+        chat_jid: event.chat.clone(),
+        msg_id: event.msg_id.to_string(),
+        sender: event.sender.clone(),
+        ts: event.ts,
+        from_me: event.from_me,
+        kind: if event.has_media { "media" } else { "text" }.to_string(),
+        body: event.text.clone(),
+        raw: None,
+        media_path: None,
+        status: String::new(),
+        quoted_id: None,
+        quoted_body: None,
+        reactions: None,
+    };
+    match client.store().insert_message(&stored) {
+        Ok(true) => {
+            let _ = client.store().upsert_chat(&event.chat, None, event.ts);
+            if !event.from_me {
+                let _ = client.store().chat_inc_unread(&event.chat);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(%e, "falha ao persistir mensagem telegram"),
+    }
+}

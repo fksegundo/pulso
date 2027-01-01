@@ -6,5 +6,5 @@ fn main() {
             &["proto/whatsapp.proto", "proto/signal_records.proto"],
             &["proto/"],
         )
-        .expect("compilação dos protos falhou");
+        .unwrap_or_else(|e| panic!("compilação dos protos falhou: {e}"));
 }

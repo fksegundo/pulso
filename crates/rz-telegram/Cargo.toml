@@ -1,0 +1,25 @@
+[package]
+name = "rz-telegram"
+description = "Cliente assíncrono do protocolo Telegram (MTProto 2.0): conexão, autenticação, mensagens e mídia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rz-tl = { path = "../rz-tl" }
+rz-mtproto = { path = "../rz-mtproto" }
+rz-store = { path = "../rz-store" }
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+tracing = "0.1"
+getrandom = "0.4"
+zeroize = "1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

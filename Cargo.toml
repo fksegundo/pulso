@@ -12,6 +12,7 @@ members = [
     "crates/rz-store",
     "crates/rz-tl",
     "crates/rz-mtproto",
+    "crates/rz-telegram",
 ]
 
 [workspace.package]
