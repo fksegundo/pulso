@@ -3603,6 +3603,30 @@ export component AppWindow inherits Window {
                                                 height: 100%;
                                                 image-fit: contain;
                                             }
+                                            if root.story-entries[root.story-index].kind == "video" && root.story-entries[root.story-index].media-path != "": TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => {
+                                                    root.open-document(
+                                                        root.story-entries[root.story-index].msg-id,
+                                                        root.story-entries[root.story-index].media-path,
+                                                    );
+                                                }
+                                                Rectangle {
+                                                    width: 64px;
+                                                    height: 64px;
+                                                    border-radius: 32px;
+                                                    background: #00000099;
+                                                    border-width: 2px;
+                                                    border-color: #ffffffcc;
+                                                    Text {
+                                                        text: "▶";
+                                                        color: #ffffff;
+                                                        font-size: 26px;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
                                             if !root.story-entries[root.story-index].has-media: VerticalLayout {
                                                 alignment: center;
                                                 padding: 24px;

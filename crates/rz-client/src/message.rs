@@ -837,17 +837,32 @@ fn handle_protocol_message(
 /// guardadas: prefere o LID quando o par é conhecido — o mesmo valor tem
 /// que ser usado no armazenamento de SKDM e na descriptografia, ou as
 /// chaves de grupo nunca se encontram.
-/// Forma canônica da conversa para persistência/UI: DMs de PN viram o
-/// chat LID quando o mapeamento existe — sem isso a mesma conversa aparece
-/// duplicada nas duas formas e os recibos não casam as mensagens.
+/// Forma canônica da conversa para persistência/UI: preserva a conversa já
+/// existente (seja ela PN vinda do `HistorySync` ou LID) para nunca duplicar
+/// o mesmo contato em duas entradas separadas na lista.
 pub fn canonical_chat_jid(client: &Client, jid: &Jid) -> String {
     let bare = jid.to_non_ad();
+    let bare_str = bare.to_string();
     if bare.server == rz_binary::SERVER_USER {
         if let Ok(Some(lid)) = client.store().lid_for_pn(&bare.user) {
-            return format!("{lid}@lid");
+            let lid_str = format!("{lid}@lid");
+            if client.store().chat_exists(&lid_str).unwrap_or(false) {
+                return lid_str;
+            }
+            if client.store().chat_exists(&bare_str).unwrap_or(false) {
+                return bare_str;
+            }
+            return lid_str;
+        }
+    } else if bare.server == "lid" && !client.store().chat_exists(&bare_str).unwrap_or(false) {
+        if let Ok(Some(pn)) = client.store().pn_for_lid(&bare.user) {
+            let pn_str = format!("{pn}@{}", rz_binary::SERVER_USER);
+            if client.store().chat_exists(&pn_str).unwrap_or(false) {
+                return pn_str;
+            }
         }
     }
-    bare.to_string()
+    bare_str
 }
 
 fn encryption_identity(client: &Client, meta: &MessageMeta) -> Jid {
@@ -1411,10 +1426,38 @@ async fn send_message_attrs(
         to
     };
 
+    // whatsmeow send.go:341-365: contas modernas (LID-first) exigem que DM
+    // para destinatário PN com LID conhecido seja endereçada ao LID com
+    // `peer_recipient_pn` — misturar `to` em PN com `own_lid` em `<participants>`
+    // faz o servidor rejeitar a stanza
+    let original_pn_to: Option<Jid> = (to.server == rz_binary::SERVER_USER).then(|| to.to_non_ad());
+    let lid_target_storage: Option<Jid> = if to.server == rz_binary::SERVER_USER {
+        client
+            .store()
+            .lid_for_pn(&to.user)
+            .ok()
+            .flatten()
+            .and_then(|lid| format!("{lid}@lid").parse::<Jid>().ok())
+    } else {
+        None
+    };
+    let wire_to = lid_target_storage.as_ref().map_or(to, |lid_to| {
+        // alinha os devices do destinatário no fanout para @lid (igual to)
+        for d in &mut devices {
+            if d.server == rz_binary::SERVER_USER && d.user == to.user {
+                *d = lid_to.with_device(d.device);
+            }
+        }
+        devices.sort();
+        devices.dedup();
+        tracing::debug!("send: endereçando DM via LID {to} → {lid_to}");
+        lid_to
+    });
+
     // para os próprios outros dispositivos: DeviceSentMessage embrulhado
     let dsm = wa::Message {
         device_sent_message: Some(Box::new(wa::message::DeviceSentMessage {
-            destination_jid: Some(to.to_string()),
+            destination_jid: Some(wire_to.to_string()),
             message: Some(Box::new(message.clone())),
             phash: None,
         })),
@@ -1442,14 +1485,20 @@ async fn send_message_attrs(
     let mut node = Node::new("message")
         .attr("id", id.clone())
         .attr("type", if msg_type == "text" { "text" } else { "media" })
-        .attr("to", NodeValue::Jid(to.clone()));
+        .attr("to", NodeValue::Jid(wire_to.clone()));
     // whatsmeow: mensagem para LID carrega o PN do destinatário — sem ele
     // o servidor pode rotear como conta inexistente e nada chega
-    if to.server == "lid" {
-        if let Ok(Some(pn)) = client.store().pn_for_lid(&to.user) {
-            if let Ok(pn_jid) = format!("{pn}@s.whatsapp.net").parse::<Jid>() {
-                node = node.attr("peer_recipient_pn", NodeValue::Jid(pn_jid));
-            }
+    if wire_to.server == "lid" {
+        let peer_pn = original_pn_to.or_else(|| {
+            client
+                .store()
+                .pn_for_lid(&wire_to.user)
+                .ok()
+                .flatten()
+                .and_then(|pn| format!("{pn}@s.whatsapp.net").parse::<Jid>().ok())
+        });
+        if let Some(pn_jid) = peer_pn {
+            node = node.attr("peer_recipient_pn", NodeValue::Jid(pn_jid));
         }
     }
     for (k, v) in extra_attrs {
@@ -1588,6 +1637,7 @@ async fn send_message_attrs(
     match tokio::time::timeout(std::time::Duration::from_secs(12), rx).await {
         Ok(Ok(ack)) => {
             if let Some(err) = ack.attr_string("error") {
+                tracing::warn!(id = %id, to = %wire_to, error = %err, "send: servidor rejeitou DM");
                 let _ = client.store().message_set_status(&id, "failed");
                 return Err(ClientError::Internal(format!("servidor rejeitou: {err}")));
             }

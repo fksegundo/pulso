@@ -3915,10 +3915,16 @@ fn main() -> anyhow::Result<()> {
         let weak2 = weak_qr.clone();
         rt_qr.spawn(async move {
             match backend.tg_auth_qr().await {
-                Ok(_url) => {
-                    // o token chega pelo evento QrToken → route_qr_to_ui
+                Ok(url) => {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = weak2.upgrade() {
+                            if !url.is_empty() {
+                                if let Some(img) = qr_image(&url) {
+                                    app.set_add_qr_image(img);
+                                    app.set_add_has_qr(true);
+                                }
+                            }
+                            app.set_add_status(SharedString::from(""));
                             app.set_add_state(SharedString::from("qr"));
                         }
                     });

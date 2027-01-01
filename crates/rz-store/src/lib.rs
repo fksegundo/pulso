@@ -767,6 +767,21 @@ impl Store {
         Ok(out)
     }
 
+    pub fn chat_exists(&self, jid: &str) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM chats WHERE jid = ?1 LIMIT 1",
+                params![jid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn chat_name(&self, jid: &str) -> Result<Option<String>> {
         let conn = self
             .conn

@@ -22,8 +22,8 @@ pub use error::{Result, TlError};
 pub use schema::{ConstructorDef, Param, Schema, TypeExpr};
 pub use value::{Object, Value};
 
-/// Layer do schema embutido.
-pub const API_LAYER: i32 = 237;
+/// Layer do schema embutido (alinhado com `schema/api.tl`).
+pub const API_LAYER: i32 = 239;
 
 /// Construtor TL de `vector`.
 pub const VECTOR_ID: u32 = 0x1cb5_c415;
