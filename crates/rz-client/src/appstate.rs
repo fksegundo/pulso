@@ -6,7 +6,7 @@
 //! bytes do snapshot (a cadeia de integridade global). As mutações em si
 //! são validadas por HMAC — o que pulamos é só a verificação agregada.
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
 use prost::Message as _;
 use rz_binary::Node;
 use rz_proto::whatsapp as wa;
@@ -132,8 +132,9 @@ fn decode_mutation(
 
     let (iv, ciphertext) = content.split_at(16);
     let mut buf = ciphertext.to_vec();
-    let plaintext = Aes256CbcDec::new((&keys.value_encryption).into(), iv.into())
-        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+    let plaintext = Aes256CbcDec::new_from_slices(&keys.value_encryption, iv)
+        .map_err(|_| ClientError::Internal("mutation aes key/iv".into()))?
+        .decrypt_padded::<Pkcs7>(&mut buf)
         .map_err(|_| ClientError::Internal("mutation aes padding".into()))?
         .to_vec();
 

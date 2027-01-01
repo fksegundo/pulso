@@ -4,7 +4,7 @@
 //! iv[0:16], cipher[16:48], mac[48:80], ref[80:112]. O arquivo cifrado traz
 //! um trailer HMAC-SHA256(iv+ciphertext) truncado em 10 bytes.
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes::Aes256;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -326,7 +326,7 @@ async fn try_download(
         return Err(ClientError::Internal("HMAC de mídia inválido".into()));
     }
     let plaintext = cbc::Decryptor::<Aes256>::new((&keys.cipher).into(), (&keys.iv).into())
-        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        .decrypt_padded_vec::<Pkcs7>(ciphertext)
         .map_err(|_| ClientError::Internal("padding de mídia".into()))?;
     if file_sha256.len() == 32 {
         let hash = Sha256::digest(&plaintext);
@@ -360,7 +360,7 @@ pub async fn upload_media(
     let keys = expand_media_keys(&media_key, media_type)?;
 
     let ciphertext = cbc::Encryptor::<Aes256>::new((&keys.cipher).into(), (&keys.iv).into())
-        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        .encrypt_padded_vec::<Pkcs7>(plaintext);
     let mac = media_mac(&keys.mac, &keys.iv, &ciphertext);
     let mut upload_data = ciphertext;
     upload_data.extend_from_slice(&mac[..MEDIA_HMAC_LEN]);
@@ -433,7 +433,7 @@ mod tests {
 
         // lado do upload
         let ciphertext = cbc::Encryptor::<Aes256>::new((&keys.cipher).into(), (&keys.iv).into())
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+            .encrypt_padded_vec::<Pkcs7>(plaintext);
         let mac = media_mac(&keys.mac, &keys.iv, &ciphertext);
         let mut wire = ciphertext.clone();
         wire.extend_from_slice(&mac[..MEDIA_HMAC_LEN]);
@@ -447,7 +447,7 @@ mod tests {
         );
         let mut buf = body.to_vec();
         let decrypted = cbc::Decryptor::<Aes256>::new((&keys.cipher).into(), (&keys.iv).into())
-            .decrypt_padded_mut::<Pkcs7>(&mut buf)
+            .decrypt_padded::<Pkcs7>(&mut buf)
             .expect("padding válido")
             .to_vec();
         assert_eq!(decrypted, plaintext);

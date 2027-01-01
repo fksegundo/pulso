@@ -13,14 +13,13 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 sha2 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
-aes = "0.8"
-cbc = { version = "0.1", features = ["block-padding"] }
-cipher = { version = "0.4", features = ["alloc"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 subtle = "2"
 zeroize = "1"
 prost = "0.14"
 thiserror = "2"
-getrandom = "0.3"
+getrandom = "0.4"
 
 [lints]
 workspace = true

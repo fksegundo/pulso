@@ -9,7 +9,7 @@ rust-version.workspace = true
 [dependencies]
 rz-proto = { path = "../rz-proto" }
 rz-signal = { path = "../rz-signal" }
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 sha2 = "0.10"
 hkdf = "0.12"
 prost = "0.14"
