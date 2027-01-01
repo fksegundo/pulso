@@ -276,6 +276,8 @@ export struct StoryAuthor {
     avatar: image,
     has-avatar: bool,
     count: int,
+    unseen-count: int,
+    seen: bool,
     latest-time: string,
 }
 
@@ -1906,6 +1908,8 @@ export component AppWindow inherits Window {
     in-out property <[StoryEntry]> story-entries: [];
     in-out property <string> selected-story-author: "";
     in-out property <int> story-index: 0;
+    in-out property <int> story-unseen-authors: 0;
+    in-out property <int> story-filter: 0;
     in-out property <int> my-story-count: 0;
     in-out property <string> my-story-time: "";
     in-out property <string> my-story-jid: "";
@@ -2026,6 +2030,9 @@ export component AppWindow inherits Window {
     callback change-my-avatar();
     callback stories-load();
     callback story-select-author(string);
+    callback story-filter-changed(int);
+    callback story-next();
+    callback story-prev();
     callback post-text-status(string);
     callback post-image-status();
     callback unpin-message();
@@ -2355,7 +2362,7 @@ export component AppWindow inherits Window {
                             RailButton {
                                 kind: 1;
                                 active: root.active-tab == 2;
-                                badge: root.story-authors.length;
+                                badge: root.story-unseen-authors;
                                 clicked => {
                                     root.active-tab = 2;
                                     root.stories-load();
@@ -3353,6 +3360,44 @@ export component AppWindow inherits Window {
 
                             Rectangle { height: 1px; background: Theme.border; }
 
+                            // Filtros de Status: Todos / Não vistos / Vistos
+                            Rectangle {
+                                height: 38px;
+                                background: Theme.sidebar;
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    padding-top: 6px;
+                                    padding-bottom: 4px;
+                                    spacing: 6px;
+                                    alignment: start;
+                                    FilterChip {
+                                        label: I18n.filter-all;
+                                        active: root.story-filter == 0;
+                                        clicked => {
+                                            root.story-filter = 0;
+                                            root.story-filter-changed(0);
+                                        }
+                                    }
+                                    FilterChip {
+                                        label: "Não vistos";
+                                        active: root.story-filter == 1;
+                                        clicked => {
+                                            root.story-filter = 1;
+                                            root.story-filter-changed(1);
+                                        }
+                                    }
+                                    FilterChip {
+                                        label: "Vistos";
+                                        active: root.story-filter == 2;
+                                        clicked => {
+                                            root.story-filter = 2;
+                                            root.story-filter-changed(2);
+                                        }
+                                    }
+                                }
+                            }
+
                             if root.story-authors.length == 0: VerticalLayout {
                                 vertical-stretch: 1;
                                 alignment: center;
@@ -3399,14 +3444,14 @@ export component AppWindow inherits Window {
                                                 padding-left: 10px;
                                                 padding-right: 12px;
                                                 spacing: 12px;
-                                                // Anel Dracula roxo/rosa ao redor do avatar (estilo Story)
+                                                // Anel roxo para não vistos, cinza discreto para vistos
                                                 Rectangle {
                                                     width: 48px;
                                                     height: 48px;
                                                     y: 8px;
                                                     border-radius: 24px;
                                                     border-width: 2.5px;
-                                                    border-color: Theme.purple;
+                                                    border-color: author.seen ? Theme.border : Theme.purple;
                                                     Avatar {
                                                         x: 3px;
                                                         y: 3px;
@@ -3421,12 +3466,30 @@ export component AppWindow inherits Window {
                                                     alignment: center;
                                                     spacing: 3px;
                                                     horizontal-stretch: 1;
-                                                    Text {
-                                                        text: author.name;
-                                                        color: Theme.fg;
-                                                        font-size: 14px;
-                                                        font-weight: 600;
-                                                        overflow: elide;
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        Text {
+                                                            text: author.name;
+                                                            color: author.seen ? Theme.fg-secondary : Theme.fg;
+                                                            font-size: 14px;
+                                                            font-weight: author.seen ? 500 : 700;
+                                                            overflow: elide;
+                                                            horizontal-stretch: 1;
+                                                        }
+                                                        if author.unseen-count > 0: Rectangle {
+                                                            min-width: 18px;
+                                                            height: 18px;
+                                                            border-radius: 9px;
+                                                            background: Theme.purple;
+                                                            Text {
+                                                                text: author.unseen-count;
+                                                                color: Theme.rail;
+                                                                font-size: 10px;
+                                                                font-weight: 700;
+                                                                horizontal-alignment: center;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
                                                     }
                                                     Text {
                                                         text: author.count + (author.count == 1 ? " atualização • " : " atualizações • ") + author.latest-time;
@@ -3543,10 +3606,11 @@ export component AppWindow inherits Window {
                                             if !root.story-entries[root.story-index].has-media: VerticalLayout {
                                                 alignment: center;
                                                 padding: 24px;
+                                                spacing: 8px;
                                                 Text {
-                                                    text: root.story-entries[root.story-index].text != "" ? root.story-entries[root.story-index].text : "Status de mídia";
-                                                    color: Theme.fg;
-                                                    font-size: 20px;
+                                                    text: root.story-entries[root.story-index].text != "" ? root.story-entries[root.story-index].text : "Carregando mídia…";
+                                                    color: root.story-entries[root.story-index].text != "" ? Theme.fg : Theme.fg-secondary;
+                                                    font-size: root.story-entries[root.story-index].text != "" ? 20px : 15px;
                                                     font-weight: 600;
                                                     wrap: word-wrap;
                                                     horizontal-alignment: center;
@@ -3579,7 +3643,7 @@ export component AppWindow inherits Window {
                                     sprev := TouchArea {
                                         enabled: root.story-index > 0;
                                         mouse-cursor: pointer;
-                                        clicked => { root.story-index = max(0, root.story-index - 1); }
+                                        clicked => { root.story-prev(); }
                                     }
                                     Text {
                                         text: "← Anterior";
@@ -3600,15 +3664,14 @@ export component AppWindow inherits Window {
                                     width: 112px;
                                     height: 36px;
                                     border-radius: 10px;
-                                    background: root.story-index + 1 < root.story-entries.length ? (snext.has-hover ? Theme.purple-hover : Theme.purple) : Theme.rail;
+                                    background: snext.has-hover ? Theme.purple-hover : Theme.purple;
                                     snext := TouchArea {
-                                        enabled: root.story-index + 1 < root.story-entries.length;
                                         mouse-cursor: pointer;
-                                        clicked => { root.story-index = min(root.story-entries.length - 1, root.story-index + 1); }
+                                        clicked => { root.story-next(); }
                                     }
                                     Text {
                                         text: "Próximo →";
-                                        color: root.story-index + 1 < root.story-entries.length ? Theme.rail : Theme.fg-muted;
+                                        color: Theme.rail;
                                         font-size: 12.5px;
                                         font-weight: 700;
                                         horizontal-alignment: center;

@@ -15,7 +15,7 @@ use rz_client::{send_read_receipt, Client, Event};
 use rz_hub::{AccountBackend, AccountHub};
 use rz_store::Store;
 use settings::AppSettings;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 // código gerado pelo slint — fora do nosso controle e reescrito a cada
 // build; lints de estilo/corretude se aplicam a código escrito à mão
@@ -786,7 +786,87 @@ fn spawn_account_bridges(
     }
 }
 
+/// Carrega variáveis de ambiente de arquivos `.env` conhecidos (diretório de
+/// dados do Pulso e diretório de trabalho) sem sobrescrever variáveis já
+/// definidas no ambiente. Mapeia também os nomes usuais de credenciais do
+/// Telegram (`TELEGRAM_APP_ID` / `TELEGRAM_API_ID` e
+/// `TELEGRAM_APP_API_HASH` / `TELEGRAM_API_HASH`) para `PULSO_TG_API_ID` e
+/// `PULSO_TG_API_HASH`.
+fn load_dotenv_if_present() {
+    let mut candidates = Vec::new();
+    if let Some(dir) = db_path().parent() {
+        candidates.push(dir.join(".env"));
+    }
+    candidates.push(PathBuf::from(".env"));
+
+    let mut pairs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for file in candidates {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let mut val = v.trim().to_string();
+            if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                val = val[1..val.len() - 1].to_string();
+            }
+            if !val.is_empty() {
+                pairs.entry(key.to_string()).or_insert(val);
+            }
+        }
+    }
+
+    for (k, v) in &pairs {
+        if std::env::var(k).is_err() {
+            std::env::set_var(k, v);
+        }
+    }
+
+    if std::env::var("PULSO_TG_API_ID").is_err() {
+        if let Some(v) = pairs
+            .get("PULSO_TG_API_ID")
+            .or_else(|| pairs.get("TELEGRAM_APP_ID"))
+            .or_else(|| pairs.get("TELEGRAM_API_ID"))
+            .cloned()
+            .or_else(|| std::env::var("TELEGRAM_APP_ID").ok())
+            .or_else(|| std::env::var("TELEGRAM_API_ID").ok())
+        {
+            if !v.trim().is_empty() {
+                std::env::set_var("PULSO_TG_API_ID", v.trim());
+            }
+        }
+    }
+    if std::env::var("PULSO_TG_API_HASH").is_err() {
+        if let Some(v) = pairs
+            .get("PULSO_TG_API_HASH")
+            .or_else(|| pairs.get("TELEGRAM_APP_API_HASH"))
+            .or_else(|| pairs.get("TELEGRAM_API_HASH"))
+            .cloned()
+            .or_else(|| std::env::var("TELEGRAM_APP_API_HASH").ok())
+            .or_else(|| std::env::var("TELEGRAM_API_HASH").ok())
+        {
+            if !v.trim().is_empty() {
+                std::env::set_var("PULSO_TG_API_HASH", v.trim());
+            }
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    load_dotenv_if_present();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -2444,8 +2524,10 @@ fn main() -> anyhow::Result<()> {
     let notice_st = notice_tx.clone();
     app.on_stories_load(move || {
         if let Some(app) = weak_stories.upgrade() {
-            reload_stories(&app, &acc_st, None);
-            spawn_missing_story_media(&acc_st, &rt_st, &notice_st);
+            reload_stories(&app, &acc_st, None, false);
+            let cur = app.get_selected_story_author().to_string();
+            let prio = (!cur.is_empty()).then_some(cur);
+            spawn_missing_story_media(&acc_st, &rt_st, &notice_st, prio.as_deref());
         }
     });
 
@@ -2455,8 +2537,106 @@ fn main() -> anyhow::Result<()> {
     let notice_st2 = notice_tx.clone();
     app.on_story_select_author(move |author_jid| {
         if let Some(app) = weak_stories2.upgrade() {
-            reload_stories(&app, &acc_st2, Some(author_jid.as_str()));
-            spawn_missing_story_media(&acc_st2, &rt_st2, &notice_st2);
+            let author = author_jid.to_string();
+            reload_stories(&app, &acc_st2, Some(author.as_str()), false);
+            mark_current_story_seen(&app, &acc_st2);
+            reload_stories(&app, &acc_st2, Some(author.as_str()), true);
+            spawn_missing_story_media(&acc_st2, &rt_st2, &notice_st2, Some(author.as_str()));
+        }
+    });
+
+    let acc_st_flt = Arc::clone(&accounts);
+    let weak_stories_flt = weak.clone();
+    app.on_story_filter_changed(move |_filter| {
+        if let Some(app) = weak_stories_flt.upgrade() {
+            reload_stories(&app, &acc_st_flt, None, false);
+        }
+    });
+
+    let acc_st_next = Arc::clone(&accounts);
+    let weak_stories_next = weak.clone();
+    let rt_st_next = rt_handle.clone();
+    let notice_st_next = notice_tx.clone();
+    app.on_story_next(move || {
+        if let Some(app) = weak_stories_next.upgrade() {
+            let entries = app.get_story_entries();
+            let idx = app.get_story_index();
+            let len = entries.row_count() as i32;
+            if idx + 1 < len {
+                app.set_story_index(idx + 1);
+                mark_current_story_seen(&app, &acc_st_next);
+                let cur = app.get_selected_story_author().to_string();
+                let sel = (!cur.is_empty()).then_some(cur);
+                reload_stories(&app, &acc_st_next, sel.as_deref(), true);
+                return;
+            }
+            // fim dos status deste contato — avança automaticamente para o próximo
+            let authors = app.get_story_authors();
+            let cur_author = app.get_selected_story_author().to_string();
+            let mut next_author: Option<String> = None;
+            let count = authors.row_count();
+            for i in 0..count {
+                if let Some(a) = authors.row_data(i) {
+                    if a.jid.as_str() == cur_author.as_str() {
+                        if let Some(nxt) = authors.row_data(i + 1) {
+                            next_author = Some(nxt.jid.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+            if next_author.is_none() && cur_author == app.get_my_story_jid().as_str() {
+                if let Some(first) = authors.row_data(0) {
+                    next_author = Some(first.jid.to_string());
+                }
+            }
+            if let Some(next_jid) = next_author {
+                reload_stories(&app, &acc_st_next, Some(next_jid.as_str()), false);
+                mark_current_story_seen(&app, &acc_st_next);
+                reload_stories(&app, &acc_st_next, Some(next_jid.as_str()), true);
+                spawn_missing_story_media(
+                    &acc_st_next,
+                    &rt_st_next,
+                    &notice_st_next,
+                    Some(next_jid.as_str()),
+                );
+            }
+        }
+    });
+
+    let acc_st_prev = Arc::clone(&accounts);
+    let weak_stories_prev = weak.clone();
+    let rt_st_prev = rt_handle.clone();
+    let notice_st_prev = notice_tx.clone();
+    app.on_story_prev(move || {
+        if let Some(app) = weak_stories_prev.upgrade() {
+            let idx = app.get_story_index();
+            if idx > 0 {
+                app.set_story_index(idx - 1);
+                return;
+            }
+            let authors = app.get_story_authors();
+            let cur_author = app.get_selected_story_author().to_string();
+            let count = authors.row_count();
+            for i in 1..count {
+                if let Some(a) = authors.row_data(i) {
+                    if a.jid.as_str() == cur_author.as_str() {
+                        if let Some(prev) = authors.row_data(i - 1) {
+                            let prev_jid = prev.jid.to_string();
+                            reload_stories(&app, &acc_st_prev, Some(prev_jid.as_str()), false);
+                            mark_current_story_seen(&app, &acc_st_prev);
+                            reload_stories(&app, &acc_st_prev, Some(prev_jid.as_str()), true);
+                            spawn_missing_story_media(
+                                &acc_st_prev,
+                                &rt_st_prev,
+                                &notice_st_prev,
+                                Some(prev_jid.as_str()),
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
         }
     });
 
@@ -4102,7 +4282,7 @@ fn main() -> anyhow::Result<()> {
                     app.set_group_feedback(SharedString::from("Nome do grupo atualizado!"));
                     dirty_chats = true;
                 } else if note == "reload-stories" {
-                    reload_stories(&app, &acc_timer, None);
+                    reload_stories(&app, &acc_timer, None, true);
                 } else if note == "update-found" {
                     app.set_update_busy(false);
                     let rel_cloned = pr_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -4427,7 +4607,7 @@ fn main() -> anyhow::Result<()> {
     if let Some((cl, st)) = default_wa(&accounts) {
         load_my_profile(&app, &cl, &st);
     }
-    reload_stories(&app, &accounts, None);
+    reload_stories(&app, &accounts, None, false);
     let reopen_last = settings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4590,6 +4770,75 @@ fn load_cached_avatar_path(path: &str) -> Option<slint::Image> {
     })
 }
 
+fn is_webp_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("webp"))
+}
+
+/// Converte um sticker `.webp` já salvo em disco para `.png` irmão, pois o
+/// renderer do Slint não decodifica `WebP` (estático ou animado).
+fn ensure_webp_sticker_png(webp_path: &str) -> Option<String> {
+    let p = std::path::Path::new(webp_path);
+    if !p.exists() {
+        return None;
+    }
+    let png = p.with_extension("png");
+    if png.exists() {
+        return Some(png.to_string_lossy().into_owned());
+    }
+    let ok_ff = std::process::Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "quiet", "-i"])
+        .arg(p)
+        .args(["-frames:v", "1"])
+        .arg(&png)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok_ff && png.exists() {
+        return Some(png.to_string_lossy().into_owned());
+    }
+    let ok_py = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sys; from PIL import Image; Image.open(sys.argv[1]).convert('RGBA').save(sys.argv[2])",
+        ])
+        .arg(p)
+        .arg(&png)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok_py && png.exists() {
+        return Some(png.to_string_lossy().into_owned());
+    }
+    None
+}
+
+/// Gera thumbnail `.thumb.jpg` para um vídeo já baixado em disco caso ainda não
+/// exista.
+fn ensure_video_thumb(video_path: &str, thumb_path: &std::path::Path) -> bool {
+    if thumb_path.exists() {
+        return true;
+    }
+    if !std::path::Path::new(video_path).exists() {
+        return false;
+    }
+    std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "quiet",
+            "-i",
+            video_path,
+            "-vframes",
+            "1",
+            "-q:v",
+            "4",
+        ])
+        .arg(thumb_path)
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && thumb_path.exists()
+}
+
 /// Baixa sob demanda mídias ausentes em disco (vindas do `HistorySync` ou
 /// `status_v3_messages`) para as mensagens informadas, deduplicando por `msg_id`.
 async fn download_missing_wa_media(
@@ -4604,8 +4853,9 @@ async fn download_missing_wa_media(
 
     let mut downloaded_any = false;
     let mut count = 0usize;
+    let media_dir = client.media_dir().to_path_buf();
     for m in msgs {
-        if count >= 20 {
+        if count >= 25 {
             break;
         }
         if !matches!(
@@ -4614,10 +4864,35 @@ async fn download_missing_wa_media(
         ) {
             continue;
         }
-        if m.media_path
+        if let Some(existing) = m
+            .media_path
             .as_deref()
-            .is_some_and(|p| !p.is_empty() && std::path::Path::new(p).exists())
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
         {
+            // repara stickers .webp antigos e vídeos sem thumbnail já em disco
+            if m.kind == "sticker" && is_webp_path(existing) {
+                let existing_owned = existing.to_string();
+                if let Ok(Some(png)) =
+                    tokio::task::spawn_blocking(move || ensure_webp_sticker_png(&existing_owned))
+                        .await
+                {
+                    let _ = store.message_set_media_path_in_chat(&m.chat_jid, &m.msg_id, &png);
+                    downloaded_any = true;
+                }
+            } else if m.kind == "video" {
+                let thumb = media_dir.join(format!("{}.thumb.jpg", m.msg_id));
+                if !thumb.exists() {
+                    let existing_owned = existing.to_string();
+                    if tokio::task::spawn_blocking(move || {
+                        ensure_video_thumb(&existing_owned, &thumb)
+                    })
+                    .await
+                    .unwrap_or(false)
+                    {
+                        downloaded_any = true;
+                    }
+                }
+            }
             continue;
         }
         let Some(raw) = m.raw.as_deref() else {
@@ -4654,6 +4929,7 @@ fn spawn_missing_story_media(
     accounts: &Accounts,
     rt: &tokio::runtime::Handle,
     notice: &std_mpsc::Sender<String>,
+    priority_author: Option<&str>,
 ) {
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4666,14 +4942,24 @@ fn spawn_missing_story_media(
         else {
             continue;
         };
-        let active_stories: Vec<rz_store::StoredMessage> = store
-            .messages_for_chat("status@broadcast", 100, None)
+        let mut active_stories: Vec<rz_store::StoredMessage> = store
+            .messages_for_chat("status@broadcast", 200, None)
             .unwrap_or_default()
             .into_iter()
             .filter(|m| is_story_active(m.ts, &m.kind, now_ts))
             .collect();
         if active_stories.is_empty() {
             continue;
+        }
+        // prioriza os status do autor selecionado antes dos demais contatos
+        if let Some(prio) = priority_author {
+            active_stories.sort_by_key(|m| {
+                let canonical = match m.sender.split_once('@') {
+                    Some((u, s)) => format!("{}@{}", u.split(':').next().unwrap_or(u), s),
+                    None => m.sender.clone(),
+                };
+                i32::from(canonical != prio)
+            });
         }
         let notice2 = notice.clone();
         rt.spawn(async move {
@@ -5017,13 +5303,53 @@ fn is_story_active(ts: i64, kind: &str, now_ts: i64) -> bool {
     now_ts.saturating_sub(ts) < STORY_TTL_SECS
 }
 
+fn is_story_seen(store: &Store, msg_id: &str) -> bool {
+    store
+        .kv_get(&format!("story_seen:{msg_id}"))
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn mark_story_seen(accounts: &Accounts, msg_id: &str) {
+    if msg_id.is_empty() {
+        return;
+    }
+    let key = format!("story_seen:{msg_id}");
+    for entry in accounts.entries() {
+        if entry.platform == rz_hub::Platform::WhatsApp {
+            if let Some(store) = accounts.store(&entry.id) {
+                let _ = store.kv_set(&key, b"1");
+            }
+        }
+    }
+}
+
+fn mark_current_story_seen(app: &AppWindow, accounts: &Accounts) {
+    let idx = app.get_story_index();
+    if idx < 0 {
+        return;
+    }
+    let entries = app.get_story_entries();
+    if let Some(entry) = entries.row_data(idx as usize) {
+        mark_story_seen(accounts, entry.msg_id.as_str());
+    }
+}
+
 /// carrega Status / Stories recebidos (`status@broadcast`) agregando todas as
 /// contas `WhatsApp` (ou só a conta selecionada na aba ativa)
-fn reload_stories(app: &AppWindow, accounts: &Accounts, selected_author: Option<&str>) {
+fn reload_stories(
+    app: &AppWindow,
+    accounts: &Accounts,
+    selected_author: Option<&str>,
+    preserve_index: bool,
+) {
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let active_acc = app.get_active_account().to_string();
+    let story_filter = app.get_story_filter();
+    let prev_index = app.get_story_index();
     let own_jid = default_wa(accounts)
         .and_then(|(cl, _)| cl.device().jid)
         .map_or_else(
@@ -5095,7 +5421,8 @@ fn reload_stories(app: &AppWindow, accounts: &Accounts, selected_author: Option<
     app.set_my_story_count(my_count);
     app.set_my_story_time(SharedString::from(my_time));
 
-    let mut authors_vec: Vec<(i64, StoryAuthor)> = grouped
+    let mut total_unseen_authors: i32 = 0;
+    let mut authors_vec: Vec<(bool, i64, StoryAuthor)> = grouped
         .iter()
         .filter(|(jid, _)| *jid != &own_jid)
         .map(|(jid, list)| {
@@ -5103,7 +5430,16 @@ fn reload_stories(app: &AppWindow, accounts: &Accounts, selected_author: Option<
             let name = st.map_or_else(|| jid.clone(), |s| chat_display_name(s, jid));
             let ts = latest_ts.get(jid).copied().unwrap_or(0);
             let (avatar, has_avatar) = st.map(|s| avatar_image(s, jid)).unwrap_or_default();
+            let unseen_count = list
+                .iter()
+                .filter(|(m, s, _)| !is_story_seen(s, &m.msg_id))
+                .count() as i32;
+            let seen = unseen_count == 0;
+            if !seen {
+                total_unseen_authors += 1;
+            }
             (
+                seen,
                 ts,
                 StoryAuthor {
                     jid: SharedString::from(jid.as_str()),
@@ -5113,13 +5449,26 @@ fn reload_stories(app: &AppWindow, accounts: &Accounts, selected_author: Option<
                     avatar,
                     has_avatar,
                     count: list.len() as i32,
+                    unseen_count,
+                    seen,
                     latest_time: SharedString::from(fmt_chat_ts(ts)),
                 },
             )
         })
         .collect();
-    authors_vec.sort_by_key(|(ts, _)| -*ts);
-    let authors: Vec<StoryAuthor> = authors_vec.into_iter().map(|(_, a)| a).collect();
+    app.set_story_unseen_authors(total_unseen_authors);
+
+    // não vistos primeiro, depois mais recentes
+    authors_vec.sort_by_key(|(seen, ts, _)| (*seen, -*ts));
+    let authors: Vec<StoryAuthor> = authors_vec
+        .into_iter()
+        .filter(|(seen, _, _)| match story_filter {
+            1 => !*seen,
+            2 => *seen,
+            _ => true,
+        })
+        .map(|(_, _, a)| a)
+        .collect();
 
     let chosen = selected_author
         .map(std::string::ToString::to_string)
@@ -5172,9 +5521,14 @@ fn reload_stories(app: &AppWindow, accounts: &Accounts, selected_author: Option<
         }
     }
 
+    let next_idx = if preserve_index && !entries.is_empty() {
+        prev_index.clamp(0, (entries.len() as i32).saturating_sub(1))
+    } else {
+        0
+    };
     app.set_story_authors(ModelRc::new(VecModel::from(authors)));
     app.set_selected_story_author(SharedString::from(chosen));
-    app.set_story_index(0);
+    app.set_story_index(next_idx);
     app.set_story_entries(ModelRc::new(VecModel::from(entries)));
 }
 
@@ -5445,7 +5799,20 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             } else {
                 None
             }
-        } else if m.kind == "image" || m.kind == "sticker" {
+        } else if m.kind == "sticker" {
+            match m.media_path.as_deref() {
+                Some(p) if is_webp_path(p) => {
+                    let png = std::path::Path::new(p).with_extension("png");
+                    if png.exists() {
+                        Some(png.to_string_lossy().into_owned())
+                    } else {
+                        Some(p.to_string())
+                    }
+                }
+                Some(p) => Some(p.to_string()),
+                None => None,
+            }
+        } else if m.kind == "image" {
             m.media_path.clone()
         } else {
             None
@@ -5455,6 +5822,21 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             .and_then(|p| slint::Image::load_from_path(std::path::Path::new(p)).ok())
             .map(|img| (img, true))
             .unwrap_or_default();
+        let display_kind_label = if !has_media
+            && m.raw.is_some()
+            && (m.media_path.is_none()
+                || (m.kind == "sticker" && m.media_path.as_deref().is_some_and(is_webp_path)))
+        {
+            match m.kind.as_str() {
+                "sticker" => "Carregando figurinha…".to_string(),
+                "image" => "Carregando imagem…".to_string(),
+                "video" => "Carregando vídeo…".to_string(),
+                "audio" | "ptt" => "Carregando áudio…".to_string(),
+                _ => kind_label(&m.kind).into_owned(),
+            }
+        } else {
+            kind_label(&m.kind).into_owned()
+        };
         let (audio_duration, waveform_vec) =
             if (m.kind == "audio" || m.kind == "ptt") && m.media_path.is_some() {
                 let p = m.media_path.as_deref().unwrap_or("");
@@ -5491,7 +5873,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             timestamp: SharedString::from(fmt_time(m.ts)),
             from_me: m.from_me,
             kind: SharedString::from(&*m.kind),
-            kind_label: SharedString::from(kind_label(&m.kind).as_ref()),
+            kind_label: SharedString::from(display_kind_label),
             status: SharedString::from(&*m.status),
             media,
             has_media,

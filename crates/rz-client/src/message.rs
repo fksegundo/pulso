@@ -2575,8 +2575,22 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
         let path2 = path.clone();
         let png2 = png.clone();
         let converted = tokio::task::spawn_blocking(move || {
-            std::process::Command::new("ffmpeg")
+            let ok_ff = std::process::Command::new("ffmpeg")
                 .args(["-y", "-loglevel", "quiet", "-i"])
+                .arg(&path2)
+                .args(["-frames:v", "1"])
+                .arg(&png2)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if ok_ff && png2.exists() {
+                return true;
+            }
+            // fallback para stickers WebP animados (ffmpeg falha em ANMF)
+            std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import sys; from PIL import Image; Image.open(sys.argv[1]).convert('RGBA').save(sys.argv[2])",
+                ])
                 .arg(&path2)
                 .arg(&png2)
                 .output()
@@ -2587,6 +2601,29 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
         if converted && png.exists() {
             restrict_media_file(&png);
             return Ok(png.to_string_lossy().into_owned());
+        }
+    }
+    // vídeos baixados sob demanda também precisam de thumbnail para aparecerem
+    // no chat e nos Status
+    if matches!(ext, "mp4" | "mov" | "mkv" | "webm") {
+        let thumb = dir.join(format!("{safe_id}.thumb.jpg"));
+        if !thumb.exists() {
+            let path2 = path.clone();
+            let thumb2 = thumb.clone();
+            let ok = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("ffmpeg")
+                    .args(["-y", "-loglevel", "quiet", "-i"])
+                    .arg(&path2)
+                    .args(["-vframes", "1", "-q:v", "4"])
+                    .arg(&thumb2)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
+            .await
+            .unwrap_or(false);
+            if ok && thumb.exists() {
+                restrict_media_file(&thumb);
+            }
         }
     }
     Ok(path.to_string_lossy().into_owned())
