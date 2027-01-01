@@ -263,8 +263,40 @@ impl AccountHub {
                 }
             }
         }
-        out.sort_by_key(|c| std::cmp::Reverse(c.last_ts));
+        out.sort_by_key(|c| (!c.pinned, std::cmp::Reverse(c.last_ts)));
         out
+    }
+
+    /// Fixa ou desafixa uma conversa na conta informada (local + sync remoto
+    /// quando suportado pela plataforma).
+    pub async fn set_chat_pinned(
+        &self,
+        account: Option<&str>,
+        chat: &str,
+        pinned: bool,
+    ) -> Result<()> {
+        let backend = self.backend(account)?;
+        backend.store().chat_set_pinned(chat, pinned)?;
+        if let AccountBackend::Telegram(tg) = backend {
+            let _ = tg.set_chat_pinned(chat, pinned).await;
+        }
+        Ok(())
+    }
+
+    /// Silencia ou reativa notificações de uma conversa (`mute_until` Unix ts;
+    /// `0` reativa, `i64::MAX` silencia indefinidamente).
+    pub async fn set_chat_mute(
+        &self,
+        account: Option<&str>,
+        chat: &str,
+        mute_until: i64,
+    ) -> Result<()> {
+        let backend = self.backend(account)?;
+        backend.store().chat_set_mute(chat, mute_until)?;
+        if let AccountBackend::Telegram(tg) = backend {
+            let _ = tg.set_chat_mute(chat, mute_until).await;
+        }
+        Ok(())
     }
 
     /// Mensagens de uma conversa identificada por (conta, chat).

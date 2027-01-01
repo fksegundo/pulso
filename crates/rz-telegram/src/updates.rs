@@ -158,6 +158,55 @@ fn process_update(client: &TgClient, update: &Object) {
             client.shared().qr_notify.notify_waiters();
             client.emit(TgEvent::ChatInvalidated);
         }
+        "updateDialogPinned" => {
+            if let Some(dp) = update.get_object("peer") {
+                if let Some(peer) = dp.get_object("peer") {
+                    let key = peer_key_of(peer);
+                    if !key.is_empty() {
+                        let _ = client
+                            .store()
+                            .chat_set_pinned(&key, update.bool_field("pinned"));
+                        client.emit(TgEvent::ChatInvalidated);
+                    }
+                }
+            }
+        }
+        "updateNotifySettings" => {
+            if let Some(np) = update.get_object("peer") {
+                if let Some(peer) = np.get_object("peer") {
+                    let key = peer_key_of(peer);
+                    if !key.is_empty() {
+                        let mute_until = update
+                            .get_object("notify_settings")
+                            .and_then(|ns| ns.get_i64("mute_until"))
+                            .unwrap_or(0);
+                        let _ = client.store().chat_set_mute(&key, mute_until);
+                        client.emit(TgEvent::ChatInvalidated);
+                    }
+                }
+            }
+        }
+        "updateTranscribedAudio" => {
+            if let (Some(peer), Some(msg_id), Some(text)) = (
+                update.get_object("peer"),
+                update.get_i32("msg_id"),
+                update.get_str("text"),
+            ) {
+                let chat = peer_key_of(peer);
+                if !chat.is_empty() && !text.trim().is_empty() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let _ = client.store().save_transcription(
+                        &chat,
+                        &msg_id.to_string(),
+                        text.trim(),
+                        now,
+                    );
+                    client.emit(TgEvent::ChatInvalidated);
+                }
+            }
+        }
         _ => {
             tracing::trace!(name = %update.name, "update ignorado");
         }
@@ -267,6 +316,7 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
     if let Some(media) = media_obj {
         crate::media::capture_media_meta(client, &event.chat, event.msg_id, media);
     }
+    capture_tg_mentions(client, &event.chat, event.msg_id, msg);
     if edited {
         if let Some(text) = &event.text {
             let _ = client.store().message_edit_body_in_chat(
@@ -303,11 +353,17 @@ fn classify_tg_media(media: Option<&Object>) -> &'static str {
         "messageMediaEmpty" | "messageMediaWebPage" => "text",
         "messageMediaPhoto" => "image",
         "messageMediaDocument" => {
-            let mime = m
-                .get_object("document")
-                .and_then(|d| d.get_str("mime_type"))
-                .unwrap_or("");
-            if mime == "image/webp" || mime == "application/x-tgsticker" {
+            let doc = m.get_object("document");
+            let is_sticker_attr =
+                doc.and_then(|d| d.get_vector("attributes"))
+                    .is_some_and(|attrs| {
+                        attrs.iter().any(|a| {
+                            a.as_object()
+                                .is_some_and(|o| o.name == "documentAttributeSticker")
+                        })
+                    });
+            let mime = doc.and_then(|d| d.get_str("mime_type")).unwrap_or("");
+            if is_sticker_attr || mime == "image/webp" || mime == "application/x-tgsticker" {
                 "sticker"
             } else if mime.starts_with("image/") {
                 "image"
@@ -320,6 +376,35 @@ fn classify_tg_media(media: Option<&Object>) -> &'static str {
             }
         }
         _ => "media",
+    }
+}
+
+/// Persiste menções `messageEntityMentionName` (menções por `user_id` sem `@username`)
+/// em `kv` para a UI resolver e exibir links clicáveis para o perfil.
+fn capture_tg_mentions(client: &TgClient, chat: &str, msg_id: i32, msg: &Object) {
+    let Some(entities) = msg.get_vector("entities") else {
+        return;
+    };
+    let mut pairs: Vec<(i32, i32, String)> = Vec::new();
+    for e in entities {
+        let Some(obj) = e.as_object() else {
+            continue;
+        };
+        if obj.name == "messageEntityMentionName" {
+            if let (Some(offset), Some(length), Some(uid)) = (
+                obj.get_i32("offset"),
+                obj.get_i32("length"),
+                obj.get_i64("user_id"),
+            ) {
+                pairs.push((offset, length, tg_peer_key("user", uid)));
+            }
+        }
+    }
+    if !pairs.is_empty() {
+        if let Ok(bytes) = serde_json::to_vec(&pairs) {
+            let key = format!("tg:mentions:{chat}:{msg_id}");
+            let _ = client.store().kv_set(&key, &bytes);
+        }
     }
 }
 

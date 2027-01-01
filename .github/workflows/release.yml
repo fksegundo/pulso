@@ -1,4 +1,4 @@
-name: Release Linux AppImage & Binary
+name: Release Linux & Windows
 
 on:
   push:
@@ -129,3 +129,77 @@ jobs:
             dist/Pulso-*-x86_64.AppImage
             dist/pulso-*-linux-x86_64.tar.gz
             dist/SHA256SUMS.txt
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event.inputs.tag }}" -ne "") {
+            $tag = "${{ github.event.inputs.tag }}"
+          } elseif ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref }}".Substring(10)
+          } else {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $tag = "v$ver"
+          }
+          $version = $tag.TrimStart("v")
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build release binaries
+        run: cargo build --release -p rz-app -p pulso-cli
+
+      - name: Package portable zip and NSIS installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\win | Out-Null
+          Copy-Item target\release\rz-app.exe dist\win\pulso.exe
+          Copy-Item target\release\pulso-cli.exe dist\win\pulso-cli.exe
+          Compress-Archive -Path dist\win\pulso.exe, dist\win\pulso-cli.exe -DestinationPath "dist\pulso-${{ steps.meta.outputs.version }}-windows-x86_64.zip" -Force
+          makensis /DVERSION=${{ steps.meta.outputs.version }} packaging\windows\pulso.nsi
+
+      - name: Generate Windows SHA256 checksums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem dist\Pulso-*-x86_64-setup.exe, dist\pulso-*-windows-x86_64.zip
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path dist\SHA256SUMS-windows.txt -Encoding ASCII
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pulso-windows-x86_64
+          path: |
+            dist/Pulso-*-x86_64-setup.exe
+            dist/pulso-*-windows-x86_64.zip
+            dist/SHA256SUMS-windows.txt
+
+      - name: Attach Windows artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          files: |
+            dist/Pulso-*-x86_64-setup.exe
+            dist/pulso-*-windows-x86_64.zip
+            dist/SHA256SUMS-windows.txt

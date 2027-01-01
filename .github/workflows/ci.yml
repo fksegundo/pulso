@@ -39,3 +39,18 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace
+
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test workspace on Windows (warnings as errors)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace

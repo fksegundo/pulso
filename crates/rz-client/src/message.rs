@@ -448,6 +448,7 @@ async fn handle_plaintext(
     // persiste antes de emitir — a UI confia no banco, não na memória
     let raw_bytes = msg.encode_to_vec();
     let media = extract_media_info(&msg);
+    let sticker_audio = extract_sticker_audio_info(&msg);
     let (quoted_id, quoted_body) = extract_quote(&msg);
     let stored = rz_store::StoredMessage {
         chat_jid: real_chat.clone(),
@@ -493,6 +494,11 @@ async fn handle_plaintext(
             let msg_id = meta.id.clone();
             let chat = real_chat.clone();
             tokio::spawn(async move {
+                if let Some(sa) = sticker_audio {
+                    if let Err(e) = download_sticker_audio(&client2, &sa, &msg_id).await {
+                        tracing::debug!("download de áudio do sticker falhou para {msg_id}: {e}");
+                    }
+                }
                 match download_message_media(&client2, &info, &msg_id).await {
                     Ok(path) => {
                         let _ = client2.store().message_set_media_path(&msg_id, &path);
@@ -2576,9 +2582,139 @@ pub(crate) fn extract_media_info(msg: &wa::Message) -> Option<MediaInfo> {
         .or_else(|| media_from!(msg, sticker_message, MT::Image))
 }
 
+pub(crate) fn extract_sticker_audio_info(msg: &wa::Message) -> Option<MediaInfo> {
+    use crate::media::MediaType as MT;
+    let msg = unwrap_message(msg);
+    let msg = msg
+        .device_sent_message
+        .as_ref()
+        .and_then(|dsm| dsm.message.as_deref())
+        .unwrap_or(msg);
+    let sticker = msg.sticker_message.as_ref()?;
+    let wa::message::sticker_message::Audio::AudioMessage(audio) = sticker.audio.as_ref()?;
+    Some(MediaInfo {
+        direct_path: audio.direct_path.clone()?,
+        media_key: audio.media_key.clone().unwrap_or_default(),
+        file_enc_sha256: audio.file_enc_sha256.clone().unwrap_or_default(),
+        file_sha256: audio.file_sha256.clone().unwrap_or_default(),
+        mimetype: audio
+            .mimetype
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "audio/ogg".into()),
+        media_type: MT::Audio,
+    })
+}
+
+/// Extrai os JIDs mencionados (`context_info.mentioned_jid`) do protobuf cru de
+/// uma mensagem `WhatsApp`, se houver.
+pub fn extract_mentioned_jids(raw: &[u8]) -> Vec<String> {
+    let Ok(msg) = wa::Message::decode(raw) else {
+        return Vec::new();
+    };
+    let msg = unwrap_message(&msg);
+    let msg = msg
+        .device_sent_message
+        .as_ref()
+        .and_then(|dsm| dsm.message.as_deref())
+        .unwrap_or(msg);
+    let ci = msg
+        .extended_text_message
+        .as_ref()
+        .and_then(|m| m.context_info.as_ref())
+        .or_else(|| {
+            msg.image_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.video_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.document_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.audio_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        })
+        .or_else(|| {
+            msg.sticker_message
+                .as_ref()
+                .and_then(|m| m.context_info.as_ref())
+        });
+    ci.map(|c| c.mentioned_jid.clone()).unwrap_or_default()
+}
+
+/// Baixa a faixa de áudio embutida em um `StickerMessage`, se presente,
+/// salvando em `<media_dir>/<safe_id>.sticker-audio.<ext>`.
+pub async fn download_sticker_audio_if_present(
+    client: &Client,
+    raw: &[u8],
+    msg_id: &str,
+) -> Result<Option<String>> {
+    let msg = wa::Message::decode(raw).map_err(|_| ClientError::ProtoDecode)?;
+    let Some(info) = extract_sticker_audio_info(&msg) else {
+        return Ok(None);
+    };
+    download_sticker_audio(client, &info, msg_id)
+        .await
+        .map(Some)
+}
+
+async fn download_sticker_audio(client: &Client, info: &MediaInfo, msg_id: &str) -> Result<String> {
+    let ext = safe_media_extension(&info.mimetype);
+    let safe_id = sanitize_filename_stem(msg_id);
+    let dir = client.media_dir().to_path_buf();
+    let _ = ensure_private_media_dir(&dir);
+    let path = dir.join(format!("{safe_id}.sticker-audio.{ext}"));
+    if path.exists() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let mut last_err = None;
+    let mut data = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2 * attempt)).await;
+        }
+        match crate::media::download_media(
+            client,
+            &info.direct_path,
+            info.media_type,
+            &info.media_key,
+            &info.file_enc_sha256,
+            &info.file_sha256,
+        )
+        .await
+        {
+            Ok(d) => {
+                data = Some(d);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let Some(data) = data else {
+        return Err(last_err.unwrap_or(ClientError::Internal(
+            "download de áudio do sticker falhou".into(),
+        )));
+    };
+    std::fs::write(&path, data)
+        .map_err(|e| ClientError::Internal(format!("grava áudio do sticker: {e}")))?;
+    restrict_media_file(&path);
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Teste/diagnóstico: baixa a mídia de uma mensagem crua protobuf.
 pub async fn debug_download_media(client: &Client, raw: &[u8], msg_id: &str) -> Result<String> {
     let msg = wa::Message::decode(raw).map_err(|_| ClientError::ProtoDecode)?;
+    if let Some(sa) = extract_sticker_audio_info(&msg) {
+        let _ = download_sticker_audio(client, &sa, msg_id).await;
+    }
     let info = extract_media_info(&msg)
         .ok_or_else(|| ClientError::Internal("mensagem sem mídia".into()))?;
     download_message_media(client, &info, msg_id).await
