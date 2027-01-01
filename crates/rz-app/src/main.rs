@@ -253,10 +253,20 @@ fn load_chats(store: &Store, filter: &str, chat_filter: i32) -> (Vec<UiChat>, i3
             if chat_filter == 2 && !jid.ends_with("@g.us") {
                 continue;
             }
+            let display = name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| chat_display_name(store, &jid));
             if !needle.is_empty() {
-                let hay_name = name.as_deref().unwrap_or("").to_lowercase();
+                let hay_name = display.to_lowercase();
                 let hay_num = jid.split('@').next().unwrap_or(&jid).to_lowercase();
-                if !hay_name.contains(&needle) && !hay_num.contains(&needle) {
+                let hay_phone = resolve_phone_display(store, &jid).to_lowercase();
+                let hay_phone_digits: String =
+                    hay_phone.chars().filter(|c| c.is_ascii_digit()).collect();
+                if !hay_name.contains(&needle)
+                    && !hay_num.contains(&needle)
+                    && !hay_phone.contains(&needle)
+                    && !hay_phone_digits.contains(&needle)
+                {
                     continue;
                 }
             }
@@ -272,7 +282,6 @@ fn load_chats(store: &Store, filter: &str, chat_filter: i32) -> (Vec<UiChat>, i3
                 ),
                 None => (String::new(), false, String::new()),
             };
-            let display = name.unwrap_or_else(|| jid.split('@').next().unwrap_or(&jid).to_string());
             out.push(UiChat {
                 jid,
                 name: display,
@@ -2134,6 +2143,179 @@ fn main() -> anyhow::Result<()> {
         });
     });
 
+    // colar imagem da área de transferência (Ctrl+V) com prévia e legenda opcional
+    let pending_paste: Arc<std::sync::Mutex<Option<media_io::PastedImage>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let paste_gen: Arc<std::sync::atomic::AtomicU64> =
+        Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let cc_paste = Arc::clone(&current_chat);
+    let pp_open = Arc::clone(&pending_paste);
+    let pg_open = Arc::clone(&paste_gen);
+    let weak_paste = weak.clone();
+    let notice_paste = notice_tx.clone();
+    app.on_paste_clipboard_image(move || {
+        let jid = cc_paste.lock().map(|g| g.clone()).unwrap_or_default();
+        if jid.is_empty() {
+            return false;
+        }
+        let Some(source) = media_io::detect_clipboard_image_source() else {
+            return false;
+        };
+        let gen = pg_open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = pp_open.lock() {
+            if let Some(old) = guard.take() {
+                let _ = std::fs::remove_file(old.path);
+            }
+        }
+        if let Some(app) = weak_paste.upgrade() {
+            app.set_paste_caption(SharedString::new());
+            app.set_paste_has_image(false);
+            app.set_paste_preview_loading(true);
+            app.set_paste_preview_open(true);
+            app.set_focus_paste_caption_seq(app.get_focus_paste_caption_seq() + 1);
+        }
+        let pp = Arc::clone(&pp_open);
+        let pg = Arc::clone(&pg_open);
+        let weak_ui = weak_paste.clone();
+        let notice = notice_paste.clone();
+        std::thread::spawn(move || {
+            let res = media_io::read_clipboard_image(source);
+            if pg.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                if let Ok(pasted) = res {
+                    let _ = std::fs::remove_file(pasted.path);
+                }
+                return;
+            }
+            match res {
+                Ok(pasted) => {
+                    let path_for_ui = pasted.path.clone();
+                    if let Ok(mut guard) = pp.lock() {
+                        if let Some(old) = guard.replace(pasted) {
+                            let _ = std::fs::remove_file(old.path);
+                        }
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if pg.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        if let Some(app) = weak_ui.upgrade() {
+                            app.set_paste_preview_loading(false);
+                            match slint::Image::load_from_path(&path_for_ui) {
+                                Ok(img) => {
+                                    app.set_paste_preview_image(img);
+                                    app.set_paste_has_image(true);
+                                    app.set_focus_paste_caption_seq(
+                                        app.get_focus_paste_caption_seq() + 1,
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "falha ao carregar prévia da imagem colada: {e}"
+                                    );
+                                    app.set_paste_preview_open(false);
+                                    let _ =
+                                        notice.send(format!("erro ao abrir imagem colada: {e}"));
+                                }
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("falha ao colar imagem: {e}");
+                    let err_msg = format!("colar imagem: {e}");
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if pg.load(std::sync::atomic::Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        if let Some(app) = weak_ui.upgrade() {
+                            app.set_paste_preview_loading(false);
+                            app.set_paste_preview_open(false);
+                            app.set_focus_composer_seq(app.get_focus_composer_seq() + 1);
+                        }
+                        let _ = notice.send(err_msg);
+                    });
+                }
+            }
+        });
+        true
+    });
+
+    let pp_cancel = Arc::clone(&pending_paste);
+    let pg_cancel = Arc::clone(&paste_gen);
+    let weak_pc = weak.clone();
+    app.on_paste_image_cancel(move || {
+        pg_cancel.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = pp_cancel.lock() {
+            if let Some(old) = guard.take() {
+                let _ = std::fs::remove_file(old.path);
+            }
+        }
+        if let Some(app) = weak_pc.upgrade() {
+            app.set_paste_preview_open(false);
+            app.set_paste_preview_loading(false);
+            app.set_paste_has_image(false);
+            app.set_paste_caption(SharedString::new());
+            app.set_focus_composer_seq(app.get_focus_composer_seq() + 1);
+        }
+    });
+
+    let pp_send = Arc::clone(&pending_paste);
+    let pg_send = Arc::clone(&paste_gen);
+    let weak_ps = weak.clone();
+    let cc_ps = Arc::clone(&current_chat);
+    let client_ps = client.clone();
+    let rt_ps = rt_handle.clone();
+    let notice_ps = notice_tx.clone();
+    app.on_paste_image_send(move |caption| {
+        pg_send.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pasted = pp_send.lock().ok().and_then(|mut g| g.take());
+        if let Some(app) = weak_ps.upgrade() {
+            app.set_paste_preview_open(false);
+            app.set_paste_preview_loading(false);
+            app.set_paste_has_image(false);
+            app.set_paste_caption(SharedString::new());
+            app.set_focus_composer_seq(app.get_focus_composer_seq() + 1);
+        }
+        let Some(pasted) = pasted else {
+            return;
+        };
+        let jid = cc_ps.lock().map(|g| g.clone()).unwrap_or_default();
+        if jid.is_empty() {
+            let _ = std::fs::remove_file(pasted.path);
+            return;
+        }
+        let caption_trimmed = caption.trim().to_string();
+        let caption_opt = if caption_trimmed.is_empty() {
+            None
+        } else {
+            Some(caption_trimmed)
+        };
+        let client = client_ps.clone();
+        let notice = notice_ps.clone();
+        rt_ps.spawn(async move {
+            let Ok(data) = std::fs::read(&pasted.path) else {
+                let _ = notice.send("falha ao ler imagem colada".to_string());
+                return;
+            };
+            let Ok(jid) = jid.parse() else { return };
+            match rz_client::send_image(&client, &jid, &data, &pasted.mime, caption_opt.as_deref())
+                .await
+            {
+                Ok(id) => {
+                    tracing::info!("imagem colada enviada {id}");
+                    let local = pasted.path.to_string_lossy().into_owned();
+                    let _ = client.store().message_set_media_path(&id, &local);
+                    let _ = notice.send("reload-chat".to_string());
+                }
+                Err(e) => {
+                    tracing::warn!("falha ao enviar imagem colada: {e}");
+                    let _ = notice.send(format!("falha ao enviar imagem: {e}"));
+                }
+            }
+        });
+    });
+
     // busca e envio de GIFs (provider aberto Tenor)
     let pending_gifs: Arc<std::sync::Mutex<Option<Result<Vec<media_io::GifResult>, String>>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -2758,42 +2940,138 @@ fn notify(msg: &rz_client::IncomingMessage, store: &Store, show_preview: bool) {
 }
 
 fn avatar_image(store: &Store, jid: &str) -> (slint::Image, bool) {
-    store
-        .kv_get(&format!("avatar:{jid}"))
-        .ok()
-        .flatten()
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|p| slint::Image::load_from_path(std::path::Path::new(&p)).ok())
+    let try_load = |target: &str| {
+        store
+            .kv_get(&format!("avatar:{target}"))
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|p| slint::Image::load_from_path(std::path::Path::new(&p)).ok())
+    };
+    if let Some(img) = try_load(jid) {
+        return (img, true);
+    }
+    let (user, server) = split_jid_base(jid);
+    let alt = if server == "lid" {
+        store
+            .pn_for_lid(user)
+            .ok()
+            .flatten()
+            .map(|pn| format!("{pn}@s.whatsapp.net"))
+    } else if server == "s.whatsapp.net" {
+        store
+            .lid_for_pn(user)
+            .ok()
+            .flatten()
+            .map(|lid| format!("{lid}@lid"))
+    } else {
+        None
+    };
+    alt.and_then(|a| try_load(&a))
         .map(|img| (img, true))
         .unwrap_or_default()
 }
 
-/// nome de exibição do chat: nome conhecido ou o número/lid cru
-fn chat_display_name(store: &Store, jid: &str) -> String {
-    store
-        .chat_name(jid)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| jid.split('@').next().unwrap_or(jid).to_string())
+fn split_jid_base(jid: &str) -> (&str, &str) {
+    let (user_raw, server) = jid.split_once('@').unwrap_or((jid, ""));
+    let user = user_raw.split(':').next().unwrap_or(user_raw);
+    (user, server)
 }
 
-/// formata um JID para exibição amigável de telefone/identificador
-fn format_jid_display(jid: &str) -> String {
+/// Formata dígitos de um telefone (E.164) para exibição legível.
+fn format_phone_number(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.starts_with("55") && digits.len() == 13 {
+        return format!("+55 {} {}-{}", &digits[2..4], &digits[4..9], &digits[9..13]);
+    }
+    if digits.starts_with("55") && digits.len() == 12 {
+        return format!("+55 {} {}-{}", &digits[2..4], &digits[4..8], &digits[8..12]);
+    }
+    if digits.len() >= 10 && digits.len() <= 15 {
+        format!("+{digits}")
+    } else if !digits.is_empty() {
+        digits
+    } else {
+        raw.to_string()
+    }
+}
+
+/// nome de exibição do chat: nome conhecido (inclusive via mapeamento LID↔PN) ou telefone formatado
+fn chat_display_name(store: &Store, jid: &str) -> String {
+    if let Ok(Some(name)) = store.chat_name(jid) {
+        if !name.trim().is_empty() {
+            return name;
+        }
+    }
+    let (user, server) = split_jid_base(jid);
+    if server == "lid" {
+        if let Ok(Some(pn)) = store.pn_for_lid(user) {
+            if let Ok(Some(name)) = store.chat_name(&format!("{pn}@s.whatsapp.net")) {
+                if !name.trim().is_empty() {
+                    return name;
+                }
+            }
+            if let Ok(Some(push)) = store.pushname(&pn) {
+                if !push.trim().is_empty() {
+                    return push;
+                }
+            }
+            if let Ok(Some(push)) = store.pushname(user) {
+                if !push.trim().is_empty() {
+                    return push;
+                }
+            }
+            if !pn.is_empty() {
+                return format_phone_number(&pn);
+            }
+        }
+        if let Ok(Some(push)) = store.pushname(user) {
+            if !push.trim().is_empty() {
+                return push;
+            }
+        }
+        return user.to_string();
+    }
+    if server == "s.whatsapp.net" {
+        if let Ok(Some(push)) = store.pushname(user) {
+            if !push.trim().is_empty() {
+                return push;
+            }
+        }
+        if let Ok(Some(lid)) = store.lid_for_pn(user) {
+            if let Ok(Some(name)) = store.chat_name(&format!("{lid}@lid")) {
+                if !name.trim().is_empty() {
+                    return name;
+                }
+            }
+            if let Ok(Some(push)) = store.pushname(&lid) {
+                if !push.trim().is_empty() {
+                    return push;
+                }
+            }
+        }
+        return format_phone_number(user);
+    }
+    user.to_string()
+}
+
+/// Resolve e formata o número de telefone de um JID.
+/// Para JIDs `@lid`, consulta `lid_map` e nunca exibe o LID cru com `+` como se fosse telefone.
+fn resolve_phone_display(store: &Store, jid: &str) -> String {
     if jid.ends_with("@g.us") {
         return "Grupo do WhatsApp".into();
     }
-    let user = jid
-        .split('@')
-        .next()
-        .unwrap_or(jid)
-        .split(':')
-        .next()
-        .unwrap_or(jid);
-    if user.chars().all(|c| c.is_ascii_digit()) && user.len() >= 10 {
-        format!("+{user}")
-    } else {
-        user.to_string()
+    let (user, server) = split_jid_base(jid);
+    if server == "lid" {
+        return store
+            .pn_for_lid(user)
+            .ok()
+            .flatten()
+            .filter(|pn| !pn.trim().is_empty())
+            .map(|pn| format_phone_number(&pn))
+            .unwrap_or_default();
     }
+    format_phone_number(user)
 }
 
 /// carrega os dados da nossa própria conta na aba Configurações → Contas e Meu Perfil
@@ -2816,7 +3094,7 @@ fn load_my_profile(app: &AppWindow, client: &Client, store: &Store) {
         .and_then(|u| u.split(':').next())
         .unwrap_or("");
 
-    let phone_display = format_jid_display(&own_jid);
+    let phone_display = resolve_phone_display(store, &own_jid);
     let name = store
         .kv_get("pushname")
         .ok()
@@ -2943,7 +3221,14 @@ fn resolve_member_names(client: &Client, store: &Store, members: &[rz_client::Ji
             .flatten()
             .or_else(|| store.pushname(lookup).ok().flatten())
             .or_else(|| store.pushname(user).ok().flatten())
-            .unwrap_or_else(|| format_jid_display(&m.to_non_ad().to_string()));
+            .unwrap_or_else(|| {
+                let phone = resolve_phone_display(store, &m.to_non_ad().to_string());
+                if phone.is_empty() {
+                    user.to_string()
+                } else {
+                    phone
+                }
+            });
         names.push(display);
     }
     names
@@ -2980,8 +3265,22 @@ fn apply_group_members_to_ui(
     app.set_group_members_preview(SharedString::from(preview));
 }
 
+const STORY_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// Status (Stories) do WhatsApp expiram em 24 horas e ignoram entradas revogadas/ocultas.
+fn is_story_active(ts: i64, kind: &str, now_ts: i64) -> bool {
+    if kind == "revoked" || kind == "hidden" || ts <= 0 {
+        return false;
+    }
+    now_ts.saturating_sub(ts) < STORY_TTL_SECS
+}
+
 /// carrega Status / Stories recebidos (`status@broadcast`) agrupados por autor
 fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_author: Option<&str>) {
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let own_jid = client
         .device()
         .jid
@@ -3000,6 +3299,9 @@ fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_auth
         std::collections::BTreeMap::new();
     let mut latest_ts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     for m in msgs {
+        if !is_story_active(m.ts, &m.kind, now_ts) {
+            continue;
+        }
         let canonical = if m.from_me {
             own_jid.clone()
         } else {
@@ -3114,7 +3416,7 @@ fn set_current_chat_header(app: &AppWindow, store: &Store, jid: &str) {
     app.set_current_chat_color_index(avatar_color_index(jid));
     app.set_current_chat_is_group(jid.ends_with("@g.us"));
     app.set_group_edit_name(SharedString::from(&*name));
-    app.set_profile_phone(SharedString::from(format_jid_display(jid)));
+    app.set_profile_phone(SharedString::from(resolve_phone_display(store, jid)));
     let (avatar, has_avatar) = avatar_image(store, jid);
     app.set_current_chat_avatar(avatar);
     app.set_current_chat_has_avatar(has_avatar);
@@ -3325,7 +3627,7 @@ fn build_contact_items(store: &Store, query: &str, limit: usize) -> ModelRc<Cont
         .unwrap_or_default()
         .into_iter()
         .map(|(jid, name)| {
-            let phone = format_jid_display(&jid);
+            let phone = resolve_phone_display(store, &jid);
             ContactItem {
                 initial: SharedString::from(initial_of(&name)),
                 color_index: avatar_color_index(&jid),
@@ -3363,7 +3665,7 @@ fn update_global_search_results(app: &AppWindow, store: &Store, query: &str) {
         .map(|(jid, name)| ContactItem {
             initial: SharedString::from(initial_of(&name)),
             color_index: avatar_color_index(&jid),
-            phone: SharedString::from(format_jid_display(&jid)),
+            phone: SharedString::from(resolve_phone_display(store, &jid)),
             jid: SharedString::from(jid),
             name: SharedString::from(name),
         })
@@ -3565,5 +3867,43 @@ mod tests {
         assert_eq!(preview_text("image", None), "Foto");
         assert_eq!(preview_text("image", Some("legenda")), "Foto: legenda");
         assert_eq!(preview_text("ptt", None), "Mensagem de voz");
+    }
+
+    #[test]
+    fn formata_telefones_e_nao_vaza_lid() {
+        assert_eq!(format_phone_number("5511987654321"), "+55 11 98765-4321");
+        assert_eq!(format_phone_number("551134567890"), "+55 11 3456-7890");
+        assert_eq!(format_phone_number("14155550199"), "+14155550199");
+
+        let store = Store::open_memory().expect("store");
+        store
+            .save_lid_mapping("5511987654321", "196439036698763")
+            .expect("save lid");
+
+        assert_eq!(
+            resolve_phone_display(&store, "196439036698763@lid"),
+            "+55 11 98765-4321"
+        );
+        assert_eq!(resolve_phone_display(&store, "42619665182730@lid"), "");
+        assert_eq!(
+            resolve_phone_display(&store, "5511987654321@s.whatsapp.net"),
+            "+55 11 98765-4321"
+        );
+        assert_eq!(
+            resolve_phone_display(&store, "120363000000@g.us"),
+            "Grupo do WhatsApp"
+        );
+    }
+
+    #[test]
+    fn expira_status_apos_24_horas() {
+        let now = 1_800_000_000i64;
+        assert!(is_story_active(now - 60, "text", now));
+        assert!(is_story_active(now - (STORY_TTL_SECS - 1), "image", now));
+        assert!(!is_story_active(now - STORY_TTL_SECS, "text", now));
+        assert!(!is_story_active(now - STORY_TTL_SECS - 3600, "image", now));
+        assert!(!is_story_active(now - 60, "revoked", now));
+        assert!(!is_story_active(now - 60, "hidden", now));
+        assert!(!is_story_active(0, "text", now));
     }
 }

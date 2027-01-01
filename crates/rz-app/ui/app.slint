@@ -140,6 +140,13 @@ export global I18n {
     out property <string> share-contact-name: lang == 1 ? "Contact name" : (lang == 2 ? "Nombre del contacto" : "Nome do contato");
     out property <string> share-contact-phone: lang == 1 ? "Phone with country code" : (lang == 2 ? "Número con código" : "Número com DDI");
     out property <string> share-contact-send: lang == 1 ? "Send" : (lang == 2 ? "Enviar" : "Enviar");
+
+    // Colar imagem (Ctrl+V)
+    out property <string> paste-image-title: lang == 1 ? "Send pasted image" : (lang == 2 ? "Enviar imagen pegada" : "Enviar imagem colada");
+    out property <string> paste-image-loading: lang == 1 ? "Reading image from clipboard…" : (lang == 2 ? "Leyendo imagen del portapapeles…" : "Lendo imagem da área de transferência…");
+    out property <string> paste-caption-placeholder: lang == 1 ? "Add a caption (optional)…" : (lang == 2 ? "Añadir comentario (opcional)…" : "Adicionar legenda (opcional)…");
+    out property <string> paste-cancel-btn: lang == 1 ? "Cancel" : (lang == 2 ? "Cancelar" : "Cancelar");
+    out property <string> paste-send-btn: lang == 1 ? "Send image" : (lang == 2 ? "Enviar imagen" : "Enviar imagem");
 }
 
 export struct ChatItem {
@@ -1738,6 +1745,12 @@ export component AppWindow inherits Window {
     in-out property <bool> camera-captured: false;
     in-out property <bool> camera-has-frame: false;
     in-out property <image> camera-preview-image;
+    in-out property <bool> paste-preview-open: false;
+    in-out property <bool> paste-preview-loading: false;
+    in-out property <bool> paste-has-image: false;
+    in-out property <image> paste-preview-image;
+    in-out property <string> paste-caption: "";
+    in-out property <int> focus-paste-caption-seq: 0;
     in-out property <bool> window-maximized: false;
     in-out property <[GifItem]> gif-results: [];
     in-out property <bool> gif-loading: false;
@@ -1851,6 +1864,9 @@ export component AppWindow inherits Window {
     callback camera-retake();
     callback camera-send();
     callback camera-cancel();
+    callback paste-clipboard-image() -> bool;
+    callback paste-image-send(string);
+    callback paste-image-cancel();
     callback gif-search(string);
     callback gif-send(string);
     callback sticker-load();
@@ -1896,6 +1912,34 @@ export component AppWindow inherits Window {
     property <length> message-font-size:
         cfg-font-size-level == 0 ? 13px :
         (cfg-font-size-level == 2 ? 16px : 14px);
+
+    FocusScope {
+        key-pressed(event) => {
+            if (root.paste-preview-open) {
+                if (event.text == Key.Escape) {
+                    root.paste-image-cancel();
+                    accept
+                } else if (event.text == "\n" && root.paste-has-image) {
+                    root.paste-image-send(root.paste-caption);
+                    accept
+                } else {
+                    reject
+                }
+            } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                && (event.text == "v" || event.text == "V" || event.text == "\u{0016}")
+                && root.active-tab == 0 && root.current-chat-name != ""
+                && !root.needs-pairing && !root.camera-preview-open
+                && !root.forward-modal-open && !root.contact-share-modal-open
+                && !root.status-compose-open && !root.is-editing && !root.forward-select-mode) {
+                if (root.paste-clipboard-image()) {
+                    accept
+                } else {
+                    reject
+                }
+            } else {
+                reject
+            }
+        }
 
     VerticalLayout {
         spacing: 0px;
@@ -3726,7 +3770,12 @@ export component AppWindow inherits Window {
                                 background: hdr-ta.has-hover ? Theme.elevated : Theme.surface;
                                 hdr-ta := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.profile-panel-open = !root.profile-panel-open; }
+                                    clicked => {
+                                        root.profile-panel-open = !root.profile-panel-open;
+                                        if (root.profile-panel-open) {
+                                            root.refresh-contact-avatar();
+                                        }
+                                    }
                                 }
                                 Avatar {
                                     x: 16px;
@@ -4809,6 +4858,12 @@ export component AppWindow inherits Window {
                                                 if (event.text == Key.Escape && (root.reply-text != "" || root.is-editing || root.forward-select-mode)) {
                                                     root.clear-reply();
                                                     accept
+                                                } else if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta && (event.text == "v" || event.text == "V" || event.text == "\u{0016}")) {
+                                                    if (!root.is-editing && !root.forward-select-mode && root.paste-clipboard-image()) {
+                                                        accept
+                                                    } else {
+                                                        reject
+                                                    }
                                                 } else if (event.text == "\n" && ((root.cfg-enter-to-send && !event.modifiers.shift) || (!root.cfg-enter-to-send && event.modifiers.control))) {
                                                     if (root.forward-select-mode) {
                                                         if (root.forward-selected-count > 0) {
@@ -4977,7 +5032,7 @@ export component AppWindow inherits Window {
                                             horizontal-alignment: center;
                                             wrap: word-wrap;
                                         }
-                                        Text {
+                                        if root.profile-phone != "": Text {
                                             text: root.profile-phone;
                                             color: Theme.fg-muted;
                                             font-size: 12.5px;
@@ -5156,27 +5211,6 @@ export component AppWindow inherits Window {
                                                     overflow: elide;
                                                 }
                                             }
-                                        }
-                                    }
-
-                                    // Ação: atualizar foto de perfil do contato
-                                    Rectangle {
-                                        height: 36px;
-                                        border-radius: 10px;
-                                        background: ref-av.has-hover ? Theme.selection : Theme.surface;
-                                        border-width: 1px;
-                                        border-color: Theme.border;
-                                        ref-av := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.refresh-contact-avatar(); }
-                                        }
-                                        Text {
-                                            text: "Atualizar foto de perfil";
-                                            color: Theme.fg;
-                                            font-size: 12.5px;
-                                            font-weight: 600;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
                                         }
                                     }
                                 }
@@ -6045,6 +6079,174 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // ======================== MODAL DE IMAGEM COLADA (CTRL+V) ========================
+            if root.paste-preview-open: Rectangle {
+                background: #000000b8;
+                TouchArea {
+                    clicked => { root.paste-image-cancel(); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 540px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: 18px;
+                            drop-shadow-blur: 24px;
+                            drop-shadow-color: #000000aa;
+
+                            TouchArea {} // evita fechar ao clicar dentro do cartão
+
+                            VerticalLayout {
+                                padding: 20px;
+                                spacing: 14px;
+
+                                HorizontalLayout {
+                                    Text {
+                                        text: I18n.paste-image-title;
+                                        color: Theme.fg;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Rectangle {
+                                        width: 28px;
+                                        height: 28px;
+                                        border-radius: 14px;
+                                        background: paste-x.has-hover ? Theme.selection : transparent;
+                                        paste-x := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.paste-image-cancel(); }
+                                        }
+                                        Text {
+                                            text: "✕";
+                                            color: Theme.fg-secondary;
+                                            font-size: 13px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 340px;
+                                    border-radius: 12px;
+                                    background: Theme.rail;
+                                    clip: true;
+                                    if root.paste-has-image: Image {
+                                        source: root.paste-preview-image;
+                                        width: 100%;
+                                        height: 100%;
+                                        image-fit: contain;
+                                    }
+                                    if !root.paste-has-image: Text {
+                                        text: I18n.paste-image-loading;
+                                        color: Theme.fg-muted;
+                                        font-size: 14px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 42px;
+                                    border-radius: 10px;
+                                    background: Theme.elevated;
+                                    border-width: 1px;
+                                    border-color: paste-caption-in.has-focus ? Theme.purple : Theme.border;
+
+                                    paste-caption-in := TextInput {
+                                        property <int> focus-seq: root.focus-paste-caption-seq;
+                                        changed focus-seq => {
+                                            self.focus();
+                                        }
+                                        x: 12px;
+                                        width: parent.width - 24px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        text <=> root.paste-caption;
+                                        color: Theme.fg;
+                                        font-size: 14px;
+                                        key-pressed(event) => {
+                                            if (event.text == Key.Escape) {
+                                                root.paste-image-cancel();
+                                                accept
+                                            } else if (event.text == "\n" && root.paste-has-image) {
+                                                root.paste-image-send(root.paste-caption);
+                                                accept
+                                            } else {
+                                                reject
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: I18n.paste-caption-placeholder;
+                                        color: Theme.fg-muted;
+                                        font-size: 13.5px;
+                                        x: 12px;
+                                        vertical-alignment: center;
+                                        visible: paste-caption-in.text == "";
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: end;
+
+                                    Rectangle {
+                                        height: 38px;
+                                        width: 104px;
+                                        border-radius: 10px;
+                                        background: p-cancel.has-hover ? Theme.selection : Theme.elevated;
+                                        p-cancel := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.paste-image-cancel(); }
+                                        }
+                                        Text {
+                                            text: I18n.paste-cancel-btn;
+                                            color: Theme.fg-secondary;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 38px;
+                                        width: 132px;
+                                        border-radius: 10px;
+                                        background: root.paste-has-image
+                                            ? (p-send.has-hover ? Theme.purple-hover : Theme.purple)
+                                            : Theme.elevated;
+                                        p-send := TouchArea {
+                                            mouse-cursor: root.paste-has-image ? pointer : default;
+                                            clicked => {
+                                                if (root.paste-has-image) {
+                                                    root.paste-image-send(root.paste-caption);
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: I18n.paste-send-btn;
+                                            color: root.paste-has-image ? Theme.rail : Theme.fg-muted;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Alça discreta de redimensionamento no canto inferior direito
             Rectangle {
                 x: parent.width - 14px;
@@ -6062,5 +6264,6 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
     }
 }
