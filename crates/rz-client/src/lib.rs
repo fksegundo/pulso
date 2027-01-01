@@ -135,6 +135,7 @@ pub(crate) struct Shared {
     last_ref_at: StdMutex<Option<std::time::Instant>>,
     retry_counts: StdMutex<HashMap<String, u32>>,
     auto_download_media: AtomicBool,
+    media_dir: std::path::PathBuf,
 }
 
 pub struct Client {
@@ -164,7 +165,7 @@ fn generate_unique_id() -> String {
 }
 
 impl Client {
-    pub fn new(store: Arc<Store>) -> Result<Self> {
+    pub fn new(store: Arc<Store>, media_dir: std::path::PathBuf) -> Result<Self> {
         let device = store.device()?.unwrap_or_else(Device::generate);
         if store.device()?.is_none() {
             store.save_device(&device)?;
@@ -191,6 +192,7 @@ impl Client {
                 last_ref_at: StdMutex::new(None),
                 retry_counts: StdMutex::new(HashMap::new()),
                 auto_download_media: AtomicBool::new(true),
+                media_dir,
             }),
             shutdown: StdMutex::new(None),
         };
@@ -230,6 +232,11 @@ impl Client {
 
     pub fn is_logged_in(&self) -> bool {
         self.shared.logged_in.load(Ordering::Relaxed)
+    }
+
+    /// Diretório de mídia explícito desta conta/instância.
+    pub fn media_dir(&self) -> &std::path::Path {
+        &self.shared.media_dir
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -1186,7 +1193,7 @@ pub fn safety_number(local_identity: &[u8; 32], remote_identity: &[u8; 32]) -> S
 
 // reexportações úteis
 pub use media::{download_media, upload_media, MediaType, UploadResult};
-pub use message::media_dir;
+
 pub use message::{
     check_numbers, create_group, debug_download_media, group_invite_code, group_leave,
     group_members, group_revoke_invite, group_set_description, group_update_participants,

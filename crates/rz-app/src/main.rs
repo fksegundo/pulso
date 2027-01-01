@@ -344,7 +344,14 @@ fn main() -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     };
     let settings = Arc::new(std::sync::Mutex::new(AppSettings::load(&store)));
-    let client = Client::new(Arc::clone(&store))?;
+    // mídia explicitamente por conta: <dir do banco>/media — para a instalação
+    // padrão é o mesmo caminho de antes (~/.local/share/rustzap/media), então
+    // arquivos já baixados continuam válidos sem cópia.
+    let media_dir = path
+        .parent()
+        .map(|d| d.join("media"))
+        .unwrap_or_else(|| PathBuf::from("media"));
+    let client = Client::new(Arc::clone(&store), media_dir.clone())?;
     client.set_auto_download_media(
         settings
             .lock()
@@ -564,6 +571,7 @@ fn main() -> anyhow::Result<()> {
     let cfg_sel = Arc::clone(&settings);
     let gm_sel = Arc::clone(&group_members_cache);
     let notice_sel = notice_tx.clone();
+    let md_sel = media_dir.clone();
     app.on_chat_selected(move |jid| {
         *rt_sel.lock().unwrap() = None;
         *et_sel.lock().unwrap() = None;
@@ -584,7 +592,7 @@ fn main() -> anyhow::Result<()> {
         let store = Arc::clone(&store_cb);
         let jid_string = jid.to_string();
         if let Some(app) = weak2.upgrade() {
-            load_messages_into(&app, &store, &jid);
+            load_messages_into(&app, &store, &md_sel, &jid);
             set_current_chat_header(&app, &store, &jid);
             apply_group_members_to_ui(&app, &gm_sel, &jid_string);
         }
@@ -969,10 +977,11 @@ fn main() -> anyhow::Result<()> {
                         .spawn();
                     let cur = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let store_ui = Arc::clone(&store);
+                    let md_ui = client.media_dir().to_path_buf();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = weak.upgrade() {
                             if !cur.is_empty() {
-                                load_messages_into(&app, &store_ui, &cur);
+                                load_messages_into(&app, &store_ui, &md_ui, &cur);
                             }
                         }
                     });
@@ -1018,10 +1027,11 @@ fn main() -> anyhow::Result<()> {
                 let cur = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let store_ui = Arc::clone(&store);
                 let weak_ui = weak.clone();
+                let md_ui = client.media_dir().to_path_buf();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak_ui.upgrade() {
                         if !cur.is_empty() {
-                            load_messages_into(&app, &store_ui, &cur);
+                            load_messages_into(&app, &store_ui, &md_ui, &cur);
                         }
                     }
                 });
@@ -1160,6 +1170,7 @@ fn main() -> anyhow::Result<()> {
     let store_nc = Arc::clone(&store);
     let weak_nc = weak.clone();
     let cc_nc = Arc::clone(&current_chat);
+    let md_nc = media_dir.clone();
     app.on_new_chat(move |input| {
         let digits: String = input.chars().filter(|c| c.is_ascii_digit()).collect();
         if digits.len() < 8 {
@@ -1174,7 +1185,7 @@ fn main() -> anyhow::Result<()> {
         *cc_nc.lock().unwrap() = jid.clone();
         if let Some(app) = weak_nc.upgrade() {
             reload_chats(&app, &store_nc, "");
-            load_messages_into(&app, &store_nc, &jid);
+            load_messages_into(&app, &store_nc, &md_nc, &jid);
             set_current_chat_header(&app, &store_nc, &jid);
         }
     });
@@ -1195,6 +1206,7 @@ fn main() -> anyhow::Result<()> {
     let store_oc = Arc::clone(&store);
     let cc_oc = Arc::clone(&current_chat);
     let weak_oc = weak.clone();
+    let md_oc = media_dir.clone();
     app.on_open_contact_chat(move |jid_or_phone, display_name| {
         let raw = jid_or_phone.trim();
         let jid = if raw.contains('@') {
@@ -1219,7 +1231,7 @@ fn main() -> anyhow::Result<()> {
             app.set_search_contacts(ModelRc::new(VecModel::from(Vec::<ContactItem>::new())));
             app.set_search_messages(ModelRc::new(VecModel::from(Vec::<SearchMsgItem>::new())));
             reload_chats(&app, &store_oc, "");
-            load_messages_into(&app, &store_oc, &jid);
+            load_messages_into(&app, &store_oc, &md_oc, &jid);
             set_current_chat_header(&app, &store_oc, &jid);
         }
     });
@@ -1228,13 +1240,14 @@ fn main() -> anyhow::Result<()> {
     let store_osm = Arc::clone(&store);
     let cc_osm = Arc::clone(&current_chat);
     let weak_osm = weak.clone();
+    let md_osm = media_dir.clone();
     app.on_open_search_message(move |chat_jid, msg_id| {
         let jid = chat_jid.to_string();
         let mid = msg_id.to_string();
         *cc_osm.lock().unwrap() = jid.clone();
         if let Some(app) = weak_osm.upgrade() {
             app.set_active_tab(0);
-            load_messages_into(&app, &store_osm, &jid);
+            load_messages_into(&app, &store_osm, &md_osm, &jid);
             set_current_chat_header(&app, &store_osm, &jid);
             app.set_highlighted_msg_id(SharedString::from(mid.as_str()));
             sync_search_match_flags(&app, &[mid]);
@@ -2356,8 +2369,8 @@ fn main() -> anyhow::Result<()> {
                 Ok(bytes) => match rz_client::send_gif(&client, &jid, &bytes, None).await {
                     Ok(id) => {
                         tracing::info!("GIF enviado {id}");
-                        let local = rz_client::media_dir().join(format!("{id}.mp4"));
-                        let _ = std::fs::create_dir_all(rz_client::media_dir());
+                        let local = client.media_dir().join(format!("{id}.mp4"));
+                        let _ = std::fs::create_dir_all(client.media_dir());
                         let _ = std::fs::write(&local, &bytes);
                         let _ = client
                             .store()
@@ -2379,8 +2392,9 @@ fn main() -> anyhow::Result<()> {
 
     // figurinhas (stickers) locais + envio de nova imagem como figurinha
     let weak_sl = weak.clone();
+    let md_sl = media_dir.clone();
     app.on_sticker_load(move || {
-        let paths = media_io::list_local_stickers(&rz_client::media_dir());
+        let paths = media_io::list_local_stickers(&md_sl);
         let items: Vec<StickerItem> = paths
             .into_iter()
             .filter_map(|p| {
@@ -2536,6 +2550,7 @@ fn main() -> anyhow::Result<()> {
         },
     );
 
+    let md_timer = media_dir.clone();
     timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(400),
@@ -2582,7 +2597,7 @@ fn main() -> anyhow::Result<()> {
                     // esperar a cópia DSM voltar do servidor
                     let cur = current_chat.lock().unwrap().clone();
                     if !cur.is_empty() {
-                        load_messages_into(&app, &store_ui, &cur);
+                        load_messages_into(&app, &store_ui, &md_timer, &cur);
                     }
                     dirty_chats = true;
                 } else if note == "camera-close" {
@@ -2721,7 +2736,7 @@ fn main() -> anyhow::Result<()> {
                         let cur = current_chat.lock().unwrap().clone();
                         let cfg_snap = cfg_timer.lock().unwrap().clone();
                         if cur == msg.chat {
-                            load_messages_into(&app, &store_ui, &cur);
+                            load_messages_into(&app, &store_ui, &md_timer, &cur);
                             // conversa aberta: não vira badge e já sai lida (se habilitado)
                             if !msg.from_me {
                                 let _ = store_ui.chat_set_unread(&cur, 0);
@@ -2756,7 +2771,7 @@ fn main() -> anyhow::Result<()> {
                     Event::MediaReady { chat, .. } => {
                         let cur = current_chat.lock().unwrap().clone();
                         if cur == chat {
-                            load_messages_into(&app, &store_ui, &cur);
+                            load_messages_into(&app, &store_ui, &md_timer, &cur);
                         }
                     }
                     Event::AvatarReady { chat, .. } => {
@@ -2782,7 +2797,7 @@ fn main() -> anyhow::Result<()> {
                         reload_chats(&app, &store_ui, &ui_filter());
                         let cur = current_chat.lock().unwrap().clone();
                         if !cur.is_empty() {
-                            load_messages_into(&app, &store_ui, &cur);
+                            load_messages_into(&app, &store_ui, &md_timer, &cur);
                         }
                     }
                     Event::Presence { chat, state, .. } => {
@@ -2808,7 +2823,7 @@ fn main() -> anyhow::Result<()> {
                     | Event::MessageEdited { chat, .. } => {
                         let cur = current_chat.lock().unwrap().clone();
                         if cur == chat {
-                            load_messages_into(&app, &store_ui, &cur);
+                            load_messages_into(&app, &store_ui, &md_timer, &cur);
                         }
                         reload_chats(&app, &store_ui, &ui_filter());
                     }
@@ -2845,7 +2860,7 @@ fn main() -> anyhow::Result<()> {
             if let Ok(last) = String::from_utf8(last) {
                 if !last.is_empty() {
                     *cc_init.lock().unwrap() = last.clone();
-                    load_messages_into(&app, &store, &last);
+                    load_messages_into(&app, &store, &media_dir, &last);
                     set_current_chat_header(&app, &store, &last);
                     if last.ends_with("@g.us") {
                         let c = client.clone();
@@ -3376,7 +3391,7 @@ fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_auth
         };
         for m in list {
             let img_path = if m.kind == "video" {
-                let tp = rz_client::media_dir().join(format!("{}.thumb.jpg", m.msg_id));
+                let tp = client.media_dir().join(format!("{}.thumb.jpg", m.msg_id));
                 tp.exists().then(|| tp.to_string_lossy().into_owned())
             } else if m.kind == "image" || m.kind == "sticker" {
                 m.media_path.clone()
@@ -3491,7 +3506,7 @@ fn aggregate_reactions(raw: Option<&str>) -> String {
         .join(" ")
 }
 
-fn load_messages_into(app: &AppWindow, store: &Store, chat_jid: &str) {
+fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Path, chat_jid: &str) {
     let mut msgs = store
         .messages_for_chat(chat_jid, 200, None)
         .unwrap_or_default();
@@ -3551,7 +3566,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, chat_jid: &str) {
         };
         let thumb_path;
         let image_source = if m.kind == "video" || m.kind == "gif" {
-            thumb_path = rz_client::media_dir().join(format!("{}.thumb.jpg", m.msg_id));
+            thumb_path = media_dir.join(format!("{}.thumb.jpg", m.msg_id));
             if thumb_path.exists() {
                 Some(thumb_path.to_string_lossy().into_owned())
             } else {

@@ -72,7 +72,7 @@ pub async fn profile_picture(client: &Client, jid: &Jid) -> Result<Option<String
         return Ok(None);
     };
     let bytes = crate::media::http_get(&url).await?;
-    let dir = crate::message::media_dir().join("avatars");
+    let dir = client.media_dir().join("avatars");
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
     {
@@ -140,7 +140,7 @@ pub async fn set_profile_picture(client: &Client, jpeg: &[u8]) -> Result<String>
                 .unwrap_or(j)
         })
         .unwrap_or_else(|| "me".into());
-    let dir = crate::message::media_dir().join("avatars");
+    let dir = client.media_dir().join("avatars");
     let _ = std::fs::create_dir_all(&dir);
     let fname = format!("{}.jpg", own_jid.replace(['@', ':', '.'], "_"));
     let path = dir.join(fname);

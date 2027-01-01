@@ -52,7 +52,13 @@ pub async fn run(db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()>
         }
         Err(e) => return Err(e.into()),
     };
-    let client = Client::new(Arc::clone(&store))?;
+    // mídia explicitamente por conta: <dir do banco>/media — mesmo local
+    // que a instalação padrão já usava, sem copiar arquivos existentes.
+    let media_dir = db
+        .parent()
+        .map(|d| d.join("media"))
+        .unwrap_or_else(|| std::path::PathBuf::from("media"));
+    let client = Client::new(Arc::clone(&store), media_dir)?;
 
     let server = ControlServer::new(&socket).allow_shutdown(true);
     let shutdown = Arc::clone(&server.shutdown);

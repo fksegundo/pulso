@@ -472,7 +472,7 @@ async fn handle_plaintext(
     if let Some(video) = unwrap_message(&msg).video_message.as_ref() {
         if let Some(thumb) = video.jpeg_thumbnail.as_ref() {
             if !thumb.is_empty() {
-                let dir = media_dir();
+                let dir = client.media_dir().to_path_buf();
                 let _ = ensure_private_media_dir(&dir);
                 let safe_id = sanitize_filename_stem(&meta.id);
                 let thumb_path = dir.join(format!("{safe_id}.thumb.jpg"));
@@ -2571,7 +2571,7 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
     };
     let ext = safe_media_extension(&info.mimetype);
     let safe_id = sanitize_filename_stem(msg_id);
-    let dir = media_dir();
+    let dir = client.media_dir().to_path_buf();
     let _ = ensure_private_media_dir(&dir);
     let path = dir.join(format!("{safe_id}.{ext}"));
     std::fs::write(&path, data).map_err(|e| ClientError::Internal(format!("grava mídia: {e}")))?;
@@ -2599,18 +2599,6 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
         }
     }
     Ok(path.to_string_lossy().into_owned())
-}
-
-/// Diretório de mídia compartilhado com a UI.
-pub fn media_dir() -> std::path::PathBuf {
-    let dirs = std::env::var("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            std::path::PathBuf::from(home).join(".local/share")
-        })
-        .join("rustzap");
-    dirs.join("media")
 }
 
 /// Busca o assunto do grupo uma única vez por conversa.
@@ -2830,7 +2818,8 @@ pub async fn send_video(
     caption: Option<&str>,
 ) -> Result<String> {
     let probe_data = data.to_vec();
-    let probe = tokio::task::spawn_blocking(move || probe_video(&probe_data))
+    let probe_dir = client.media_dir().to_path_buf();
+    let probe = tokio::task::spawn_blocking(move || probe_video(&probe_data, &probe_dir))
         .await
         .unwrap_or((0, 0, 0, None));
     let (width, height, seconds, thumbnail) = probe;
@@ -2861,8 +2850,8 @@ pub async fn send_video(
     let id = send_message(client, to, &message).await?;
     // a bolha local mostra o mesmo preview que o destinatário vê
     if let Some(thumb) = thumbnail {
-        let dir = media_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = client.media_dir();
+        let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join(format!("{id}.thumb.jpg")), thumb);
     }
     Ok(id)
@@ -2876,7 +2865,8 @@ pub async fn send_gif(
     caption: Option<&str>,
 ) -> Result<String> {
     let probe_data = mp4_data.to_vec();
-    let probe = tokio::task::spawn_blocking(move || probe_video(&probe_data))
+    let probe_dir = client.media_dir().to_path_buf();
+    let probe = tokio::task::spawn_blocking(move || probe_video(&probe_data, &probe_dir))
         .await
         .unwrap_or((0, 0, 0, None));
     let (width, height, seconds, thumbnail) = probe;
@@ -2907,8 +2897,8 @@ pub async fn send_gif(
     };
     let id = send_message(client, to, &message).await?;
     if let Some(thumb) = thumbnail {
-        let dir = media_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = client.media_dir();
+        let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join(format!("{id}.thumb.jpg")), thumb);
     }
     Ok(id)
@@ -2942,12 +2932,12 @@ pub async fn send_sticker(client: &Client, to: &Jid, webp_data: &[u8]) -> Result
 
 /// Extrai dimensões/duração/thumbnail do vídeo com ffprobe/ffmpeg.
 /// Falha silenciosa: (0, 0, 0, None) significa "sem metadata".
-fn probe_video(data: &[u8]) -> (u32, u32, u32, Option<Vec<u8>>) {
+fn probe_video(data: &[u8], media_dir: &std::path::Path) -> (u32, u32, u32, Option<Vec<u8>>) {
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_dir = media_dir().join(".tmp");
+    let tmp_dir = media_dir.join(".tmp");
     if ensure_private_media_dir(&tmp_dir).is_err() {
         return (0, 0, 0, None);
     }

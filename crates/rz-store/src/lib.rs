@@ -123,6 +123,42 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
     INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
 END;
+CREATE TABLE IF NOT EXISTS tg_session (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    user_id INTEGER,
+    username TEXT,
+    phone TEXT,
+    display_name TEXT,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    dc INTEGER NOT NULL DEFAULT 0,
+    pts INTEGER NOT NULL DEFAULT 0,
+    qts INTEGER NOT NULL DEFAULT 0,
+    seq INTEGER NOT NULL DEFAULT 0,
+    date INTEGER NOT NULL DEFAULT 0,
+    api_id INTEGER,
+    api_hash TEXT
+);
+CREATE TABLE IF NOT EXISTS tg_dc_auth (
+    dc INTEGER PRIMARY KEY,
+    auth_key BLOB NOT NULL,
+    server_salt INTEGER NOT NULL,
+    time_offset INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tg_peers (
+    peer_key TEXT PRIMARY KEY,
+    peer_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    access_hash INTEGER,
+    username TEXT,
+    phone TEXT,
+    title TEXT,
+    first_name TEXT,
+    last_name TEXT,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    updated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tg_peers_username ON tg_peers(username COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_tg_peers_phone ON tg_peers(phone);
 ";
 
 /// Credenciais do dispositivo — tudo que o pareamento produz e o login reusa.
@@ -400,7 +436,8 @@ impl Store {
             "DELETE FROM device; DELETE FROM prekeys; DELETE FROM sessions;
              DELETE FROM identities; DELETE FROM sender_keys; DELETE FROM lid_map;
              DELETE FROM app_state_keys; DELETE FROM app_state_versions;
-             DELETE FROM chats; DELETE FROM messages; DELETE FROM kv;",
+             DELETE FROM chats; DELETE FROM messages; DELETE FROM kv;
+             DELETE FROM tg_session; DELETE FROM tg_dc_auth; DELETE FROM tg_peers;",
         )?;
         Ok(())
     }
@@ -1176,6 +1213,325 @@ impl Store {
         )?;
         Ok(())
     }
+
+    // ---------- telegram: sessão, auth keys por DC e peers ----------
+
+    pub fn save_tg_session(&self, sess: &TgSession) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO tg_session
+             (id, user_id, username, phone, display_name, is_bot, dc,
+              pts, qts, seq, date, api_id, api_hash)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                sess.user_id,
+                sess.username,
+                sess.phone,
+                sess.display_name,
+                sess.is_bot as i64,
+                sess.dc,
+                sess.pts,
+                sess.qts,
+                sess.seq,
+                sess.date,
+                sess.api_id,
+                sess.api_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn tg_session(&self) -> Result<Option<TgSession>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT user_id, username, phone, display_name, is_bot, dc,
+                        pts, qts, seq, date, api_id, api_hash
+                 FROM tg_session WHERE id = 1",
+                [],
+                |row| {
+                    Ok(TgSession {
+                        user_id: row.get(0)?,
+                        username: row.get(1)?,
+                        phone: row.get(2)?,
+                        display_name: row.get(3)?,
+                        is_bot: row.get::<_, i64>(4)? != 0,
+                        dc: row.get(5)?,
+                        pts: row.get(6)?,
+                        qts: row.get(7)?,
+                        seq: row.get(8)?,
+                        date: row.get(9)?,
+                        api_id: row.get(10)?,
+                        api_hash: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Atualiza apenas os cursores de updates — caminho quente a cada lote.
+    pub fn tg_save_update_cursors(&self, pts: i64, qts: i64, seq: i64, date: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO tg_session (id, pts, qts, seq, date) VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET pts = ?1, qts = ?2, seq = ?3, date = ?4",
+            params![pts, qts, seq, date],
+        )?;
+        Ok(())
+    }
+
+    pub fn wipe_tg_session(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(
+            "DELETE FROM tg_session; DELETE FROM tg_dc_auth; DELETE FROM tg_peers;",
+        )?;
+        Ok(())
+    }
+
+    /// Persiste a auth key de um DC. Nunca logar `auth.auth_key`.
+    pub fn save_tg_dc_auth(&self, auth: &TgDcAuth) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT OR REPLACE INTO tg_dc_auth (dc, auth_key, server_salt, time_offset)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                auth.dc,
+                auth.auth_key.as_slice(),
+                auth.server_salt,
+                auth.time_offset
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn tg_dc_auth(&self, dc: i32) -> Result<Option<TgDcAuth>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT auth_key, server_salt, time_offset FROM tg_dc_auth WHERE dc = ?1",
+                params![dc],
+                |row| {
+                    Ok(TgDcAuth {
+                        dc,
+                        auth_key: row.get::<_, Vec<u8>>(0)?,
+                        server_salt: row.get(1)?,
+                        time_offset: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Todos os DCs com auth key — o pool multi-DC de download/upload usa.
+    pub fn tg_dc_auths(&self) -> Result<Vec<TgDcAuth>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt =
+            conn.prepare("SELECT dc, auth_key, server_salt, time_offset FROM tg_dc_auth")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TgDcAuth {
+                dc: row.get(0)?,
+                auth_key: row.get::<_, Vec<u8>>(1)?,
+                server_salt: row.get(2)?,
+                time_offset: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_tg_peer(&self, peer: &TgPeer) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "INSERT INTO tg_peers
+             (peer_key, peer_id, kind, access_hash, username, phone, title,
+              first_name, last_name, is_bot, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (peer_key) DO UPDATE SET
+                access_hash = COALESCE(?4, tg_peers.access_hash),
+                username = COALESCE(?5, tg_peers.username),
+                phone = COALESCE(?6, tg_peers.phone),
+                title = COALESCE(?7, tg_peers.title),
+                first_name = COALESCE(?8, tg_peers.first_name),
+                last_name = COALESCE(?9, tg_peers.last_name),
+                is_bot = ?10,
+                updated = ?11",
+            params![
+                peer.peer_key,
+                peer.peer_id,
+                peer.kind,
+                peer.access_hash,
+                peer.username,
+                peer.phone,
+                peer.title,
+                peer.first_name,
+                peer.last_name,
+                peer.is_bot as i64,
+                peer.updated,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn tg_peer(&self, peer_key: &str) -> Result<Option<TgPeer>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT peer_id, kind, access_hash, username, phone, title,
+                        first_name, last_name, is_bot, updated
+                 FROM tg_peers WHERE peer_key = ?1",
+                params![peer_key],
+                |row| {
+                    Ok(TgPeer {
+                        peer_key: peer_key.to_string(),
+                        peer_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        access_hash: row.get(2)?,
+                        username: row.get(3)?,
+                        phone: row.get(4)?,
+                        title: row.get(5)?,
+                        first_name: row.get(6)?,
+                        last_name: row.get(7)?,
+                        is_bot: row.get::<_, i64>(8)? != 0,
+                        updated: row.get(9)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Resolve `@username` (com ou sem @) ou telefone para peer conhecido.
+    pub fn tg_resolve_peer(&self, username_or_phone: &str) -> Result<Option<TgPeer>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let query = username_or_phone.trim_start_matches('@');
+        let row = conn
+            .query_row(
+                "SELECT peer_key, peer_id, kind, access_hash, username, phone, title,
+                        first_name, last_name, is_bot, updated
+                 FROM tg_peers
+                 WHERE username = ?1 COLLATE NOCASE OR phone = ?1
+                 LIMIT 1",
+                params![query],
+                tg_peer_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lista peers conhecidos para preencher a lista de contatos.
+    pub fn tg_peers(&self, limit: u32) -> Result<Vec<TgPeer>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT peer_key, peer_id, kind, access_hash, username, phone, title,
+                    first_name, last_name, is_bot, updated
+             FROM tg_peers ORDER BY updated DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], tg_peer_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+fn tg_peer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TgPeer> {
+    Ok(TgPeer {
+        peer_key: row.get(0)?,
+        peer_id: row.get(1)?,
+        kind: row.get(2)?,
+        access_hash: row.get(3)?,
+        username: row.get(4)?,
+        phone: row.get(5)?,
+        title: row.get(6)?,
+        first_name: row.get(7)?,
+        last_name: row.get(8)?,
+        is_bot: row.get::<_, i64>(9)? != 0,
+        updated: row.get(10)?,
+    })
+}
+
+/// Sessão Telegram: identidade do usuário e cursores do fluxo de updates.
+#[derive(Clone, Debug, Default)]
+pub struct TgSession {
+    pub user_id: Option<i64>,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub display_name: Option<String>,
+    pub is_bot: bool,
+    /// DC "casa" da conta — para onde novas conexões primárias vão.
+    pub dc: i32,
+    /// Cursores do canal de updates (pts/qts/seq/date) — persistir antes de
+    /// confirmar processamento, senão updates se perdem em crash.
+    pub pts: i64,
+    pub qts: i64,
+    pub seq: i64,
+    pub date: i64,
+    pub api_id: Option<i32>,
+    pub api_hash: Option<String>,
+}
+
+/// Auth key de um DC do Telegram. O conteúdo nunca entra em logs/Debug.
+#[derive(Clone)]
+pub struct TgDcAuth {
+    pub dc: i32,
+    pub auth_key: Vec<u8>,
+    pub server_salt: i64,
+    /// Diferença (segundos) entre o relógio do servidor e o local — o msg_id
+    /// depende do tempo do servidor, derivado na resposta do handshake.
+    pub time_offset: i32,
+}
+
+impl std::fmt::Debug for TgDcAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TgDcAuth")
+            .field("dc", &self.dc)
+            .field("server_salt", &self.server_salt)
+            .field("time_offset", &self.time_offset)
+            .field("auth_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Peer do Telegram (usuário, grupo legado ou canal/supergrupo) com o
+/// access_hash exigido pelas RPCs — sem ele o Telegram recusa operações.
+#[derive(Clone, Debug)]
+pub struct TgPeer {
+    /// Chave canônica `tg:user:<id>`, `tg:chat:<id>` ou `tg:channel:<id>` —
+    /// a mesma usada como `jid` em chats/messages para reaproveitar FTS5.
+    pub peer_key: String,
+    pub peer_id: i64,
+    pub kind: String,
+    pub access_hash: Option<i64>,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub title: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub is_bot: bool,
+    pub updated: i64,
+}
+
+impl TgPeer {
+    /// Nome de exibição: título do grupo/canal ou nome completo do usuário.
+    pub fn display_name(&self) -> Option<String> {
+        if let Some(t) = &self.title {
+            return Some(t.clone());
+        }
+        match (&self.first_name, &self.last_name) {
+            (Some(f), Some(l)) => Some(format!("{f} {l}")),
+            (Some(f), None) => Some(f.clone()),
+            (None, Some(l)) => Some(l.clone()),
+            (None, None) => self.username.as_ref().map(|u| format!("@{u}")),
+        }
+    }
+}
+
+/// Chave canônica de peer — usada como `jid` nas tabelas chats/messages.
+pub fn tg_peer_key(kind: &str, id: i64) -> String {
+    format!("tg:{kind}:{id}")
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1355,5 +1711,112 @@ mod tests {
         drop(first);
         assert!(Store::open_locked(&db).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tg_session_roundtrip() {
+        let store = Store::open_memory().unwrap();
+        assert!(store.tg_session().unwrap().is_none());
+        let sess = TgSession {
+            user_id: Some(123456789),
+            username: Some("testbot".into()),
+            phone: Some("+5511999999999".into()),
+            display_name: Some("Teste".into()),
+            is_bot: false,
+            dc: 2,
+            pts: 100,
+            qts: 50,
+            seq: 30,
+            date: 1700000000,
+            api_id: Some(12345),
+            api_hash: Some("hash".into()),
+        };
+        store.save_tg_session(&sess).unwrap();
+        let loaded = store.tg_session().unwrap().unwrap();
+        assert_eq!(loaded.user_id, Some(123456789));
+        assert_eq!(loaded.dc, 2);
+        assert_eq!(loaded.pts, 100);
+        assert_eq!(loaded.api_id, Some(12345));
+        // cursores atualizam sem perder identidade
+        store.tg_save_update_cursors(200, 100, 60, 1700000100).unwrap();
+        let loaded = store.tg_session().unwrap().unwrap();
+        assert_eq!(loaded.pts, 200);
+        assert_eq!(loaded.user_id, Some(123456789), "identidade preservada");
+    }
+
+    #[test]
+    fn tg_dc_auth_roundtrip_e_wipe() {
+        let store = Store::open_memory().unwrap();
+        let auth = TgDcAuth {
+            dc: 2,
+            auth_key: vec![7u8; 256],
+            server_salt: 12345678901234567,
+            time_offset: -3,
+        };
+        store.save_tg_dc_auth(&auth).unwrap();
+        let loaded = store.tg_dc_auth(2).unwrap().unwrap();
+        assert_eq!(loaded.auth_key, vec![7u8; 256]);
+        assert_eq!(loaded.server_salt, 12345678901234567);
+        assert_eq!(loaded.time_offset, -3);
+        // auth key de 256 bytes sobrevive intacta (não truncar é crítico)
+        assert_eq!(loaded.auth_key.len(), 256);
+        assert!(store.tg_dc_auth(4).unwrap().is_none());
+        // wipe remove sessão, auth e peers de telegram
+        store.wipe_tg_session().unwrap();
+        assert!(store.tg_dc_auth(2).unwrap().is_none());
+    }
+
+    #[test]
+    fn tg_peers_resolve_por_username_e_phone() {
+        let store = Store::open_memory().unwrap();
+        let user = TgPeer {
+            peer_key: tg_peer_key("user", 111),
+            peer_id: 111,
+            kind: "user".into(),
+            access_hash: Some(987654321),
+            username: Some("FulanoDev".into()),
+            phone: Some("+5511987654321".into()),
+            title: None,
+            first_name: Some("Fulano".into()),
+            last_name: Some("Silva".into()),
+            is_bot: false,
+            updated: 1700000000,
+        };
+        store.upsert_tg_peer(&user).unwrap();
+        // case-insensitive no username, com ou sem @
+        let by_user = store.tg_resolve_peer("@fulanodev").unwrap().unwrap();
+        assert_eq!(by_user.peer_id, 111);
+        assert_eq!(by_user.access_hash, Some(987654321));
+        assert_eq!(by_user.display_name().as_deref(), Some("Fulano Silva"));
+        let by_phone = store.tg_resolve_peer("+5511987654321").unwrap().unwrap();
+        assert_eq!(by_phone.peer_key, "tg:user:111");
+        // chave canônica convive nas tabelas compartilhadas de chat/mensagem
+        store.upsert_chat(&user.peer_key, user.display_name().as_deref(), 42).unwrap();
+        let chats = store.list_chats().unwrap();
+        assert_eq!(chats[0].jid, "tg:user:111");
+        // upsert preserva access_hash quando novo valor é None
+        let mut update = user.clone();
+        update.access_hash = None;
+        update.updated = 1700000001;
+        store.upsert_tg_peer(&update).unwrap();
+        let reloaded = store.tg_peer("tg:user:111").unwrap().unwrap();
+        assert_eq!(reloaded.access_hash, Some(987654321), "access_hash preservado");
+    }
+
+    #[test]
+    fn tg_channel_display_name_usa_titulo() {
+        let channel = TgPeer {
+            peer_key: tg_peer_key("channel", 222),
+            peer_id: 222,
+            kind: "channel".into(),
+            access_hash: None,
+            username: None,
+            phone: None,
+            title: Some("Canal Teste".into()),
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            updated: 0,
+        };
+        assert_eq!(channel.display_name().as_deref(), Some("Canal Teste"));
     }
 }
