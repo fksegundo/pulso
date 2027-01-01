@@ -168,6 +168,7 @@ fn parse_bundle(user: &Node) -> Result<PreKeyBundle> {
     if registration_bytes.len() != 4 {
         return Err(ClientError::Internal("registration malformada".into()));
     }
+    #[allow(clippy::expect_used)]
     let registration_id = u32::from_be_bytes(registration_bytes.try_into().expect("4 bytes"));
 
     // alguns servidores aninham dentro de <keys>

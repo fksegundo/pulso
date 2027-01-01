@@ -159,6 +159,7 @@ impl Clone for Client {
 
 fn generate_unique_id() -> String {
     let mut bytes = [0u8; 2];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut bytes).expect("rng");
     let id = u16::from_be_bytes(bytes);
     format!("{id}.")

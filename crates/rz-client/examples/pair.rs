@@ -25,7 +25,11 @@ async fn main() {
         .get(1)
         .map_or_else(|| "rustzap-test.db".into(), Clone::clone);
     let store = Arc::new(rz_store::Store::open(&PathBuf::from(&db_path)).expect("abrir sqlite"));
-    let client = Client::new(store).expect("cliente");
+    let media_dir = PathBuf::from(&db_path)
+        .parent()
+        .map(|d| d.join("media"))
+        .unwrap_or_else(|| PathBuf::from("media"));
+    let client = Client::new(store, media_dir).expect("cliente");
 
     let mut events = client.events();
     let paired = client.is_paired();

@@ -464,7 +464,9 @@ fn spawn_event_bridge(
     let platform = entry.platform;
     match platform {
         Platform::WhatsApp => {
-            let mut rx = live.backend.wa_events().expect("backend whatsapp");
+            let Some(mut rx) = live.backend.wa_events() else {
+                unreachable!("plataforma whatsapp sempre expõe wa_events");
+            };
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
@@ -504,7 +506,9 @@ fn spawn_event_bridge(
             })
         }
         Platform::Telegram => {
-            let mut rx = live.backend.tg_events().expect("backend telegram");
+            let Some(mut rx) = live.backend.tg_events() else {
+                unreachable!("plataforma telegram sempre expõe tg_events");
+            };
             tokio::spawn(async move {
                 loop {
                     match rx.recv().await {
@@ -714,6 +718,7 @@ fn translate_tg(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::registry::AccountRegistry;

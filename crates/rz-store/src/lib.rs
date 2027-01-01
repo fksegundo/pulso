@@ -199,6 +199,7 @@ impl Device {
         let signed_pre_key = rz_signal::KeyPair::generate();
         let noise_key = rz_signal::KeyPair::generate();
         let mut randomness = [0u8; 64];
+        #[allow(clippy::expect_used)]
         getrandom::fill(&mut randomness).expect("rng");
         let signed_pre_key_signature = rz_signal::xeddsa_sign(
             &identity.private,
@@ -206,8 +207,10 @@ impl Device {
             &randomness,
         );
         let mut adv_secret = [0u8; 32];
+        #[allow(clippy::expect_used)]
         getrandom::fill(&mut adv_secret).expect("rng");
         let mut registration = [0u8; 4];
+        #[allow(clippy::expect_used)]
         getrandom::fill(&mut registration).expect("rng");
         Self {
             jid: None,

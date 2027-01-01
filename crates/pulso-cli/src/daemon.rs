@@ -1,14 +1,13 @@
-//! Modo daemon: sessão headless + servidor de controle.
+//! Modo daemon: contas headless + servidor de controle sobre o hub.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use rz_client::{Client, Event};
 use rz_control::ControlServer;
-use rz_store::{Store, StoreError};
+use rz_hub::{AccountEvent, AccountHub, AccountState};
 
-fn default_cli_db() -> PathBuf {
+fn cli_data_dir() -> PathBuf {
     let base = std::env::var("XDG_DATA_HOME").map_or_else(
         |_| {
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
@@ -16,7 +15,7 @@ fn default_cli_db() -> PathBuf {
         },
         PathBuf::from,
     );
-    base.join("pulso-cli").join("pulso-cli.db")
+    base.join("pulso-cli")
 }
 
 fn render_qr(code: &str) -> String {
@@ -30,7 +29,7 @@ fn render_qr(code: &str) -> String {
     )
 }
 
-pub async fn run(db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()> {
+pub async fn run(_db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -38,68 +37,76 @@ pub async fn run(db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()>
         )
         .init();
 
-    let db = db.unwrap_or_else(default_cli_db);
-    if let Some(parent) = db.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("criar {parent:?}"))?;
-    }
-    let store = match Store::open_locked(&db) {
-        Ok(s) => Arc::new(s),
-        Err(StoreError::Locked(p)) => {
-            anyhow::bail!(
-                "o banco {db:?} já está em uso por outra instância (trava {p:?}). \
-                 Duas instâncias na mesma conta corrompem a sessão — feche a outra primeiro."
-            )
-        }
-        Err(e) => return Err(e.into()),
-    };
-    // mídia explicitamente por conta: <dir do banco>/media — mesmo local
-    // que a instalação padrão já usava, sem copiar arquivos existentes.
-    let media_dir = db
-        .parent()
-        .map(|d| d.join("media"))
-        .unwrap_or_else(|| std::path::PathBuf::from("media"));
-    let client = Client::new(Arc::clone(&store), media_dir)?;
+    // migração in-place: o pulso-cli.db legado (conta única) vira a conta
+    // "principal" sem copiar arquivo nenhum — o WAL vai junto por estar
+    // no mesmo diretório do banco original
+    let base = cli_data_dir();
+    let legacy = base.join("pulso-cli.db");
+    let hub = Arc::new(
+        AccountHub::open(
+            &base.join("accounts"),
+            legacy.exists().then_some(legacy.as_path()),
+        )
+        .context("abrir registro de contas")?,
+    );
 
     let server = ControlServer::new(&socket).allow_shutdown(true);
     let shutdown = Arc::clone(&server.shutdown);
     let _server_task = server
-        .spawn(client.clone())
+        .spawn(Arc::clone(&hub))
         .with_context(|| format!("socket de controle {socket:?}"))?;
     tracing::info!("socket de controle em {socket:?}");
 
-    // eventos de pareamento/conexão para o operador (conteúdo de mensagens não é impresso)
-    let mut events = client.events();
+    // eventos de auth/conexão para o operador (conteúdo de mensagens não é impresso)
+    let mut events = hub.events();
     tokio::spawn(async move {
         while let Ok(ev) = events.recv().await {
             match ev {
-                Event::QrCode(code) => {
+                AccountEvent::Qr {
+                    account,
+                    platform,
+                    payload,
+                } => {
                     if json {
-                        println!("{}", serde_json::json!({"event": "qr", "code": code}));
+                        println!(
+                            "{}",
+                            serde_json::json!({"event": "qr", "account": account, "platform": platform, "code": payload})
+                        );
                     } else {
+                        let instr = if platform == rz_hub::Platform::Telegram {
+                            "Telegram → Configurações → Dispositivos → Conectar por QR"
+                        } else {
+                            "WhatsApp → Aparelhos conectados"
+                        };
                         eprintln!(
-                            "\nEscaneie o QR no WhatsApp > Aparelhos conectados:\n{}",
-                            render_qr(&code)
+                            "\n[{account}] Escaneie o QR em {instr}:\n{}",
+                            render_qr(&payload)
                         );
                     }
                 }
-                Event::PairSuccess { jid } => tracing::info!("pareado como {jid}"),
-                Event::PairError(e) => tracing::error!("falha no pareamento: {e}"),
-                Event::Connected => tracing::info!("conectado"),
-                Event::Disconnected { reason } => tracing::warn!("desconectado: {reason}"),
-                Event::LoggedOut => {
-                    tracing::error!("sessão revogada — apague o banco e pareie de novo")
-                }
+                AccountEvent::StateChanged {
+                    account,
+                    platform,
+                    state,
+                } => match state {
+                    AccountState::Connected => {
+                        tracing::info!("[{account}] {platform} conectado");
+                    }
+                    AccountState::Disconnected => {
+                        tracing::warn!("[{account}] desconectado");
+                    }
+                    AccountState::LoggedOut => {
+                        tracing::error!("[{account}] sessão revogada — login necessário de novo");
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
     });
 
-    let connector = client.clone();
-    tokio::spawn(async move {
-        if let Err(e) = connector.connect().await {
-            tracing::error!("falha ao conectar: {e}");
-        }
-    });
+    // conecta o que já estiver registrado; contas novas entram pelo socket
+    hub.connect_all().await;
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -107,7 +114,9 @@ pub async fn run(db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()>
         _ = term.recv() => tracing::info!("SIGTERM recebido"),
         () = shutdown.notified() => tracing::info!("shutdown solicitado pelo socket"),
     }
-    client.disconnect().await;
+    for entry in hub.accounts() {
+        let _ = hub.disconnect_account(Some(&entry.id)).await;
+    }
     let _ = std::fs::remove_file(&socket);
     Ok(())
 }

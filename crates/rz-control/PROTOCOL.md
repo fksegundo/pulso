@@ -18,14 +18,44 @@ Um segundo servidor no mesmo caminho recusa subir (`AddrInUse`).
 {"id": 2, "ok": false, "error": "jid inválido: xx"}
 ```
 
-`id` é opcional e devolvido na resposta. `to`/`chat` aceitam JID completo ou
-só dígitos (viram `@s.whatsapp.net`).
+`id` é opcional e devolvido na resposta.
+
+## Seleção de conta (multi-conta / multi-plataforma)
+
+O servidor opera sobre um `AccountHub` com várias contas WhatsApp e Telegram.
+Toda requisição aceita o campo opcional `"account"`:
+
+```json
+{"id": 3, "account": "trabalho", "cmd": "send_text", "to": "5511999999999", "text": "oi"}
+```
+
+- `"account": "<id ou apelido>"` — mira a conta específica.
+- `"account": "all"` — em `list_chats`, `search` e `subscribe`, agrega todas.
+- omitido — usa a conta padrão do registro.
+
+Em WhatsApp, `to`/`chat` aceitam JID completo ou só dígitos (viram
+`@s.whatsapp.net`). Em Telegram, aceitam `peer_key` (`tg:user:N`,
+`tg:chat:N`, `tg:channel:N`), `@username` ou telefone com DDI.
 
 ## Comandos
 
 | `cmd` | Campos | `data` |
 |---|---|---|
-| `status` | — | `{paired, connected, jid, lid, push_name}` |
+| `status` | — | `{accounts: [{id, label, platform, state, default}]}` |
+| `list_accounts` | — | lista completa das contas |
+| `add_account` | `platform` (`whatsapp\|telegram`), `label`, `tg_api_id?`, `tg_api_hash?` | `{id, label, platform}` |
+| `remove_account` | `target` | `{removed}` |
+| `set_default_account` | `target` | `{default}` |
+| `rename_account` | `target`, `label` | `{renamed, label}` |
+| `connect_account` | — (usa `account` do envelope) | `{connecting}` |
+| `disconnect_account` | — | `{disconnected}` |
+| `logout_account` | — | `{logged_out}` |
+| `tg_auth_qr` | — | `{qr}` (URL `tg://login?token=...`) |
+| `tg_auth_phone` | `phone` | `{sent, state}` |
+| `tg_auth_code` | `code` | `{status}` + `password_hint` se 2FA |
+| `tg_auth_password` | `password` | `{status}` |
+| `tg_auth_bot` | `bot_token` | `{status}` |
+| `forward` | `msg_ids[]`, `to_chat`, `from_account?`, `to_account?` | `{results[]}` |
 | `send_text` | `to`, `text`, `reply_to?` | `{id}` |
 | `send_media` | `to`, `path`, `kind?` (`image\|video\|audio\|ptt\|document\|sticker`), `caption?` | `{id}` |
 | `react` | `to`, `msg_id`, `emoji` | `{id}` |

@@ -39,6 +39,7 @@ pub struct UndecryptableInfo {
 
 pub fn pad_message(plaintext: &[u8]) -> Vec<u8> {
     let mut pad = [0u8; 1];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut pad).expect("rng");
     pad[0] &= 0xF;
     if pad[0] == 0 {
@@ -1998,6 +1999,7 @@ pub fn generate_message_id(client: &Client) -> String {
         data.extend_from_slice(b"@c.us");
     }
     let mut rand = [0u8; 16];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut rand).expect("rng");
     data.extend_from_slice(&rand);
     use sha2::Digest;

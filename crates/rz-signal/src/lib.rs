@@ -28,6 +28,9 @@ pub use wire::{PreKeySignalMessage, SenderKeyDistribution, SenderKeyMessage, Sig
 
 /// Preenche bytes com aleatoriedade do sistema operacional.
 pub(crate) fn random_bytes(out: &mut [u8]) {
+    // sem entropia do SO não há criptografia possível — abortar é a única
+    // resposta segura; getrandom falha apenas em kernels quebrados
+    #[allow(clippy::expect_used)]
     getrandom::fill(out).expect("aleatoriedade do SO indisponível");
 }
 

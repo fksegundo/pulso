@@ -144,7 +144,8 @@ impl CameraStream {
         if bytes.len() != CAM_FRAME_BYTES {
             return Err("frame da câmera incompleto".into());
         }
-        let out = private_outgoing_dir(&self.media_dir).join(format!("pulso-photo-{}.jpg", unix_ms()));
+        let out =
+            private_outgoing_dir(&self.media_dir).join(format!("pulso-photo-{}.jpg", unix_ms()));
         let mut child = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -946,7 +947,11 @@ fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
-fn transcode_bytes_to_png(media_dir: &Path, bytes: &[u8], src_ext: &str) -> Result<PathBuf, String> {
+fn transcode_bytes_to_png(
+    media_dir: &Path,
+    bytes: &[u8],
+    src_ext: &str,
+) -> Result<PathBuf, String> {
     let tmp = private_tmp_dir(media_dir).join(format!("pulso-paste-src-{}.{src_ext}", unix_ms()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("gravar imagem temporária: {e}"))?;
     restrict_file_0600(&tmp);
@@ -974,7 +979,10 @@ fn transcode_bytes_to_png(media_dir: &Path, bytes: &[u8], src_ext: &str) -> Resu
 }
 
 /// Lê a imagem detectada do clipboard e salva em `media/outgoing` em formato pronto para prévia e envio.
-pub fn read_clipboard_image(media_dir: &Path, source: ClipboardImageSource) -> Result<PastedImage, String> {
+pub fn read_clipboard_image(
+    media_dir: &Path,
+    source: ClipboardImageSource,
+) -> Result<PastedImage, String> {
     let (bytes, raw_mime) = match source {
         ClipboardImageSource::WlPaste(mime) => {
             let out = Command::new("wl-paste")
@@ -1045,7 +1053,8 @@ pub fn read_clipboard_image(media_dir: &Path, source: ClipboardImageSource) -> R
             mime: "image/png".to_string(),
         }),
         Err(_) if lower == "image/webp" => {
-            let out = private_outgoing_dir(media_dir).join(format!("pulso-paste-{}.webp", unix_ms()));
+            let out =
+                private_outgoing_dir(media_dir).join(format!("pulso-paste-{}.webp", unix_ms()));
             std::fs::write(&out, &bytes).map_err(|err| format!("salvar imagem colada: {err}"))?;
             restrict_file_0600(&out);
             Ok(PastedImage {

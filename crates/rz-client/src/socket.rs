@@ -23,8 +23,11 @@ pub async fn connect_ws() -> Result<WsStream> {
         .into_client_request()
         .map_err(ClientError::WebSocket)?;
     let headers = request.headers_mut();
+    #[allow(clippy::expect_used)]
     headers.insert("Origin", WS_ORIGIN.parse().expect("origem válida"));
+    #[allow(clippy::expect_used)]
     headers.insert("Cache-Control", "no-cache".parse().expect("válido"));
+    #[allow(clippy::expect_used)]
     headers.insert("Pragma", "no-cache".parse().expect("válido"));
     let (stream, _response) = connect_async(request).await?;
     Ok(stream)

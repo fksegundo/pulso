@@ -2433,29 +2433,31 @@ fn main() -> anyhow::Result<()> {
         let rt = rt_st.clone();
         let notice = notice_st.clone();
         let md_ss_inner = md_ss.clone();
-        std::thread::spawn(move || match media_io::image_to_webp_sticker(&md_ss_inner, &path) {
-            Ok(webp) => {
-                rt.spawn(async move {
-                    let Ok(jid) = jid.parse() else { return };
-                    match rz_client::send_sticker(&client, &jid, &webp).await {
-                        Ok(id) => {
-                            tracing::info!("figurinha enviada {id}");
-                            let _ = client
-                                .store()
-                                .message_set_media_path(&id, &path.to_string_lossy());
-                            let _ = notice.send("reload-chat".to_string());
+        std::thread::spawn(
+            move || match media_io::image_to_webp_sticker(&md_ss_inner, &path) {
+                Ok(webp) => {
+                    rt.spawn(async move {
+                        let Ok(jid) = jid.parse() else { return };
+                        match rz_client::send_sticker(&client, &jid, &webp).await {
+                            Ok(id) => {
+                                tracing::info!("figurinha enviada {id}");
+                                let _ = client
+                                    .store()
+                                    .message_set_media_path(&id, &path.to_string_lossy());
+                                let _ = notice.send("reload-chat".to_string());
+                            }
+                            Err(e) => {
+                                tracing::warn!("falha figurinha: {e}");
+                                let _ = notice.send(format!("falha figurinha: {e}"));
+                            }
                         }
-                        Err(e) => {
-                            tracing::warn!("falha figurinha: {e}");
-                            let _ = notice.send(format!("falha figurinha: {e}"));
-                        }
-                    }
-                });
-            }
-            Err(e) => {
-                let _ = notice.send(e);
-            }
-        });
+                    });
+                }
+                Err(e) => {
+                    let _ = notice.send(e);
+                }
+            },
+        );
     });
 
     let cc_st2 = Arc::clone(&current_chat);

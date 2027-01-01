@@ -96,6 +96,7 @@ fn expand_media_keys(media_key: &[u8], media_type: MediaType) -> Result<MediaKey
 }
 
 fn media_mac(mac_key: &[u8; 32], iv: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
+    #[allow(clippy::expect_used)]
     let mut h = <HmacSha256 as Mac>::new_from_slice(mac_key).expect("hmac");
     h.update(iv);
     h.update(ciphertext);
@@ -355,6 +356,7 @@ pub async fn upload_media(
     media_type: MediaType,
 ) -> Result<UploadResult> {
     let mut media_key = vec![0u8; 32];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut media_key).expect("rng");
     let file_sha256 = Sha256::digest(plaintext).to_vec();
     let keys = expand_media_keys(&media_key, media_type)?;
@@ -418,6 +420,7 @@ pub async fn upload_media(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 

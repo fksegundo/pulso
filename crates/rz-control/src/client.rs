@@ -27,6 +27,8 @@ pub struct ControlClient {
     read: tokio::io::Lines<BufReader<OwnedReadHalf>>,
     write: OwnedWriteHalf,
     next_id: u64,
+    /// Conta alvo das requisições (id ou apelido); None = padrão do servidor.
+    account: Option<String>,
 }
 
 impl ControlClient {
@@ -39,6 +41,7 @@ impl ControlClient {
             read: BufReader::new(r).lines(),
             write,
             next_id: 1,
+            account: None,
         })
     }
 
@@ -47,11 +50,17 @@ impl ControlClient {
         self.next_id += 1;
         let mut line = serde_json::to_vec(&Request {
             id: Some(id),
+            account: self.account.clone(),
             command,
         })?;
         line.push(b'\n');
         self.write.write_all(&line).await?;
         Ok(id)
+    }
+
+    /// Define a conta alvo das próximas requisições.
+    pub fn set_account(&mut self, account: Option<String>) {
+        self.account = account;
     }
 
     /// Executa um comando e devolve o campo `data` da resposta.

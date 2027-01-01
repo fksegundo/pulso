@@ -9,6 +9,7 @@ pub enum Kind {
     Chats,
     Messages,
     Lines,
+    Accounts,
 }
 
 pub fn print(data: &Value, kind: Kind, json: bool) {
@@ -24,23 +25,51 @@ pub fn print(data: &Value, kind: Kind, json: bool) {
                 println!("{data}");
             }
         }
-        Kind::Status => {
-            let get = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("-");
-            let flag = |k: &str| data.get(k).and_then(Value::as_bool).unwrap_or(false);
-            println!("pareado:   {}", if flag("paired") { "sim" } else { "não" });
-            println!(
-                "conectado: {}",
-                if flag("connected") { "sim" } else { "não" }
-            );
-            println!("jid:       {}", get("jid"));
-            println!("nome:      {}", get("push_name"));
+        Kind::Status | Kind::Accounts => {
+            for a in data
+                .get("accounts")
+                .or(Some(data))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let id = a.get("id").and_then(Value::as_str).unwrap_or("");
+                let label = a.get("label").and_then(Value::as_str).unwrap_or("");
+                let platform = a.get("platform").and_then(Value::as_str).unwrap_or("");
+                let state = a.get("state").and_then(Value::as_str).unwrap_or("");
+                let badge = match platform {
+                    "telegram" => "TG",
+                    _ => "WA",
+                };
+                let default = if a.get("default").and_then(Value::as_bool).unwrap_or(false) {
+                    " *"
+                } else {
+                    ""
+                };
+                println!("{id}\t[{badge}]\t{state}\t{label}{default}");
+            }
         }
         Kind::Chats => {
             for c in data.as_array().into_iter().flatten() {
-                let jid = c.get("jid").and_then(Value::as_str).unwrap_or("");
+                let id = c
+                    .get("id")
+                    .or_else(|| c.get("jid"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let name = c.get("name").and_then(Value::as_str).unwrap_or("");
                 let unread = c.get("unread").and_then(Value::as_u64).unwrap_or(0);
-                println!("{jid}\t{unread}\t{name}");
+                let badge = match c.get("platform").and_then(Value::as_str) {
+                    Some("telegram") => "TG",
+                    Some(_) => "WA",
+                    None => "",
+                };
+                let label = c.get("account_label").and_then(Value::as_str).unwrap_or("");
+                let origin = if badge.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{badge}·{label}]\t")
+                };
+                println!("{origin}{id}\t{unread}\t{name}");
             }
         }
         Kind::Messages => {
@@ -52,9 +81,19 @@ pub fn print(data: &Value, kind: Kind, json: bool) {
                 } else {
                     m.get("sender").and_then(Value::as_str).unwrap_or("?")
                 };
-                let kind = m.get("kind").and_then(Value::as_str).unwrap_or("");
+                let kind = m
+                    .get("kind")
+                    .or_else(|| m.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let body = m.get("body").and_then(Value::as_str).unwrap_or("");
-                println!("{ts}\t{id}\t{who}\t[{kind}] {body}");
+                let acct = m.get("account").and_then(Value::as_str).unwrap_or("");
+                let prefix = if acct.is_empty() {
+                    String::new()
+                } else {
+                    format!("{acct}\t")
+                };
+                println!("{prefix}{ts}\t{id}\t{who}\t[{kind}] {body}");
             }
         }
         Kind::Lines => {

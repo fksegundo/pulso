@@ -35,6 +35,7 @@ struct ExpandedKeys {
 
 fn expand_keys(key_data: &[u8]) -> ExpandedKeys {
     let mut out = [0u8; 160];
+    #[allow(clippy::expect_used)]
     rz_signal::crypto::hkdf_sha256_zero_salt(key_data, b"WhatsApp Mutation Keys", &mut out)
         .expect("hkdf 160 bytes");
     let mut k = ExpandedKeys {
@@ -59,6 +60,7 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
     use hmac::{Hmac, Mac};
     use sha2::Sha512;
+    #[allow(clippy::expect_used)]
     let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("hmac key");
     for part in parts {
         mac.update(part);

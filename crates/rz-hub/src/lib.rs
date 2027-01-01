@@ -16,7 +16,7 @@ mod forward;
 mod hub;
 mod registry;
 
-pub use backend::{AccountBackend, BackendKind};
+pub use backend::{AccountBackend, BackendKind, MediaKind};
 pub use error::{HubError, Result};
 pub use event::{AccountEvent, UnifiedChat, UnifiedMessage};
 pub use hub::AccountHub;

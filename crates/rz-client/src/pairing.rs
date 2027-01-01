@@ -69,6 +69,7 @@ pub(crate) async fn handle_pair_success(
 
     // valida o HMAC com o segredo adv local
     let adv_secret = client.device().adv_secret;
+    #[allow(clippy::expect_used)]
     let mut mac = <HmacSha256 as Mac>::new_from_slice(&adv_secret).expect("hmac");
     mac.update(details);
     let expected = mac.finalize().into_bytes();
@@ -112,6 +113,7 @@ pub(crate) async fn handle_pair_success(
     device_msg.extend_from_slice(&local_identity.public);
     device_msg.extend_from_slice(&account_sig_key);
     let mut randomness = [0u8; 64];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut randomness).expect("rng");
     let device_sig = rz_signal::xeddsa_sign(&local_identity.private, &device_msg, &randomness);
 
