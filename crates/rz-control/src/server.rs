@@ -1,10 +1,13 @@
-//! Servidor de controle: executa `Command`s contra um `Client` e transmite
-//! eventos. Reutilizado pelo desktop e pelo daemon do `pulso-cli`.
+//! Servidor de controle: executa `Command`s contra um `AccountHub`.
+//!
+//! Transmite eventos unificados. Compartilhado pelo desktop e pelo daemon
+//! do `pulso-cli` — cada requisição escolhe a conta por id/apelido ou cai
+//! na conta padrão.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rz_client::{Client, Event, Jid};
+use rz_hub::{AccountHub, Platform};
 use serde_json::{json, Value};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -48,11 +51,12 @@ impl ControlServer {
         self
     }
 
-    /// Faz o bind e inicia o loop de aceitação numa task tokio.
+    /// Faz o bind e inicia o loop de aceitação numa task tokio, operando
+    /// sobre o `AccountHub` (multi-conta, multi-plataforma).
     /// O diretório pai fica em 0700, o socket em 0600 e cada cliente é validado
     /// por `SO_PEERCRED` (`peer_uid == getuid()`).
     #[allow(unsafe_code)]
-    pub fn spawn(self, client: Client) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    pub fn spawn(self, hub: Arc<AccountHub>) -> std::io::Result<tokio::task::JoinHandle<()>> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let my_uid = unsafe { libc::getuid() };
         if let Some(parent) = self.socket_path.parent() {
@@ -63,7 +67,10 @@ impl ControlServer {
             } else if (meta.mode() & 0o1000) == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!("diretório pai {parent:?} não pertence ao usuário atual"),
+                    format!(
+                        "diretório pai {} não pertence ao usuário atual",
+                        parent.display()
+                    ),
                 ));
             }
         }
@@ -71,18 +78,18 @@ impl ControlServer {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
                 format!(
-                    "já existe um servidor de controle ativo em {:?}",
-                    self.socket_path
+                    "já existe um servidor de controle ativo em {}",
+                    self.socket_path.display()
                 ),
             ));
         }
-        // socket órfão de execução anterior; a trava do banco já garante
-        // que não há outro dono vivo da sessão
+        // socket órfão de execução anterior; o flock dos bancos já garante
+        // que não há outro dono vivo das contas
         let _ = std::fs::remove_file(&self.socket_path);
         let listener = UnixListener::bind(&self.socket_path)?;
         std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600))?;
         let ctx = Arc::new(Ctx {
-            client,
+            hub,
             shutdown: self.shutdown,
             allow_shutdown: self.allow_shutdown,
             notice: self.notice,
@@ -124,7 +131,7 @@ impl ControlServer {
 }
 
 struct Ctx {
-    client: Client,
+    hub: Arc<AccountHub>,
     shutdown: Arc<Notify>,
     allow_shutdown: bool,
     notice: Option<NoticeFn>,
@@ -172,12 +179,9 @@ async fn handle_conn(stream: UnixStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
             .await?;
             return Ok(());
         }
-        let line = match std::str::from_utf8(&buf) {
-            Ok(s) => s,
-            Err(_) => {
-                write_json(&mut write, &Response::failure(None, "UTF-8 inválido")).await?;
-                continue;
-            }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            write_json(&mut write, &Response::failure(None, "UTF-8 inválido")).await?;
+            continue;
         };
         if line.trim().is_empty() {
             continue;
@@ -199,9 +203,9 @@ async fn handle_conn(stream: UnixStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
                 &Response::success(req.id, json!({"subscribed": true})),
             )
             .await?;
-            return stream_events(&mut write, &ctx.client, chat, events).await;
+            return stream_events(&mut write, &ctx.hub, req.account, chat, events).await;
         }
-        let resp = match execute(&ctx, req.command).await {
+        let resp = match execute(&ctx, req.account.as_deref(), req.command).await {
             Ok(data) => Response::success(req.id, data),
             Err(e) => Response::failure(req.id, e),
         };
@@ -212,14 +216,29 @@ async fn handle_conn(stream: UnixStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
 
 async fn stream_events(
     write: &mut tokio::net::unix::OwnedWriteHalf,
-    client: &Client,
+    hub: &AccountHub,
+    account: Option<String>,
     chat: Option<String>,
     names: Vec<String>,
 ) -> std::io::Result<()> {
-    let mut rx = client.events();
+    let mut rx = hub.events();
+    let want_all = account.as_deref() == Some("all");
     loop {
         match rx.recv().await {
             Ok(ev) => {
+                // filtro por conta: "all" ou None passam tudo; id/apelido filtra
+                if !want_all && account.is_some() {
+                    let want = account.as_deref().unwrap_or_default();
+                    // resolve apelido→id pelo envelope (o hub sempre emite id)
+                    let matches = crate::events::event_account(&ev) == want
+                        || hub.accounts().iter().any(|a| {
+                            a.label.eq_ignore_ascii_case(want)
+                                && crate::events::event_account(&ev) == a.id
+                        });
+                    if !matches {
+                        continue;
+                    }
+                }
                 if !names.is_empty() && !names.iter().any(|n| n == event_name(&ev)) {
                     continue;
                 }
@@ -238,10 +257,6 @@ async fn stream_events(
     }
 }
 
-fn parse_jid(s: &str) -> Result<Jid, String> {
-    s.trim().parse().map_err(|_| format!("jid inválido: {s}"))
-}
-
 fn guess_kind(mime: &str) -> MediaKind {
     if mime.starts_with("image/") {
         MediaKind::Image
@@ -254,33 +269,134 @@ fn guess_kind(mime: &str) -> MediaKind {
     }
 }
 
-async fn execute(ctx: &Ctx, cmd: Command) -> Result<Value, String> {
-    let client = &ctx.client;
-    let store = client.store();
+fn hub_media_kind(k: MediaKind) -> rz_hub::MediaKind {
+    use rz_hub::MediaKind as H;
+    match k {
+        MediaKind::Image => H::Image,
+        MediaKind::Video => H::Video,
+        MediaKind::Audio => H::Audio,
+        MediaKind::Ptt => H::Voice,
+        MediaKind::Document => H::Document,
+        MediaKind::Sticker => H::Sticker,
+    }
+}
+
+fn parse_platform(s: &str) -> Result<Platform, String> {
+    s.parse::<Platform>().map_err(|e| e.to_string())
+}
+
+async fn execute(ctx: &Ctx, account: Option<&str>, cmd: Command) -> Result<Value, String> {
+    let hub = &ctx.hub;
+    let err = |e: rz_hub::HubError| e.to_string();
     match cmd {
         Command::Status => {
-            let dev = client.device();
-            Ok(json!({
-                "paired": client.is_paired(),
-                "connected": client.is_logged_in(),
-                "jid": dev.jid,
-                "lid": dev.lid,
-                "push_name": dev.push_name,
-            }))
+            let accounts: Vec<Value> = hub
+                .accounts_with_state()
+                .iter()
+                .map(|(e, st)| {
+                    json!({
+                        "id": e.id,
+                        "label": e.label,
+                        "platform": e.platform.as_str(),
+                        "state": st.name(),
+                        "default": hub.default_account().is_some_and(|d| d.id == e.id),
+                    })
+                })
+                .collect();
+            Ok(json!({ "accounts": accounts }))
+        }
+        Command::ListAccounts => {
+            let accounts: Vec<Value> = hub
+                .accounts_with_state()
+                .iter()
+                .map(|(e, st)| {
+                    json!({
+                        "id": e.id,
+                        "label": e.label,
+                        "platform": e.platform.as_str(),
+                        "state": st.name(),
+                        "db_path": e.db_path,
+                        "media_dir": e.media_dir,
+                        "default": hub.default_account().is_some_and(|d| d.id == e.id),
+                        "created_at": e.created_at,
+                    })
+                })
+                .collect();
+            Ok(json!(accounts))
+        }
+        Command::AddAccount {
+            platform,
+            label,
+            tg_api_id,
+            tg_api_hash,
+        } => {
+            let p = parse_platform(&platform)?;
+            // env vars como fallback — conveniência operacional documentada
+            let api_id = tg_api_id.or_else(|| {
+                std::env::var("PULSO_TG_API_ID")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+            });
+            let api_hash = tg_api_hash.or_else(|| std::env::var("PULSO_TG_API_HASH").ok());
+            let entry = hub.add_account(p, &label, api_id, api_hash).map_err(err)?;
+            Ok(json!({"id": entry.id, "label": entry.label, "platform": p.as_str()}))
+        }
+        Command::RemoveAccount { target } => {
+            let entry = hub.remove_account(&target).await.map_err(err)?;
+            Ok(json!({"removed": entry.id}))
+        }
+        Command::SetDefaultAccount { target } => {
+            hub.set_default_account(&target).map_err(err)?;
+            Ok(json!({"default": target}))
+        }
+        Command::RenameAccount { target, label } => {
+            hub.rename_account(&target, &label).map_err(err)?;
+            Ok(json!({"renamed": target, "label": label}))
+        }
+        Command::ConnectAccount => {
+            hub.connect_account(account).await.map_err(err)?;
+            Ok(json!({"connecting": true}))
+        }
+        Command::DisconnectAccount => {
+            hub.disconnect_account(account).await.map_err(err)?;
+            Ok(json!({"disconnected": true}))
+        }
+        Command::LogoutAccount => {
+            hub.logout_account(account).await.map_err(err)?;
+            Ok(json!({"logged_out": true}))
+        }
+        Command::TgAuthQr => {
+            let backend = hub.backend(account).map_err(err)?;
+            let url = backend.tg_auth_qr().await.map_err(err)?;
+            Ok(json!({"qr": url, "hint": "escaneie em Telegram → Dispositivos"}))
+        }
+        Command::TgAuthPhone { phone } => {
+            let backend = hub.backend(account).map_err(err)?;
+            backend.tg_auth_phone(&phone).await.map_err(err)?;
+            Ok(json!({"sent": true, "state": "tg_awaiting_code"}))
+        }
+        Command::TgAuthCode { code } => {
+            let backend = hub.backend(account).map_err(err)?;
+            let outcome = backend.tg_auth_code(&code).await.map_err(err)?;
+            Ok(auth_outcome_json(outcome))
+        }
+        Command::TgAuthPassword { password } => {
+            let backend = hub.backend(account).map_err(err)?;
+            let outcome = backend.tg_auth_password(&password).await.map_err(err)?;
+            Ok(auth_outcome_json(outcome))
+        }
+        Command::TgAuthBot { bot_token } => {
+            let backend = hub.backend(account).map_err(err)?;
+            let outcome = backend.tg_auth_bot(&bot_token).await.map_err(err)?;
+            Ok(auth_outcome_json(outcome))
         }
         Command::SendText { to, text, reply_to } => {
-            let jid = parse_jid(&to)?;
+            let backend = hub.backend(account).map_err(err)?;
             let id = if let Some(quoted) = reply_to {
-                let qsender = store
-                    .message_by_id(&quoted)
-                    .ok()
-                    .flatten()
-                    .map_or_else(|| to.clone(), |m| m.sender);
-                rz_client::send_text_reply(client, &jid, &text, &quoted, &qsender).await
+                backend.send_reply(&to, &text, &quoted).await.map_err(err)?
             } else {
-                rz_client::send_text(client, &jid, &text).await
-            }
-            .map_err(|e| e.to_string())?;
+                backend.send_text(&to, &text).await.map_err(err)?
+            };
             ctx.notify("reload-chat");
             Ok(json!({ "id": id }))
         }
@@ -290,7 +406,7 @@ async fn execute(ctx: &Ctx, cmd: Command) -> Result<Value, String> {
             kind,
             caption,
         } => {
-            let jid = parse_jid(&to)?;
+            let backend = hub.backend(account).map_err(err)?;
             let data = tokio::fs::read(&path)
                 .await
                 .map_err(|e| format!("ler {path}: {e}"))?;
@@ -298,63 +414,65 @@ async fn execute(ctx: &Ctx, cmd: Command) -> Result<Value, String> {
                 .first_or_octet_stream()
                 .to_string();
             let kind = kind.unwrap_or_else(|| guess_kind(&mime));
-            let cap = caption.as_deref();
-            let res = match kind {
-                MediaKind::Image => rz_client::send_image(client, &jid, &data, &mime, cap).await,
-                MediaKind::Video => rz_client::send_video(client, &jid, &data, &mime, cap).await,
-                MediaKind::Audio => rz_client::send_audio(client, &jid, &data, &mime, false).await,
-                MediaKind::Ptt => rz_client::send_audio(client, &jid, &data, &mime, true).await,
-                MediaKind::Sticker => rz_client::send_sticker(client, &jid, &data).await,
-                MediaKind::Document => {
-                    let name = Path::new(&path)
-                        .file_name()
-                        .map_or_else(|| "arquivo".into(), |n| n.to_string_lossy().into_owned());
-                    rz_client::send_document(client, &jid, &data, &mime, &name, cap).await
-                }
-            };
-            let id = res.map_err(|e| e.to_string())?;
-            let _ = store.message_set_media_path(&id, &path);
+            let filename = Path::new(&path)
+                .file_name()
+                .map_or_else(|| "arquivo".into(), |n| n.to_string_lossy().into_owned());
+            let id = backend
+                .send_media(
+                    &to,
+                    hub_media_kind(kind),
+                    &data,
+                    caption.as_deref().unwrap_or(""),
+                    &mime,
+                    &filename,
+                )
+                .await
+                .map_err(err)?;
+            let _ = backend.store().message_set_media_path(&id, &path);
             ctx.notify("reload-chat");
             Ok(json!({ "id": id }))
         }
         Command::React { to, msg_id, emoji } => {
-            let jid = parse_jid(&to)?;
-            let id = rz_client::send_reaction(client, &jid, &msg_id, &jid, &emoji, true)
+            let backend = hub.backend(account).map_err(err)?;
+            backend
+                .send_reaction(&to, &msg_id, &emoji)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(err)?;
             ctx.notify("reload-chat");
-            Ok(json!({ "id": id }))
+            Ok(json!({ "ok": true }))
         }
         Command::Edit { to, msg_id, text } => {
-            let jid = parse_jid(&to)?;
-            let id = rz_client::send_edit(client, &jid, &msg_id, &text)
+            let backend = hub.backend(account).map_err(err)?;
+            backend
+                .edit_message(&to, &msg_id, &text)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(err)?;
             ctx.notify("reload-chat");
-            Ok(json!({ "id": id }))
+            Ok(json!({ "ok": true }))
         }
         Command::Revoke { to, msg_id } => {
-            let jid = parse_jid(&to)?;
-            let id = rz_client::send_revoke(client, &jid, &msg_id, true)
+            let backend = hub.backend(account).map_err(err)?;
+            backend
+                .delete_messages(&to, &[msg_id], true)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(err)?;
             ctx.notify("reload-chat");
-            Ok(json!({ "id": id }))
+            Ok(json!({ "ok": true }))
         }
         Command::ListChats {
             limit,
             unread,
             filter,
         } => {
+            let all = account == Some("all");
             let needle = filter.map(|f| f.to_lowercase());
-            let chats: Vec<_> = store
-                .list_chats()
-                .map_err(|e| e.to_string())?
+            let chats: Vec<_> = hub
+                .list_chats(account, all)
                 .into_iter()
                 .filter(|c| !unread || c.unread > 0)
                 .filter(|c| {
                     needle.as_ref().is_none_or(|n| {
-                        c.jid.to_lowercase().contains(n)
+                        c.id.to_lowercase().contains(n)
                             || c.name
                                 .as_deref()
                                 .is_some_and(|x| x.to_lowercase().contains(n))
@@ -365,95 +483,152 @@ async fn execute(ctx: &Ctx, cmd: Command) -> Result<Value, String> {
             serde_json::to_value(chats).map_err(|e| e.to_string())
         }
         Command::ListMessages { chat, limit } => {
-            let msgs = store
-                .messages_for_chat(&chat, limit.unwrap_or(50), None)
-                .map_err(|e| e.to_string())?;
+            let acct = resolve_account_id(hub, account)?;
+            let msgs = hub
+                .messages(&acct, &chat, None, limit.unwrap_or(50))
+                .map_err(err)?;
             serde_json::to_value(msgs).map_err(|e| e.to_string())
         }
         Command::Search { query, limit } => {
-            let msgs = store
-                .search_messages(&query, limit.unwrap_or(20))
-                .map_err(|e| e.to_string())?;
+            let all = account == Some("all");
+            let msgs = hub.search(account, all, &query, limit.unwrap_or(20));
             serde_json::to_value(msgs).map_err(|e| e.to_string())
         }
         Command::CreateGroup { subject, members } => {
-            let jids = members
-                .iter()
-                .map(|m| parse_jid(m))
-                .collect::<Result<Vec<_>, _>>()?;
-            let gid = rz_client::create_group(client, &subject, &jids)
+            let backend = hub.backend(account).map_err(err)?;
+            let gid = backend
+                .create_group(&subject, &members)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(err)?;
             ctx.notify("reload-chats");
             Ok(json!({ "group": gid }))
         }
         Command::GroupMembers { group } => {
-            let jid = parse_jid(&group)?;
-            let members = rz_client::group_members(client, &jid)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(json!(members
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()))
+            let backend = hub.backend(account).map_err(err)?;
+            match backend.as_whatsapp() {
+                Some(c) => {
+                    let jid = parse_jid(&group)?;
+                    let members = rz_client::group_members(c, &jid)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!(members
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()))
+                }
+                None => Err("group_members ainda não exposto no backend telegram".into()),
+            }
         }
         Command::Backfill { chat } => {
-            let msgs = store
-                .messages_for_chat(&chat, 40, None)
+            let backend = hub.backend(account).map_err(err)?;
+            if let Some(c) = backend.as_whatsapp() {
+                let msgs = backend
+                    .store()
+                    .messages_for_chat(&chat, 40, None)
+                    .map_err(|e| e.to_string())?;
+                let oldest = msgs
+                    .last()
+                    .ok_or("chat sem mensagem âncora para backfill")?;
+                rz_client::history::request_history_on_demand(
+                    c,
+                    &chat,
+                    &oldest.msg_id,
+                    oldest.from_me,
+                    oldest.ts,
+                    50,
+                )
+                .await
                 .map_err(|e| e.to_string())?;
-            let oldest = msgs
-                .last()
-                .ok_or("chat sem mensagem âncora para backfill")?;
-            rz_client::history::request_history_on_demand(
-                client,
-                &chat,
-                &oldest.msg_id,
-                oldest.from_me,
-                oldest.ts,
-                50,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            Ok(json!({ "requested": true }))
+                Ok(json!({ "requested": true }))
+            } else {
+                let n = backend.backfill(&chat, 50).await.map_err(err)?;
+                Ok(json!({ "imported": n }))
+            }
+        }
+        Command::Forward {
+            msg_ids,
+            from_account,
+            to_chat,
+            to_account,
+        } => {
+            let from = resolve_account_id(hub, from_account.as_deref().or(account))?;
+            let to_acct = resolve_account_id(hub, to_account.as_deref().or(Some(&from)))?;
+            let outcomes = hub
+                .forward(&from, &msg_ids, &to_acct, &to_chat)
+                .await
+                .map_err(err)?;
+            let sent: Vec<Value> = outcomes
+                .iter()
+                .map(|o| {
+                    json!({
+                        "source_msg_id": o.source_msg_id,
+                        "dest_msg_id": o.dest_msg_id,
+                        "error": o.error,
+                    })
+                })
+                .collect();
+            ctx.notify("reload-chat");
+            Ok(json!({ "results": sent }))
         }
         Command::Subscribe { .. } => {
             Err("subscribe só é válido como primeiro comando da conexão".into())
         }
         Command::DebugDownload { msg_id } => {
-            let raw = store
-                .message_raw(&msg_id)
-                .map_err(|e| e.to_string())?
-                .ok_or("mensagem sem raw no banco")?;
-            let path = rz_client::debug_download_media(client, &raw, &msg_id)
-                .await
-                .map_err(|e| e.to_string())?;
+            let backend = hub.backend(account).map_err(err)?;
+            let chat = backend
+                .store()
+                .message_by_id(&msg_id)
+                .ok()
+                .flatten()
+                .map(|m| m.chat_jid)
+                .unwrap_or_default();
+            let path = backend.download_media(&chat, &msg_id).await.map_err(err)?;
             Ok(json!({ "path": path }))
         }
         Command::DebugProbe { jids } => {
+            let backend = hub.backend(account).map_err(err)?;
+            let Some(c) = backend.as_whatsapp() else {
+                return Err("probe é diagnóstico exclusivo do whatsapp".into());
+            };
             let parsed = jids
                 .iter()
                 .map(|j| parse_jid(j))
                 .collect::<Result<Vec<_>, _>>()?;
-            let bundles = rz_client::prekey::fetch_prekeys(client, &parsed)
+            let bundles = rz_client::prekey::fetch_prekeys(c, &parsed)
                 .await
                 .map_err(|e| e.to_string())?;
             let out: Vec<Value> = bundles
                 .into_iter()
                 .map(|(j, b)| {
-                    let hex: String = b.identity.iter().map(|x| format!("{x:02x}")).collect();
+                    let hex: String = {
+                        use std::fmt::Write as _;
+                        b.identity.iter().fold(String::new(), |mut acc, x| {
+                            let _ = write!(acc, "{x:02x}");
+                            acc
+                        })
+                    };
                     json!({ "jid": j.to_string(), "identity": hex })
                 })
                 .collect();
             Ok(Value::Array(out))
         }
         Command::DebugTctoken { jid } => {
+            let backend = hub.backend(account).map_err(err)?;
+            let Some(c) = backend.as_whatsapp() else {
+                return Err("tctoken é diagnóstico exclusivo do whatsapp".into());
+            };
             let user = jid.split('@').next().unwrap_or(&jid).to_string();
             let lid = if jid.ends_with("@lid") {
                 user
             } else {
-                store.lid_for_pn(&user).ok().flatten().unwrap_or(user)
+                backend
+                    .store()
+                    .lid_for_pn(&user)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(user)
             };
-            rz_client::issue_privacy_token_forced(client, &lid).await;
+            rz_client::issue_privacy_token_forced(c, &lid).await;
             Ok(json!({ "requested": true }))
         }
         Command::Shutdown => {
@@ -467,6 +642,38 @@ async fn execute(ctx: &Ctx, cmd: Command) -> Result<Value, String> {
     }
 }
 
-/// Evita aviso de import não usado quando `Event` só aparece em assinaturas.
-#[allow(dead_code)]
-fn _assert_event(_: &Event) {}
+fn auth_outcome_json(outcome: rz_telegram::AuthOutcome) -> Value {
+    use rz_telegram::AuthOutcome as A;
+    match outcome {
+        A::Done => json!({ "status": "authorized" }),
+        A::NeedPassword { hint } => json!({
+            "status": "tg_awaiting_password",
+            "password_hint": hint,
+        }),
+        A::NeedCode => json!({
+            "status": "tg_awaiting_code",
+            "hint": "código incorreto ou expirado — tente novamente",
+        }),
+    }
+}
+
+/// Resolve id/apelido/None para o id canônico da conta.
+fn resolve_account_id(hub: &AccountHub, account: Option<&str>) -> Result<String, String> {
+    match account {
+        None => hub
+            .default_account()
+            .map(|e| e.id)
+            .ok_or_else(|| "nenhuma conta registrada".into()),
+        Some("all") => Err("este comando exige uma conta específica, não 'all'".into()),
+        Some(needle) => hub
+            .accounts()
+            .into_iter()
+            .find(|e| e.id == needle || e.label.eq_ignore_ascii_case(needle))
+            .map(|e| e.id)
+            .ok_or_else(|| format!("conta não encontrada: {needle}")),
+    }
+}
+
+fn parse_jid(s: &str) -> Result<rz_client::Jid, String> {
+    s.trim().parse().map_err(|_| format!("jid inválido: {s}"))
+}

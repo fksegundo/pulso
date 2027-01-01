@@ -33,11 +33,31 @@ pulso-cli send 5511999999999 "olá do terminal"
 pulso-cli listen --json     # eventos em tempo real (NDJSON)
 ```
 
+## Multi-conta e Telegram
+
+O daemon gerencia várias contas simultâneas de WhatsApp e Telegram:
+
+```bash
+pulso-cli account add whatsapp "pessoal"
+pulso-cli account add telegram "trabalho" --tg-api-id 12345 --tg-api-hash abcdef
+pulso-cli account list
+pulso-cli account login trabalho     # interativo: QR, telefone+código+2FA ou bot token
+pulso-cli -a trabalho send @fulano "oi"     # ou PULSO_ACCOUNT=trabalho
+pulso-cli chats --all                # caixa unificada com badges WA/TG
+pulso-cli forward <ID> --to <chat> --to-account pessoal   # cross-plataforma!
+```
+
+Credenciais de API do Telegram (`api_id`/`api_hash` de
+[my.telegram.org](https://my.telegram.org)) também podem vir das variáveis
+`PULSO_TG_API_ID` / `PULSO_TG_API_HASH`.
+
 ## Opções globais
 
 | Opção | Descrição |
 |---|---|
 | `--socket <path>` / `PULSO_SOCKET` | Socket de controle alvo |
+| `-a, --account <conta>` / `PULSO_ACCOUNT` | Conta alvo por id ou apelido |
+| `--all` | Agrega todas as contas em `chats`, `search` e `listen` |
 | `--json` | Saída JSON (scripts/agentes) |
 
 ## Comandos

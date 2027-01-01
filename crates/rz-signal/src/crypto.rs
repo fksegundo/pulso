@@ -1,4 +1,4 @@
-//! Primitivas de derivação e cifragem do Signal Protocol (HKDF/HMAC/AES-CBC).
+//! Primitivas de derivação e cifragem do Signal Protocol (`HKDF`/HMAC/AES-CBC).
 
 use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes::Aes256;
@@ -12,6 +12,9 @@ use crate::error::{Result, SignalError};
 type HmacSha256 = Hmac<Sha256>;
 
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    // new_from_slice só falha com tamanho inválido — HMAC aceita qualquer
+    // tamanho de chave, então o erro é inalcançável por construção
+    #[allow(clippy::expect_used)]
     let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC aceita qualquer tamanho");
     for part in parts {
         mac.update(part);
@@ -19,7 +22,7 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-/// HKDF-SHA256 RFC 5869.
+/// `HKDF`-SHA256 RFC 5869.
 pub fn hkdf_sha256(salt: &[u8], input: &[u8], info: &[u8], output: &mut [u8]) -> Result<()> {
     Hkdf::<Sha256>::new(Some(salt), input)
         .expand(info, output)

@@ -2,6 +2,7 @@
 //!
 //! Ver `PROTOCOL.md` para a especificação.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 pub mod client;
 pub mod events;
 pub mod paths;

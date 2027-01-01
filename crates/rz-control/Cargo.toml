@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 rz-client = { path = "../rz-client" }
+rz-hub = { path = "../rz-hub" }
+rz-telegram = { path = "../rz-telegram" }
 rz-store = { path = "../rz-store" }
 tokio = { version = "1", features = ["net", "io-util", "sync", "rt", "macros", "fs"] }
 serde = { version = "1", features = ["derive"] }

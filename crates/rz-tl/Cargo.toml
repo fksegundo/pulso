@@ -1,0 +1,14 @@
+[package]
+name = "rz-tl"
+description = "Codec e schema Type Language do Telegram MTProto (sans-io)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flate2 = "1"
+thiserror = "2"
+
+[lints]
+workspace = true

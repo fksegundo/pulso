@@ -1,6 +1,8 @@
-//! Appstate sync: estado cifrado do servidor com contatos, pins, mutes,
-//! arquivamentos e configurações. O telefone compartilha as chaves via
-//! protocol message após o pareamento; cada mutação é AES-CBC + HMAC.
+//! Appstate sync: estado cifrado do servidor.
+//!
+//! Contatos, pins, mutes, arquivamentos e configurações. O telefone
+//! compartilha as chaves via protocol message após o pareamento; cada
+//! mutação é AES-CBC + HMAC.
 //!
 //! Divergência consciente do whatsmeow: não validamos o LT-Hash de 128
 //! bytes do snapshot (a cadeia de integridade global). As mutações em si
@@ -21,8 +23,8 @@ pub const PATCH_REGULAR_HIGH: &str = "regular_high";
 pub const PATCH_REGULAR: &str = "regular";
 pub const PATCH_REGULAR_LOW: &str = "regular_low";
 
-/// Chaves expandidas de uma appstate key: HKDF-256 sem salt,
-/// info "WhatsApp Mutation Keys", 160 bytes em 5 fatias.
+/// Chaves expandidas de uma appstate key: `HKDF`-256 sem salt,
+/// info "`WhatsApp` Mutation Keys", 160 bytes em 5 fatias.
 struct ExpandedKeys {
     index: [u8; 32],
     value_encryption: [u8; 32],
@@ -35,6 +37,7 @@ struct ExpandedKeys {
 
 fn expand_keys(key_data: &[u8]) -> ExpandedKeys {
     let mut out = [0u8; 160];
+    #[allow(clippy::expect_used)]
     rz_signal::crypto::hkdf_sha256_zero_salt(key_data, b"WhatsApp Mutation Keys", &mut out)
         .expect("hkdf 160 bytes");
     let mut k = ExpandedKeys {
@@ -59,6 +62,7 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 fn hmac_sha512(key: &[u8], parts: &[&[u8]]) -> [u8; 64] {
     use hmac::{Hmac, Mac};
     use sha2::Sha512;
+    #[allow(clippy::expect_used)]
     let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("hmac key");
     for part in parts {
         mac.update(part);
@@ -203,8 +207,7 @@ pub async fn fetch_appstate(client: &Client, name: &str, full_sync: bool) -> Res
             found = true;
             has_more = coll
                 .attr_string("has_more_patches")
-                .map(|v| v == "true")
-                .unwrap_or(false);
+                .is_some_and(|v| v == "true");
 
             // snapshot completo (primeira sync)
             if let Some(snapshot_node) = coll.get_child("snapshot") {
@@ -223,7 +226,7 @@ pub async fn fetch_appstate(client: &Client, name: &str, full_sync: bool) -> Res
                         continue;
                     }
                     if let Some(bytes) = patch_node.content_bytes() {
-                        let (n, v) = apply_patch(client, bytes).await?;
+                        let (n, v) = apply_patch(client, bytes)?;
                         total += n;
                         if v > 0 {
                             set_appstate_version(client, name, v);
@@ -243,7 +246,6 @@ pub async fn fetch_appstate(client: &Client, name: &str, full_sync: bool) -> Res
 }
 
 fn find_collections(node: &Node) -> Vec<&Node> {
-    let mut out = Vec::new();
     fn scan<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
         if node.tag == "collection" {
             out.push(node);
@@ -252,6 +254,7 @@ fn find_collections(node: &Node) -> Vec<&Node> {
             scan(child, out);
         }
     }
+    let mut out = Vec::new();
     scan(node, &mut out);
     out
 }
@@ -326,7 +329,7 @@ async fn apply_snapshot(client: &Client, blob_ref_bytes: &[u8]) -> Result<(usize
     Ok((applied, version))
 }
 
-/// Varre as mutações atrás de key_ids que não temos e pede ao telefone.
+/// Varre as mutações atrás de `key_ids` que não temos e pede ao telefone.
 fn request_missing_keys(client: &Client, mutations: &[wa::SyncdMutation]) {
     let mut missing: Vec<Vec<u8>> = Vec::new();
     for mutation in mutations {
@@ -355,7 +358,7 @@ fn request_missing_keys(client: &Client, mutations: &[wa::SyncdMutation]) {
     }
 }
 
-async fn apply_patch(client: &Client, patch_bytes: &[u8]) -> Result<(usize, u64)> {
+fn apply_patch(client: &Client, patch_bytes: &[u8]) -> Result<(usize, u64)> {
     let patch = wa::SyncdPatch::decode(patch_bytes).map_err(|_| ClientError::ProtoDecode)?;
     request_missing_keys(client, &patch.mutations);
     let mut applied = 0;
@@ -483,7 +486,7 @@ fn apply_action(client: &Client, mutation: &DecodedMutation) {
 }
 
 /// Pede as chaves de appstate aos nossos outros aparelhos. O telefone
-/// responde com um app_state_sync_key_share.
+/// responde com um `app_state_sync_key_share`.
 pub async fn request_appstate_keys(client: &Client, key_ids: &[Vec<u8>]) -> Result<()> {
     let keys: Vec<wa::message::AppStateSyncKeyId> = key_ids
         .iter()
@@ -504,10 +507,12 @@ pub async fn request_appstate_keys(client: &Client, key_ids: &[Vec<u8>]) -> Resu
         .map(|_| ())
 }
 
-/// Sync inicial após login: coleções essenciais. Falhas aqui não derrubam
-/// o cliente — o app funciona sem nomes, só fica mais feio.
-/// Roda uma passada de sync. Retorna true quando todas as coleções
-/// fecharam sem pendências — false significa que vale tentar de novo.
+/// Sync inicial após login: coleções essenciais.
+///
+/// Falhas aqui não derrubam o cliente — o app funciona sem nomes, só
+/// fica mais feio. Roda uma passada de sync. Retorna true quando todas
+/// as coleções fecharam sem pendências — false significa que vale
+/// tentar de novo.
 pub async fn initial_sync(client: &Client) -> bool {
     // cada fetch re-pede as chaves ausentes automaticamente, então uma
     // única passada basta por tentativa — nada de espera interna

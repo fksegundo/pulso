@@ -430,6 +430,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "base16ct"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1025,6 +1031,18 @@ name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+
+[[package]]
+name = "crypto-bigint"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96272c2ff28b807e09250b180ad1fb7889a3258f7455759b5c3c58b719467130"
+dependencies = [
+ "num-traits",
+ "rand_core 0.6.4",
+ "serdect",
+ "subtle",
+]
 
 [[package]]
 name = "crypto-common"
@@ -3432,6 +3450,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 
 [[package]]
+name = "pbkdf2"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
+dependencies = [
+ "digest",
+ "hmac",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3699,6 +3727,7 @@ dependencies = [
  "qrcode",
  "rz-client",
  "rz-control",
+ "rz-hub",
  "rz-store",
  "serde_json",
  "tokio",
@@ -4269,7 +4298,9 @@ dependencies = [
  "rfd",
  "rz-client",
  "rz-control",
+ "rz-hub",
  "rz-store",
+ "rz-telegram",
  "serde_json",
  "sha2",
  "slint",
@@ -4331,12 +4362,48 @@ dependencies = [
  "libc",
  "mime_guess",
  "rz-client",
+ "rz-hub",
  "rz-store",
+ "rz-telegram",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "rz-hub"
+version = "0.3.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "rz-client",
+ "rz-store",
+ "rz-telegram",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "rz-mtproto"
+version = "0.3.1"
+dependencies = [
+ "aes",
+ "crypto-bigint",
+ "getrandom 0.4.4",
+ "hex",
+ "hmac",
+ "pbkdf2",
+ "rz-tl",
+ "sha1",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.24",
+ "zeroize",
 ]
 
 [[package]]
@@ -4393,6 +4460,31 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "zeroize",
+]
+
+[[package]]
+name = "rz-telegram"
+version = "0.3.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "rz-mtproto",
+ "rz-store",
+ "rz-tl",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "rz-tl"
+version = "0.3.1"
+dependencies = [
+ "flate2",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4504,6 +4596,16 @@ dependencies = [
  "form_urlencoded",
  "itoa",
  "ryu",
+ "serde",
+]
+
+[[package]]
+name = "serdect"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f42f67da2385b51a5f9652db9c93d78aeaf7610bf5ec366080b6de810604af53"
+dependencies = [
+ "base16ct",
  "serde",
 ]
 

@@ -1,6 +1,6 @@
-//! Chaves curve25519 e assinaturas XEdDSA.
+//! Chaves curve25519 e assinaturas `XEdDSA`.
 //!
-//! Implementação XEdDSA escrita para o Rustzap sobre curve25519-dalek,
+//! Implementação `XEdDSA` escrita para o Rustzap sobre `curve25519-dalek`,
 //! seguindo a especificação pública da Signal e usando como referência de
 //! comportamento a implementação MIT do projeto whatsapp-rust.
 
@@ -71,7 +71,7 @@ pub fn agreement(private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32]> {
 /// Escalar Ed25519 a partir da chave privada curve25519 com clamping X25519.
 fn clamped_scalar(private: &[u8; 32]) -> Scalar {
     let mut clamped = Zeroizing::new(*private);
-    clamped[0] &= 248;
+    clamped[0] &= 0xf8;
     clamped[31] = (clamped[31] & 127) | 64;
     Scalar::from_bytes_mod_order(*clamped)
 }
@@ -85,7 +85,7 @@ fn scalar_hash(parts: &[&[u8]]) -> Scalar {
     Scalar::from_bytes_mod_order_wide(&digest)
 }
 
-/// Assinatura XEdDSA da mensagem com a chave privada.
+/// Assinatura `XEdDSA` da mensagem com a chave privada.
 ///
 /// O bit de sinal de x do ponto público é normalizado para 0, como a
 /// especificação exige: se o ponto tiver sinal 1, usa-se o escalar negado.
@@ -112,7 +112,7 @@ pub fn xeddsa_sign(private: &[u8; 32], message: &[u8], randomness: &[u8; 64]) ->
     signature
 }
 
-/// Verificação XEdDSA. A chave pública é o montgomery u; a conversão usa o
+/// Verificação `XEdDSA`. A chave pública é o montgomery u; a conversão usa o
 /// bit de sinal transportado no byte superior da assinatura.
 pub fn xeddsa_verify(public: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Result<()> {
     let point = MontgomeryPoint(*public)
@@ -167,14 +167,16 @@ pub fn decode_public(bytes: &[u8]) -> Result<[u8; 32]> {
 /// Verifica se um montgomery u é canônico e de ordem prima (não degenerado).
 pub fn is_canonical_public_key(public: &[u8; 32]) -> bool {
     let point = MontgomeryPoint(*public);
-    match point.to_edwards(0) {
-        Some(ed) => !ed.is_small_order() && ed.is_torsion_free(),
-        None => false,
-    }
+    point
+        .to_edwards(0)
+        .is_some_and(|ed| !ed.is_small_order() && ed.is_torsion_free())
 }
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

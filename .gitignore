@@ -11,3 +11,5 @@ AppDir/
 dist/
 backups/
 AGENTS.md
+.env
+.env.*

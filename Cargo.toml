@@ -10,6 +10,10 @@ members = [
     "crates/rz-proto",
     "crates/rz-signal",
     "crates/rz-store",
+    "crates/rz-tl",
+    "crates/rz-mtproto",
+    "crates/rz-telegram",
+    "crates/rz-hub",
 ]
 
 [workspace.package]
@@ -42,6 +46,16 @@ cast_lossless = "allow"
 cast_possible_wrap = "allow"
 future_not_send = "allow"
 redundant_pub_crate = "allow"
+# nursery ruidoso nos padrões rusqlite/locks deste workspace: a ordem de
+# drop já é a correta e a sugestão de drop() explícito não agrega segurança
+significant_drop_tightening = "allow"
+# os backends multi-conta despacham por enum e os futuros ficam grandes por
+# natureza (~23KB); cada task já é heap-allocated no spawn, então Box::pin em
+# dezenas de call sites seria churn sem ganho mensurável
+large_futures = "allow"
+# os loops de evento da UI e os handlers de protocolo são monolíticos por
+# arquitetura (Slint callbacks / stanzas); dividir por dividir não agrega
+too_many_lines = "allow"
 
 
 [profile.dev.package."*"]

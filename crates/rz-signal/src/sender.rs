@@ -132,10 +132,11 @@ impl SenderKeyRecord {
     pub fn process_distribution(&mut self, input: &[u8]) -> Result<()> {
         let distribution = SenderKeyDistribution::decode(input)?;
         // Um estado já conhecido preserva posição e chaves puladas.
+        let dist_signing_public = distribution.signing_key;
         let retained = self
             .states
             .iter()
-            .position(|s| s.id == distribution.id && s.signing_public == distribution.signing_key)
+            .position(|s| s.id == distribution.id && s.signing_public == dist_signing_public)
             .map(|i| self.states.remove(i));
         self.states.retain(|s| s.id != distribution.id);
         let state = retained.unwrap_or(SenderKeyState {
@@ -263,6 +264,9 @@ fn state_from_proto(p: pb::SenderKeyState) -> Result<SenderKeyState> {
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

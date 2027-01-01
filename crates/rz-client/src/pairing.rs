@@ -19,7 +19,10 @@ const ADV_DEVICE_SIGNATURE_PREFIX: &[u8] = &[6, 1];
 /// Monta a string do QR code no formato atual:
 /// `https://wa.me/settings/linked_devices#ref,noise,identidade,adv,tipo`.
 pub(crate) fn make_qr_data(shared: &Arc<Shared>, ref_bytes: &[u8]) -> String {
-    let device = shared.device.read().unwrap_or_else(|e| e.into_inner());
+    let device = shared
+        .device
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let b64 = base64::engine::general_purpose::STANDARD;
     let noise = b64.encode(device.noise_key.public);
     let identity = b64.encode(device.identity.public);
@@ -37,7 +40,7 @@ pub(crate) async fn handle_pair_success(
 ) -> Result<()> {
     let device_identity_bytes = pair_success
         .get_child("device-identity")
-        .and_then(|c| c.content_bytes().map(|b| b.to_vec()))
+        .and_then(|c| c.content_bytes().map(<[u8]>::to_vec))
         .ok_or_else(|| ClientError::Pairing("sem device-identity".into()))?;
     let jid_str = pair_success
         .get_child("device")
@@ -69,6 +72,7 @@ pub(crate) async fn handle_pair_success(
 
     // valida o HMAC com o segredo adv local
     let adv_secret = client.device().adv_secret;
+    #[allow(clippy::expect_used)]
     let mut mac = <HmacSha256 as Mac>::new_from_slice(&adv_secret).expect("hmac");
     mac.update(details);
     let expected = mac.finalize().into_bytes();
@@ -112,6 +116,7 @@ pub(crate) async fn handle_pair_success(
     device_msg.extend_from_slice(&local_identity.public);
     device_msg.extend_from_slice(&account_sig_key);
     let mut randomness = [0u8; 64];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut randomness).expect("rng");
     let device_sig = rz_signal::xeddsa_sign(&local_identity.private, &device_msg, &randomness);
 
@@ -156,10 +161,10 @@ pub(crate) async fn handle_pair_success(
     let platform_clone = platform.clone();
     let jid_clone = jid_str.clone();
     client.update_device(move |d| {
-        d.jid = Some(jid_clone.clone());
-        d.lid = lid_clone.clone();
-        d.business_name = business_clone.clone();
-        d.platform = platform_clone.clone();
+        d.jid = Some(jid_clone);
+        d.lid = lid_clone;
+        d.business_name = business_clone;
+        d.platform = platform_clone;
         d.account = Some(account_bytes);
     })?;
 

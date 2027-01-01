@@ -15,7 +15,7 @@ pub enum MediaKind {
 }
 
 /// Comando enviado pelo cliente.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     Status,
@@ -75,6 +75,60 @@ pub enum Command {
     Backfill {
         chat: String,
     },
+    /// Lista as contas registradas com plataforma e estado.
+    ListAccounts,
+    /// Registra nova conta. Telegram exige `tg_api_id`/`tg_api_hash`.
+    AddAccount {
+        platform: String,
+        label: String,
+        #[serde(default)]
+        tg_api_id: Option<i32>,
+        #[serde(default)]
+        tg_api_hash: Option<String>,
+    },
+    RemoveAccount {
+        target: String,
+    },
+    SetDefaultAccount {
+        target: String,
+    },
+    RenameAccount {
+        target: String,
+        label: String,
+    },
+    ConnectAccount,
+    DisconnectAccount,
+    LogoutAccount,
+    /// Login Telegram por QR — devolve a URL `tg://login?token=...`.
+    TgAuthQr,
+    /// Envia código de login para o telefone (Telegram).
+    TgAuthPhone {
+        phone: String,
+    },
+    /// Valida o código recebido (SMS/app).
+    TgAuthCode {
+        code: String,
+    },
+    /// Valida a senha 2FA (nuvem) via SRP.
+    TgAuthPassword {
+        password: String,
+    },
+    /// Autentica como bot do Telegram.
+    TgAuthBot {
+        bot_token: String,
+    },
+    /// Encaminha mensagens entre chats — inclusive cross-account e
+    /// cross-plataforma (`WhatsApp` ↔ Telegram).
+    Forward {
+        msg_ids: Vec<String>,
+        /// conta de origem das mensagens (padrão: a da requisição)
+        #[serde(default)]
+        from_account: Option<String>,
+        to_chat: String,
+        /// conta de destino (padrão: mesma da origem)
+        #[serde(default)]
+        to_account: Option<String>,
+    },
     /// Transforma a conexão num fluxo de eventos (NDJSON), opcionalmente
     /// filtrado por chat e/ou por tipos de evento.
     Subscribe {
@@ -99,17 +153,21 @@ pub enum Command {
     },
 }
 
-/// Requisição: `id` opcional é devolvido na resposta.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+/// Requisição: `id` opcional é devolvido na resposta. `account` escolhe a
+/// conta alvo por id ou apelido — `"all"` em listagens/busca/subscribe
+/// agrega todas; `None` usa a conta padrão.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Request {
     #[serde(default)]
     pub id: Option<u64>,
+    #[serde(default)]
+    pub account: Option<String>,
     #[serde(flatten)]
     pub command: Command,
 }
 
 /// Resposta a uma requisição.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Response {
     #[serde(default)]
     pub id: Option<u64>,
@@ -158,6 +216,7 @@ mod tests {
                 reply_to: None
             }
         );
+        assert!(req.account.is_none());
         let back = serde_json::to_string(&req).expect("ser");
         let again: Request = serde_json::from_str(&back).expect("parse2");
         assert_eq!(again, req);

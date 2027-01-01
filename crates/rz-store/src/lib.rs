@@ -4,6 +4,7 @@
 //! em repouso fica a cargo do sistema de arquivos do usuário — o banco fica
 //! em diretório 0700 e nunca entra em logs.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -123,6 +124,46 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
     INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
 END;
+CREATE TABLE IF NOT EXISTS tg_session (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    user_id INTEGER,
+    username TEXT,
+    phone TEXT,
+    display_name TEXT,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    dc INTEGER NOT NULL DEFAULT 0,
+    pts INTEGER NOT NULL DEFAULT 0,
+    qts INTEGER NOT NULL DEFAULT 0,
+    seq INTEGER NOT NULL DEFAULT 0,
+    date INTEGER NOT NULL DEFAULT 0,
+    api_id INTEGER,
+    api_hash TEXT
+);
+CREATE TABLE IF NOT EXISTS tg_dc_auth (
+    dc INTEGER PRIMARY KEY,
+    auth_key BLOB NOT NULL,
+    server_salt INTEGER NOT NULL,
+    time_offset INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tg_peers (
+    peer_key TEXT PRIMARY KEY,
+    peer_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    access_hash INTEGER,
+    username TEXT,
+    phone TEXT,
+    title TEXT,
+    first_name TEXT,
+    last_name TEXT,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    updated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tg_peers_username ON tg_peers(username COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_tg_peers_phone ON tg_peers(phone);
+UPDATE chats
+   SET last_ts = COALESCE((SELECT MAX(ts) FROM messages WHERE messages.chat_jid = chats.jid), 0)
+ WHERE last_ts = 0
+   AND EXISTS (SELECT 1 FROM messages WHERE messages.chat_jid = chats.jid);
 ";
 
 /// Credenciais do dispositivo — tudo que o pareamento produz e o login reusa.
@@ -163,6 +204,7 @@ impl Device {
         let signed_pre_key = rz_signal::KeyPair::generate();
         let noise_key = rz_signal::KeyPair::generate();
         let mut randomness = [0u8; 64];
+        #[allow(clippy::expect_used)]
         getrandom::fill(&mut randomness).expect("rng");
         let signed_pre_key_signature = rz_signal::xeddsa_sign(
             &identity.private,
@@ -170,8 +212,10 @@ impl Device {
             &randomness,
         );
         let mut adv_secret = [0u8; 32];
+        #[allow(clippy::expect_used)]
         getrandom::fill(&mut adv_secret).expect("rng");
         let mut registration = [0u8; 4];
+        #[allow(clippy::expect_used)]
         getrandom::fill(&mut registration).expect("rng");
         Self {
             jid: None,
@@ -192,7 +236,7 @@ impl Device {
 }
 
 /// Acesso thread-safe ao banco. Métodos são síncronos e rápidos; o cliente
-/// isola operações pesadas em spawn_blocking quando necessário.
+/// isola operações pesadas em `spawn_blocking` quando necessário.
 pub struct Store {
     conn: Mutex<Connection>,
     /// trava de instância única (flock em `<db>.lock`); solta no drop ou
@@ -205,6 +249,7 @@ impl Store {
     /// corrompem o ratchet Signal. O `flock` é do inode e o kernel o solta
     /// mesmo com `kill -9`. Nunca apague `<db>.lock` com instância viva.
     #[allow(unsafe_code)]
+    #[allow(clippy::used_underscore_binding)] // _lock é guard RAII: escrito uma vez, segurado pela vida do Store
     pub fn open_locked(path: &Path) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
@@ -278,7 +323,10 @@ impl Store {
     // ---------- device ----------
 
     pub fn device(&self) -> Result<Option<Device>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let row = conn
             .query_row(
                 "SELECT jid, lid, registration_id, identity_pub, identity_priv,
@@ -357,7 +405,10 @@ impl Store {
     }
 
     pub fn save_device(&self, d: &Device) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO device (id, jid, lid, registration_id, identity_pub, identity_priv,
                                  spk_id, spk_pub, spk_priv, spk_sig, noise_pub, noise_priv,
@@ -395,12 +446,16 @@ impl Store {
 
     /// Remove identidade do dispositivo (logout) — apaga tudo vinculado à conta.
     pub fn wipe_account(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute_batch(
             "DELETE FROM device; DELETE FROM prekeys; DELETE FROM sessions;
              DELETE FROM identities; DELETE FROM sender_keys; DELETE FROM lid_map;
              DELETE FROM app_state_keys; DELETE FROM app_state_versions;
-             DELETE FROM chats; DELETE FROM messages; DELETE FROM kv;",
+             DELETE FROM chats; DELETE FROM messages; DELETE FROM kv;
+             DELETE FROM tg_session; DELETE FROM tg_dc_auth; DELETE FROM tg_peers;",
         )?;
         Ok(())
     }
@@ -408,7 +463,10 @@ impl Store {
     // ---------- prekeys ----------
 
     pub fn store_prekey(&self, id: u32, key: &rz_signal::KeyPair, uploaded: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT OR REPLACE INTO prekeys (id, pub, priv, uploaded) VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -422,7 +480,10 @@ impl Store {
     }
 
     pub fn prekey(&self, id: u32) -> Result<Option<rz_signal::KeyPair>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.query_row(
             "SELECT pub, priv FROM prekeys WHERE id = ?1",
             params![id],
@@ -450,13 +511,19 @@ impl Store {
     }
 
     pub fn delete_prekey(&self, id: u32) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute("DELETE FROM prekeys WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     pub fn last_prekey_id(&self) -> Result<u32> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row("SELECT MAX(id) FROM prekeys", [], |row| {
                 row.get::<_, Option<u32>>(0)
@@ -465,7 +532,10 @@ impl Store {
     }
 
     pub fn unuploaded_prekey_count(&self) -> Result<u32> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM prekeys WHERE uploaded = 0",
             [],
@@ -474,7 +544,10 @@ impl Store {
     }
 
     pub fn mark_prekeys_uploaded(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute("UPDATE prekeys SET uploaded = 1 WHERE uploaded = 0", [])?;
         Ok(())
     }
@@ -482,7 +555,10 @@ impl Store {
     // ---------- sessões signal ----------
 
     pub fn session(&self, address: &str) -> Result<Option<rz_signal::SessionRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT record FROM sessions WHERE address = ?1",
@@ -501,7 +577,10 @@ impl Store {
     }
 
     pub fn save_session(&self, address: &str, record: &rz_signal::SessionRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT OR REPLACE INTO sessions (address, record) VALUES (?1, ?2)",
             params![address, record.encode()],
@@ -510,7 +589,10 @@ impl Store {
     }
 
     pub fn delete_session(&self, address: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute("DELETE FROM sessions WHERE address = ?1", params![address])?;
         Ok(())
     }
@@ -518,7 +600,10 @@ impl Store {
     // ---------- identidades ----------
 
     pub fn identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT key FROM identities WHERE address = ?1",
@@ -533,7 +618,10 @@ impl Store {
     }
 
     pub fn save_identity(&self, address: &str, key: &[u8; 32]) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT OR REPLACE INTO identities (address, key) VALUES (?1, ?2)",
             params![address, key.as_slice()],
@@ -542,7 +630,10 @@ impl Store {
     }
 
     pub fn delete_identity(&self, address: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "DELETE FROM identities WHERE address = ?1",
             params![address],
@@ -557,7 +648,10 @@ impl Store {
         group: &str,
         sender: &str,
     ) -> Result<Option<rz_signal::SenderKeyRecord>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bytes: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT record FROM sender_keys WHERE group_id = ?1 AND sender = ?2",
@@ -581,7 +675,10 @@ impl Store {
         sender: &str,
         record: &rz_signal::SenderKeyRecord,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT OR REPLACE INTO sender_keys (group_id, sender, record) VALUES (?1, ?2, ?3)",
             params![group, sender, record.encode()],
@@ -592,7 +689,10 @@ impl Store {
     // ---------- mapa PN<->LID ----------
 
     pub fn lid_for_pn(&self, pn: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row(
                 "SELECT lid FROM lid_map WHERE pn = ?1",
@@ -603,7 +703,10 @@ impl Store {
     }
 
     pub fn pn_for_lid(&self, lid: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row(
                 "SELECT pn FROM lid_map WHERE lid = ?1",
@@ -614,7 +717,10 @@ impl Store {
     }
 
     pub fn save_lid_mapping(&self, pn: &str, lid: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT OR REPLACE INTO lid_map (pn, lid) VALUES (?1, ?2)",
             params![pn, lid],
@@ -625,7 +731,10 @@ impl Store {
     // ---------- conversas e mensagens ----------
 
     pub fn upsert_chat(&self, jid: &str, name: Option<&str>, last_ts: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO chats (jid, name, last_ts) VALUES (?1, ?2, ?3)
              ON CONFLICT (jid) DO UPDATE SET
@@ -636,8 +745,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn chats(&self) -> Result<Vec<(String, Option<String>, i64, u32)>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn chats(&self) -> Result<Vec<ChatRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt =
             conn.prepare("SELECT jid, name, last_ts, unread FROM chats ORDER BY last_ts DESC")?;
         let rows = stmt.query_map([], |row| {
@@ -655,8 +767,26 @@ impl Store {
         Ok(out)
     }
 
+    pub fn chat_exists(&self, jid: &str) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM chats WHERE jid = ?1 LIMIT 1",
+                params![jid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn chat_name(&self, jid: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row(
                 "SELECT name FROM chats WHERE jid = ?1",
@@ -667,7 +797,10 @@ impl Store {
     }
 
     pub fn chat_set_unread(&self, jid: &str, unread: u32) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "UPDATE chats SET unread = ?2 WHERE jid = ?1",
             params![jid, unread],
@@ -676,7 +809,10 @@ impl Store {
     }
 
     pub fn list_chats(&self) -> Result<Vec<ChatSummary>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT jid, name, last_ts, unread, pinned, archived FROM chats
              ORDER BY pinned DESC, last_ts DESC",
@@ -691,12 +827,15 @@ impl Store {
                 archived: row.get::<_, i64>(5)? != 0,
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn insert_message(&self, msg: &StoredMessage) -> Result<bool> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changed = conn.execute(
             "INSERT OR IGNORE INTO messages
                 (chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body)
@@ -720,7 +859,10 @@ impl Store {
     }
 
     pub fn chat_set_mute(&self, jid: &str, until: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO chats (jid, mute_until, last_ts) VALUES (?1, ?2, 0)
              ON CONFLICT(jid) DO UPDATE SET mute_until = ?2",
@@ -730,7 +872,10 @@ impl Store {
     }
 
     pub fn chat_set_archived(&self, jid: &str, archived: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO chats (jid, archived, last_ts) VALUES (?1, ?2, 0)
              ON CONFLICT(jid) DO UPDATE SET archived = ?2",
@@ -740,7 +885,10 @@ impl Store {
     }
 
     pub fn chat_set_pinned(&self, jid: &str, pinned: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO chats (jid, pinned, last_ts) VALUES (?1, ?2, 0)
              ON CONFLICT(jid) DO UPDATE SET pinned = ?2",
@@ -750,7 +898,10 @@ impl Store {
     }
 
     pub fn chat_inc_unread(&self, jid: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT INTO chats (jid, unread) VALUES (?1, 1)
              ON CONFLICT(jid) DO UPDATE SET unread = unread + 1",
@@ -760,7 +911,10 @@ impl Store {
     }
 
     pub fn unread_message_ids(&self, chat_jid: &str, limit: u32) -> Result<Vec<String>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT msg_id FROM messages WHERE chat_jid = ?1 AND from_me = 0
              ORDER BY ts DESC LIMIT ?2",
@@ -774,11 +928,13 @@ impl Store {
     }
 
     pub fn save_appstate_key(&self, key_id: &[u8], key_data: &[u8]) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs() as i64);
         conn.execute(
             "INSERT OR REPLACE INTO app_state_keys (key_id, key_data, ts) VALUES (?1, ?2, ?3)",
             params![key_id, key_data, now],
@@ -787,7 +943,10 @@ impl Store {
     }
 
     pub fn appstate_key(&self, key_id: &[u8]) -> Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare("SELECT key_data FROM app_state_keys WHERE key_id = ?1")?;
         let mut rows = stmt.query(params![key_id])?;
         Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
@@ -800,7 +959,10 @@ impl Store {
     /// uma, e trocar de emoji substitui a anterior. Guardamos um mapa
     /// JSON remetente→emoji; a UI agrega na hora de exibir.
     pub fn message_set_reaction(&self, msg_id: &str, sender: &str, emoji: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current: Option<String> = conn
             .query_row(
                 "SELECT reactions FROM messages WHERE msg_id = ?1",
@@ -833,7 +995,10 @@ impl Store {
     }
 
     pub fn message_delete(&self, msg_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "UPDATE messages SET body = NULL, type = 'revoked' WHERE msg_id = ?1",
             params![msg_id],
@@ -843,13 +1008,32 @@ impl Store {
 
     /// Remove a mensagem apenas localmente ("apagar para mim").
     pub fn message_delete_local(&self, msg_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute("DELETE FROM messages WHERE msg_id = ?1", params![msg_id])?;
         Ok(())
     }
 
+    /// Remove a mensagem apenas localmente escopada por chat (evita colisão de `msg_id` entre canais Telegram).
+    pub fn message_delete_local_in_chat(&self, chat_jid: &str, msg_id: &str) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "DELETE FROM messages WHERE chat_jid = ?1 AND msg_id = ?2",
+            params![chat_jid, msg_id],
+        )?;
+        Ok(())
+    }
+
     pub fn message_edit_body(&self, msg_id: &str, body: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "UPDATE messages SET body = ?2 WHERE msg_id = ?1",
             params![msg_id, body],
@@ -857,8 +1041,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn message_edit_body_in_chat(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+        body: &str,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE messages SET body = ?3 WHERE chat_jid = ?1 AND msg_id = ?2",
+            params![chat_jid, msg_id, body],
+        )?;
+        Ok(())
+    }
+
     pub fn message_set_status(&self, msg_id: &str, status: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // recibos chegam fora de ordem — o status só avança na hierarquia,
         // nunca regride (read não volta para delivered, etc.)
         conn.execute(
@@ -881,7 +1085,10 @@ impl Store {
     }
 
     pub fn message_set_media_path(&self, msg_id: &str, path: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "UPDATE messages SET media_path = ?2 WHERE msg_id = ?1",
             params![msg_id, path],
@@ -889,8 +1096,63 @@ impl Store {
         Ok(())
     }
 
+    pub fn message_set_media_path_in_chat(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+        path: &str,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE messages SET media_path = ?3 WHERE chat_jid = ?1 AND msg_id = ?2",
+            params![chat_jid, msg_id, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn message_by_chat_and_id(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+    ) -> Result<Option<StoredMessage>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
+                 FROM messages WHERE chat_jid = ?1 AND msg_id = ?2 LIMIT 1",
+                params![chat_jid, msg_id],
+                |row| {
+                    Ok(StoredMessage {
+                        chat_jid: row.get(0)?,
+                        msg_id: row.get(1)?,
+                        sender: row.get(2)?,
+                        ts: row.get(3)?,
+                        from_me: row.get::<_, i64>(4)? != 0,
+                        kind: row.get(5)?,
+                        body: row.get(6)?,
+                        raw: row.get(7)?,
+                        media_path: row.get(8)?,
+                        status: row.get(9)?,
+                        quoted_id: row.get(10).ok().flatten(),
+                        quoted_body: row.get(11).ok().flatten(),
+                        reactions: row.get(12).ok().flatten(),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     pub fn message_by_id(&self, msg_id: &str) -> Result<Option<StoredMessage>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row(
                 "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
@@ -918,7 +1180,10 @@ impl Store {
     }
 
     pub fn message_raw(&self, msg_id: &str) -> Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row(
                 "SELECT raw FROM messages WHERE msg_id = ?1 ORDER BY ts DESC LIMIT 1",
@@ -934,7 +1199,10 @@ impl Store {
         limit: u32,
         before_ts: Option<i64>,
     ) -> Result<Vec<StoredMessage>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut stmt = conn.prepare(
             "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
              FROM messages
@@ -959,7 +1227,7 @@ impl Store {
                 reactions: row.get(12).ok().flatten(),
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
     pub fn search_messages(&self, query: &str, limit: u32) -> Result<Vec<StoredMessage>> {
@@ -967,7 +1235,10 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fts_query) = build_fts5_query(q) {
             let mut stmt = conn.prepare(
                 "SELECT m.chat_jid, m.msg_id, m.sender, m.ts, m.from_me, m.type, m.body, m.raw, m.media_path, m.status, m.quoted_id, m.quoted_body, m.reactions
@@ -978,7 +1249,7 @@ impl Store {
                  ORDER BY m.ts DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![fts_query, limit], map_stored_message)?;
-            let results: Vec<StoredMessage> = rows.filter_map(|r| r.ok()).collect();
+            let results: Vec<StoredMessage> = rows.filter_map(std::result::Result::ok).collect();
             if !results.is_empty() {
                 return Ok(results);
             }
@@ -992,7 +1263,7 @@ impl Store {
              ORDER BY ts DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![pattern, limit], map_stored_message)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
     pub fn search_messages_in_chat(
@@ -1005,7 +1276,10 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(fts_query) = build_fts5_query(q) {
             let mut stmt = conn.prepare(
                 "SELECT m.chat_jid, m.msg_id, m.sender, m.ts, m.from_me, m.type, m.body, m.raw, m.media_path, m.status, m.quoted_id, m.quoted_body, m.reactions
@@ -1016,7 +1290,7 @@ impl Store {
                  ORDER BY m.ts ASC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![fts_query, chat_jid, limit], map_stored_message)?;
-            let results: Vec<StoredMessage> = rows.filter_map(|r| r.ok()).collect();
+            let results: Vec<StoredMessage> = rows.filter_map(std::result::Result::ok).collect();
             if !results.is_empty() {
                 return Ok(results);
             }
@@ -1030,15 +1304,18 @@ impl Store {
              ORDER BY ts ASC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![chat_jid, pattern, limit], map_stored_message)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.filter_map(std::result::Result::ok).collect())
     }
 
-    /// Lista/busca contatos conhecidos do WhatsApp (tabela `chats` + `pushname:*` em `kv`)
+    /// Lista/busca contatos conhecidos do `WhatsApp` (tabela `chats` + `pushname:*` em `kv`)
     /// por nome ou número, deduplicados por JID canônico.
     pub fn search_contacts(&self, query: &str, limit: usize) -> Result<Vec<(String, String)>> {
         let needle = query.trim().to_lowercase();
-        let needle_digits: String = needle.chars().filter(|c| c.is_ascii_digit()).collect();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let needle_digits: String = needle.chars().filter(char::is_ascii_digit).collect();
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut lid_to_pn: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
@@ -1104,13 +1381,16 @@ impl Store {
                     if user.is_empty() || name.is_empty() || user.contains(':') {
                         continue;
                     }
-                    let jid = if let Some(pn) = lid_to_pn.get(user) {
-                        format!("{pn}@s.whatsapp.net")
-                    } else if known_lids.contains(user) {
-                        format!("{user}@lid")
-                    } else {
-                        format!("{user}@s.whatsapp.net")
-                    };
+                    let jid = lid_to_pn.get(user).map_or_else(
+                        || {
+                            if known_lids.contains(user) {
+                                format!("{user}@lid")
+                            } else {
+                                format!("{user}@s.whatsapp.net")
+                            }
+                        },
+                        |pn| format!("{pn}@s.whatsapp.net"),
+                    );
                     by_jid.entry(jid).or_insert(name);
                 }
             }
@@ -1130,7 +1410,7 @@ impl Store {
             })
             .collect();
 
-        results.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        results.sort_by_key(|a| a.1.to_lowercase());
         results.truncate(limit);
         Ok(results)
     }
@@ -1148,13 +1428,19 @@ impl Store {
     }
 
     pub fn kv_delete(&self, key: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
         Ok(())
     }
 
     pub fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(conn
             .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
                 // tolera valores gravados como TEXT (edição manual do banco)
@@ -1169,13 +1455,368 @@ impl Store {
     }
 
     pub fn kv_set(&self, key: &str, value: &[u8]) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         conn.execute(
             "INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)",
             params![key, value],
         )?;
         Ok(())
     }
+
+    // ---------- telegram: sessão, auth keys por DC e peers ----------
+
+    pub fn save_tg_session(&self, sess: &TgSession) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT OR REPLACE INTO tg_session
+             (id, user_id, username, phone, display_name, is_bot, dc,
+              pts, qts, seq, date, api_id, api_hash)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                sess.user_id,
+                sess.username,
+                sess.phone,
+                sess.display_name,
+                sess.is_bot as i64,
+                sess.dc,
+                sess.pts,
+                sess.qts,
+                sess.seq,
+                sess.date,
+                sess.api_id,
+                sess.api_hash,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn tg_session(&self) -> Result<Option<TgSession>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT user_id, username, phone, display_name, is_bot, dc,
+                        pts, qts, seq, date, api_id, api_hash
+                 FROM tg_session WHERE id = 1",
+                [],
+                |row| {
+                    Ok(TgSession {
+                        user_id: row.get(0)?,
+                        username: row.get(1)?,
+                        phone: row.get(2)?,
+                        display_name: row.get(3)?,
+                        is_bot: row.get::<_, i64>(4)? != 0,
+                        dc: row.get(5)?,
+                        pts: row.get(6)?,
+                        qts: row.get(7)?,
+                        seq: row.get(8)?,
+                        date: row.get(9)?,
+                        api_id: row.get(10)?,
+                        api_hash: row.get(11)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Atualiza apenas os cursores de updates — caminho quente a cada lote.
+    pub fn tg_save_update_cursors(&self, pts: i64, qts: i64, seq: i64, date: i64) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO tg_session (id, pts, qts, seq, date) VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET pts = ?1, qts = ?2, seq = ?3, date = ?4",
+            params![pts, qts, seq, date],
+        )?;
+        Ok(())
+    }
+
+    pub fn wipe_tg_session(&self) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute_batch(
+            "DELETE FROM tg_session; DELETE FROM tg_dc_auth; DELETE FROM tg_peers;",
+        )?;
+        Ok(())
+    }
+
+    /// Persiste a auth key de um DC. Nunca logar `auth.auth_key`.
+    pub fn save_tg_dc_auth(&self, auth: &TgDcAuth) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT OR REPLACE INTO tg_dc_auth (dc, auth_key, server_salt, time_offset)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                auth.dc,
+                auth.auth_key.as_slice(),
+                auth.server_salt,
+                auth.time_offset
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn tg_dc_auth(&self, dc: i32) -> Result<Option<TgDcAuth>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT auth_key, server_salt, time_offset FROM tg_dc_auth WHERE dc = ?1",
+                params![dc],
+                |row| {
+                    Ok(TgDcAuth {
+                        dc,
+                        auth_key: row.get::<_, Vec<u8>>(0)?,
+                        server_salt: row.get(1)?,
+                        time_offset: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Todos os DCs com auth key — o pool multi-DC de download/upload usa.
+    pub fn tg_dc_auths(&self) -> Result<Vec<TgDcAuth>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt =
+            conn.prepare("SELECT dc, auth_key, server_salt, time_offset FROM tg_dc_auth")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TgDcAuth {
+                dc: row.get(0)?,
+                auth_key: row.get::<_, Vec<u8>>(1)?,
+                server_salt: row.get(2)?,
+                time_offset: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_tg_peer(&self, peer: &TgPeer) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO tg_peers
+             (peer_key, peer_id, kind, access_hash, username, phone, title,
+              first_name, last_name, is_bot, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (peer_key) DO UPDATE SET
+                access_hash = COALESCE(?4, tg_peers.access_hash),
+                username = COALESCE(?5, tg_peers.username),
+                phone = COALESCE(?6, tg_peers.phone),
+                title = COALESCE(?7, tg_peers.title),
+                first_name = COALESCE(?8, tg_peers.first_name),
+                last_name = COALESCE(?9, tg_peers.last_name),
+                is_bot = ?10,
+                updated = ?11",
+            params![
+                peer.peer_key,
+                peer.peer_id,
+                peer.kind,
+                peer.access_hash,
+                peer.username,
+                peer.phone,
+                peer.title,
+                peer.first_name,
+                peer.last_name,
+                peer.is_bot as i64,
+                peer.updated,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn tg_peer(&self, peer_key: &str) -> Result<Option<TgPeer>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT peer_id, kind, access_hash, username, phone, title,
+                        first_name, last_name, is_bot, updated
+                 FROM tg_peers WHERE peer_key = ?1",
+                params![peer_key],
+                |row| {
+                    Ok(TgPeer {
+                        peer_key: peer_key.to_string(),
+                        peer_id: row.get(0)?,
+                        kind: row.get(1)?,
+                        access_hash: row.get(2)?,
+                        username: row.get(3)?,
+                        phone: row.get(4)?,
+                        title: row.get(5)?,
+                        first_name: row.get(6)?,
+                        last_name: row.get(7)?,
+                        is_bot: row.get::<_, i64>(8)? != 0,
+                        updated: row.get(9)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Resolve `@username` (com ou sem @) ou telefone para peer conhecido.
+    pub fn tg_resolve_peer(&self, username_or_phone: &str) -> Result<Option<TgPeer>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let query = username_or_phone.trim_start_matches('@');
+        let row = conn
+            .query_row(
+                "SELECT peer_key, peer_id, kind, access_hash, username, phone, title,
+                        first_name, last_name, is_bot, updated
+                 FROM tg_peers
+                 WHERE username = ?1 COLLATE NOCASE OR phone = ?1
+                 LIMIT 1",
+                params![query],
+                tg_peer_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lista peers conhecidos para preencher a lista de contatos.
+    pub fn tg_peers(&self, limit: u32) -> Result<Vec<TgPeer>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT peer_key, peer_id, kind, access_hash, username, phone, title,
+                    first_name, last_name, is_bot, updated
+             FROM tg_peers ORDER BY updated DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], tg_peer_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+fn tg_peer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TgPeer> {
+    Ok(TgPeer {
+        peer_key: row.get(0)?,
+        peer_id: row.get(1)?,
+        kind: row.get(2)?,
+        access_hash: row.get(3)?,
+        username: row.get(4)?,
+        phone: row.get(5)?,
+        title: row.get(6)?,
+        first_name: row.get(7)?,
+        last_name: row.get(8)?,
+        is_bot: row.get::<_, i64>(9)? != 0,
+        updated: row.get(10)?,
+    })
+}
+
+/// Sessão Telegram: identidade do usuário e cursores do fluxo de updates.
+#[derive(Clone, Debug, Default)]
+pub struct TgSession {
+    pub user_id: Option<i64>,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub display_name: Option<String>,
+    pub is_bot: bool,
+    /// DC "casa" da conta — para onde novas conexões primárias vão.
+    pub dc: i32,
+    /// Cursores do canal de updates (pts/qts/seq/date) — persistir antes de
+    /// confirmar processamento, senão updates se perdem em crash.
+    pub pts: i64,
+    pub qts: i64,
+    pub seq: i64,
+    pub date: i64,
+    pub api_id: Option<i32>,
+    pub api_hash: Option<String>,
+}
+
+/// Auth key de um DC do Telegram. O conteúdo nunca entra em logs/Debug.
+#[derive(Clone)]
+pub struct TgDcAuth {
+    pub dc: i32,
+    pub auth_key: Vec<u8>,
+    pub server_salt: i64,
+    /// Diferença (segundos) entre o relógio do servidor e o local — o `msg_id`
+    /// depende do tempo do servidor, derivado na resposta do handshake.
+    pub time_offset: i32,
+}
+
+impl std::fmt::Debug for TgDcAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TgDcAuth")
+            .field("dc", &self.dc)
+            .field("server_salt", &self.server_salt)
+            .field("time_offset", &self.time_offset)
+            .field("auth_key", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Peer do Telegram (usuário, grupo legado ou canal/supergrupo) com o
+/// `access_hash` exigido pelas RPCs — sem ele o Telegram recusa operações.
+#[derive(Clone, Debug)]
+pub struct TgPeer {
+    /// Chave canônica `tg:user:<id>`, `tg:chat:<id>` ou `tg:channel:<id>` —
+    /// a mesma usada como `jid` em chats/messages para reaproveitar FTS5.
+    pub peer_key: String,
+    pub peer_id: i64,
+    pub kind: String,
+    pub access_hash: Option<i64>,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+    pub title: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub is_bot: bool,
+    pub updated: i64,
+}
+
+impl TgPeer {
+    /// Nome de exibição: título do grupo/canal ou nome completo do usuário.
+    pub fn display_name(&self) -> Option<String> {
+        if let Some(t) = &self.title {
+            return Some(t.clone());
+        }
+        match (&self.first_name, &self.last_name) {
+            (Some(f), Some(l)) => Some(format!("{f} {l}")),
+            (Some(f), None) => Some(f.clone()),
+            (None, Some(l)) => Some(l.clone()),
+            (None, None) => self.username.as_ref().map(|u| format!("@{u}")),
+        }
+    }
+}
+
+/// Chave canônica de peer — usada como `jid` nas tabelas chats/messages.
+pub fn tg_peer_key(kind: &str, id: i64) -> String {
+    format!("tg:{kind}:{id}")
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -1187,6 +1828,9 @@ pub struct ChatSummary {
     pub pinned: bool,
     pub archived: bool,
 }
+
+/// Linha agregada de conversa: (jid, nome, ts da última, não-lidas).
+pub type ChatRow = (String, Option<String>, i64, u32);
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StoredMessage {
@@ -1289,6 +1933,9 @@ fn _unused_zeroizing(_b: Zeroizing<Vec<u8>>) {}
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]
@@ -1355,5 +2002,120 @@ mod tests {
         drop(first);
         assert!(Store::open_locked(&db).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tg_session_roundtrip() {
+        let store = Store::open_memory().unwrap();
+        assert!(store.tg_session().unwrap().is_none());
+        let sess = TgSession {
+            user_id: Some(123_456_789),
+            username: Some("testbot".into()),
+            phone: Some("+5511999999999".into()),
+            display_name: Some("Teste".into()),
+            is_bot: false,
+            dc: 2,
+            pts: 100,
+            qts: 50,
+            seq: 30,
+            date: 1_700_000_000,
+            api_id: Some(12345),
+            api_hash: Some("hash".into()),
+        };
+        store.save_tg_session(&sess).unwrap();
+        let loaded = store.tg_session().unwrap().unwrap();
+        assert_eq!(loaded.user_id, Some(123_456_789));
+        assert_eq!(loaded.dc, 2);
+        assert_eq!(loaded.pts, 100);
+        assert_eq!(loaded.api_id, Some(12345));
+        // cursores atualizam sem perder identidade
+        store
+            .tg_save_update_cursors(200, 100, 60, 1_700_000_100)
+            .unwrap();
+        let loaded = store.tg_session().unwrap().unwrap();
+        assert_eq!(loaded.pts, 200);
+        assert_eq!(loaded.user_id, Some(123_456_789), "identidade preservada");
+    }
+
+    #[test]
+    fn tg_dc_auth_roundtrip_e_wipe() {
+        let store = Store::open_memory().unwrap();
+        let auth = TgDcAuth {
+            dc: 2,
+            auth_key: vec![7u8; 256],
+            server_salt: 12_345_678_901_234_567,
+            time_offset: -3,
+        };
+        store.save_tg_dc_auth(&auth).unwrap();
+        let loaded = store.tg_dc_auth(2).unwrap().unwrap();
+        assert_eq!(loaded.auth_key, vec![7u8; 256]);
+        assert_eq!(loaded.server_salt, 12_345_678_901_234_567);
+        assert_eq!(loaded.time_offset, -3);
+        // auth key de 256 bytes sobrevive intacta (não truncar é crítico)
+        assert_eq!(loaded.auth_key.len(), 256);
+        assert!(store.tg_dc_auth(4).unwrap().is_none());
+        // wipe remove sessão, auth e peers de telegram
+        store.wipe_tg_session().unwrap();
+        assert!(store.tg_dc_auth(2).unwrap().is_none());
+    }
+
+    #[test]
+    fn tg_peers_resolve_por_username_e_phone() {
+        let store = Store::open_memory().unwrap();
+        let user = TgPeer {
+            peer_key: tg_peer_key("user", 111),
+            peer_id: 111,
+            kind: "user".into(),
+            access_hash: Some(987_654_321),
+            username: Some("FulanoDev".into()),
+            phone: Some("+5511987654321".into()),
+            title: None,
+            first_name: Some("Fulano".into()),
+            last_name: Some("Silva".into()),
+            is_bot: false,
+            updated: 1_700_000_000,
+        };
+        store.upsert_tg_peer(&user).unwrap();
+        // case-insensitive no username, com ou sem @
+        let by_user = store.tg_resolve_peer("@fulanodev").unwrap().unwrap();
+        assert_eq!(by_user.peer_id, 111);
+        assert_eq!(by_user.access_hash, Some(987_654_321));
+        assert_eq!(by_user.display_name().as_deref(), Some("Fulano Silva"));
+        let by_phone = store.tg_resolve_peer("+5511987654321").unwrap().unwrap();
+        assert_eq!(by_phone.peer_key, "tg:user:111");
+        // chave canônica convive nas tabelas compartilhadas de chat/mensagem
+        store
+            .upsert_chat(&user.peer_key, user.display_name().as_deref(), 42)
+            .unwrap();
+        let chats = store.list_chats().unwrap();
+        assert_eq!(chats[0].jid, "tg:user:111");
+        // upsert preserva access_hash quando novo valor é None
+        let mut update = user;
+        update.access_hash = None;
+        update.updated = 1_700_000_001;
+        store.upsert_tg_peer(&update).unwrap();
+        let reloaded = store.tg_peer("tg:user:111").unwrap().unwrap();
+        assert_eq!(
+            reloaded.access_hash,
+            Some(987_654_321),
+            "access_hash preservado"
+        );
+    }
+
+    #[test]
+    fn tg_channel_display_name_usa_titulo() {
+        let channel = TgPeer {
+            peer_key: tg_peer_key("channel", 222),
+            peer_id: 222,
+            kind: "channel".into(),
+            access_hash: None,
+            username: None,
+            phone: None,
+            title: Some("Canal Teste".into()),
+            first_name: None,
+            last_name: None,
+            is_bot: false,
+            updated: 0,
+        };
+        assert_eq!(channel.display_name().as_deref(), Some("Canal Teste"));
     }
 }

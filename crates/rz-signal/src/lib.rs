@@ -1,5 +1,5 @@
-//! Implementação do Signal Protocol no perfil usado pelo WhatsApp:
-//! X3DH clássico (curve25519), Double Ratchet e sender keys de grupo.
+//! Implementação do Signal Protocol no perfil usado pelo `WhatsApp`:
+//! `X3DH` clássico (curve25519), `Double Ratchet` e sender keys de grupo.
 //!
 //! Escrita para o Rustzap a partir da especificação pública da Signal e do
 //! comportamento observado nas implementações de referência (whatsapp-rust,
@@ -7,6 +7,7 @@
 //!
 //! Sans-io: nenhuma rede, relógio ou armazenamento aqui dentro.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 pub mod crypto;
 mod error;
 mod keys;
@@ -28,11 +29,17 @@ pub use wire::{PreKeySignalMessage, SenderKeyDistribution, SenderKeyMessage, Sig
 
 /// Preenche bytes com aleatoriedade do sistema operacional.
 pub(crate) fn random_bytes(out: &mut [u8]) {
+    // sem entropia do SO não há criptografia possível — abortar é a única
+    // resposta segura; getrandom falha apenas em kernels quebrados
+    #[allow(clippy::expect_used)]
     getrandom::fill(out).expect("aleatoriedade do SO indisponível");
 }
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     struct Party {

@@ -1,11 +1,12 @@
-//! Mídia: download e upload cifrado AES-CBC com chaves expandidas por HKDF.
+//! Mídia: download e upload cifrado AES-CBC com chaves expandidas por `HKDF`.
 //!
-//! Chaves: HKDF-SHA256(mediaKey, salt=nil, info=appInfo, 112) →
+//! Chaves: `HKDF`-SHA256(mediaKey, salt=nil, info=appInfo, 112) →
 //! iv[0:16], cipher[16:48], mac[48:80], ref[80:112]. O arquivo cifrado traz
-//! um trailer HMAC-SHA256(iv+ciphertext) truncado em 10 bytes.
+//! um trailer `HMAC-SHA256`(iv+ciphertext) truncado em 10 bytes.
 
 use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes::Aes256;
+use base64::Engine as _;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rz_binary::{Jid, Node};
@@ -19,7 +20,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MEDIA_HMAC_LEN: usize = 10;
 
-/// Tipo de mídia — o valor é a string exata de `info` do HKDF.
+/// Tipo de mídia — o valor é a string exata de `info` do `HKDF`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaType {
     Image,
@@ -96,6 +97,7 @@ fn expand_media_keys(media_key: &[u8], media_type: MediaType) -> Result<MediaKey
 }
 
 fn media_mac(mac_key: &[u8; 32], iv: &[u8; 16], ciphertext: &[u8]) -> [u8; 32] {
+    #[allow(clippy::expect_used)]
     let mut h = <HmacSha256 as Mac>::new_from_slice(mac_key).expect("hmac");
     h.update(iv);
     h.update(ciphertext);
@@ -155,7 +157,7 @@ async fn read_response_capped(resp: reqwest::Response, max_bytes: usize) -> Resu
 }
 
 /// Valida `direct_path` vindo de terceiros e monta URL restrita estritamente ao
-/// `host` de mídia fornecido pelo servidor WhatsApp (previne SSRF zero-click).
+/// `host` de mídia fornecido pelo servidor `WhatsApp` (previne SSRF zero-click).
 pub(crate) fn build_media_url(host: &str, direct_path: &str) -> Result<String> {
     if !direct_path.starts_with('/')
         || direct_path.starts_with("//")
@@ -185,7 +187,7 @@ pub async fn media_conn(client: &Client) -> Result<MediaConn> {
             .shared
             .media_conn
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(mc) = &*cache {
             if !mc.expired() {
                 return Ok(mc.clone());
@@ -217,7 +219,7 @@ pub async fn media_conn(client: &Client) -> Result<MediaConn> {
         .shared
         .media_conn
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
     Ok(conn)
 }
 
@@ -355,6 +357,7 @@ pub async fn upload_media(
     media_type: MediaType,
 ) -> Result<UploadResult> {
     let mut media_key = vec![0u8; 32];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut media_key).expect("rng");
     let file_sha256 = Sha256::digest(plaintext).to_vec();
     let keys = expand_media_keys(&media_key, media_type)?;
@@ -371,7 +374,6 @@ pub async fn upload_media(
         .hosts
         .first()
         .ok_or_else(|| ClientError::Internal("sem host de mídia".into()))?;
-    use base64::Engine;
     let token = base64::engine::general_purpose::URL_SAFE.encode(&file_enc_sha256);
     let url = format!(
         "https://{host}/mms/{}/{token}?auth={}&token={token}",
@@ -418,12 +420,13 @@ pub async fn upload_media(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
-    /// Roundtrip do formato de mídia do WhatsApp: cifra como o upload faz
+    /// Roundtrip do formato de mídia do `WhatsApp`: cifra como o upload faz
     /// e verifica que a lógica do download recupera o plaintext — valida
-    /// HKDF, AES-CBC, HMAC truncado e hashes sem precisar de rede.
+    /// `HKDF`, AES-CBC, HMAC truncado e hashes sem precisar de rede.
     #[test]
     fn media_crypto_roundtrip() {
         let plaintext = b"foto de teste do rustzap \x00\x01\x02 binario";
@@ -435,7 +438,7 @@ mod tests {
         let ciphertext = cbc::Encryptor::<Aes256>::new((&keys.cipher).into(), (&keys.iv).into())
             .encrypt_padded_vec::<Pkcs7>(plaintext);
         let mac = media_mac(&keys.mac, &keys.iv, &ciphertext);
-        let mut wire = ciphertext.clone();
+        let mut wire = ciphertext;
         wire.extend_from_slice(&mac[..MEDIA_HMAC_LEN]);
         let file_enc_sha256 = Sha256::digest(&wire).to_vec();
 

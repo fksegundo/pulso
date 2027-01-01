@@ -5,7 +5,7 @@
 <h1 align="center">Pulso</h1>
 
 <p align="center">
-  <strong>Cliente desktop nativo de WhatsApp para Linux em Rust & Slint.</strong><br/>
+  <strong>Cliente desktop nativo de WhatsApp e Telegram para Linux em Rust &amp; Slint.</strong><br/>
   Zero Electron. Desempenho nativo. Visual inspirado no Dracula.
 </p>
 
@@ -18,6 +18,19 @@
 > **Aviso:** O Pulso é um cliente open-source independente e não oficial que implementa o protocolo multi-dispositivo do WhatsApp Web. Não possui vínculo com a Meta ou o WhatsApp. Use por sua conta e risco.
 
 ## Capturas de Tela
+
+### Onboarding de Primeiro Uso (Idioma e Plataforma)
+<p align="center">
+  <img src="docs/assets/onboarding-lang.png" width="760" alt="Seleção de idioma no primeiro uso do Pulso" />
+</p>
+<p align="center">
+  <img src="docs/assets/onboarding-platform.png" width="760" alt="Escolha de plataforma: WhatsApp ou Telegram" />
+</p>
+
+### Múltiplas Contas e Login Telegram
+<p align="center">
+  <img src="docs/assets/telegram-login.png" width="760" alt="Barra de múltiplas contas e modal de login do Telegram no Pulso" />
+</p>
 
 ### Conexão / Pareamento
 <p align="center">
@@ -52,6 +65,8 @@
 - **Bandeja do Sistema e Segundo Plano**: Fecha para o system tray mantendo sincronização e notificações desktop ativas.
 - **Busca e Compartilhamento de Contatos**: Busca global de mensagens, busca dentro da conversa, busca de contatos do WhatsApp por nome ou número e cartões de contato vCard clicáveis.
 - **Atualizador Integrado com Permissão**: Verifica novas versões no [GitHub Releases](https://github.com/fksegundo/pulso/releases) e **sempre pede sua permissão** antes de baixar e atualizar o AppImage ou o binário.
+- **Multiconta e Multimensageiro**: Conecte várias contas de WhatsApp **e Telegram** ao mesmo tempo — cada uma com banco, sessão e mídia próprios. Abas por conta na sidebar mais a caixa unificada "Todas" com selos de plataforma, troca de aba por `Ctrl+0..9`, encaminhamento entre contas (inclusive WhatsApp ↔ Telegram), busca global agregada e gerenciador completo em Configurações → Contas.
+- **Protocolo Telegram Nativo**: Implementação própria sans-IO do MTProto 2.0 (`rz-tl` + `rz-mtproto`: codec Type Language, AES-256-IGE, Diffie-Hellman 2048 bits, SRP 2FA) com login por QR, telefone+código, senha de nuvem e token de bot — sem SDK do Telegram ou TDLib.
 - **Interface de Linha de Comando (`pulso-cli`)**: Rode um daemon headless leve (sem dependências gráficas) ou controle o Pulso Desktop aberto via Unix socket, com saída `--json` e stream NDJSON em tempo real (`listen`) para scripts e agentes locais.
 
 ## Instalação
@@ -103,9 +118,25 @@ pulso-cli status
 pulso-cli send 5511999999999 "olá do terminal"
 pulso-cli chats --unread --json
 pulso-cli listen --events message --json   # stream NDJSON em tempo real para agentes e scripts
+
+# várias contas (WhatsApp + Telegram)
+pulso-cli account add telegram             # login interativo (QR, telefone+código ou token de bot)
+pulso-cli -a trabalho send 5511999999999 "oi"   # endereçamento por conta
+pulso-cli forward MSG_ID --to @usuario --to-account telegram
 ```
 
 Veja a referência completa de comandos em [`crates/pulso-cli/README.md`](crates/pulso-cli/README.md), a [página de documentação da CLI](https://fksegundo.github.io/pulso/cli/) e a especificação do protocolo Unix socket em [`crates/rz-control/PROTOCOL.md`](crates/rz-control/PROTOCOL.md).
+
+## Contas Telegram
+
+O login no Telegram exige credenciais de aplicativo (`api_id` / `api_hash`) do [my.telegram.org](https://my.telegram.org) (gratuitas, uma por usuário). Forneça pelo ambiente — valem para o app desktop, o daemon da CLI e novas contas:
+
+```bash
+export PULSO_TG_API_ID=12345678
+export PULSO_TG_API_HASH=0123456789abcdef0123456789abcdef
+```
+
+Depois adicione a conta pelo botão **+** na barra de abas, por `pulso-cli account add telegram` ou em Configurações → Contas. Opções de login: QR code, telefone + código (+ senha de nuvem para 2FA) ou token de bot.
 
 ## Arquitetura
 
@@ -115,18 +146,22 @@ Veja a referência completa de comandos em [`crates/pulso-cli/README.md`](crates
 | `crates/rz-noise` | Handshake Noise e framing cifrado (sans-IO) |
 | `crates/rz-signal` | X3DH, Double Ratchet e Sender Keys de grupos (sans-IO) |
 | `crates/rz-proto` | Definições protobuf (`prost`) |
-| `crates/rz-client` | Conexão, pareamento QR, envio/recebimento, appstate e mídia |
-| `crates/rz-store` | Persistência SQLite de chaves, conversas, mensagens, busca FTS5 e trava `flock` |
+| `crates/rz-tl` | Codec Type Language do Telegram e schema RPC tipado (sans-IO) |
+| `crates/rz-mtproto` | MTProto 2.0: AES-256-IGE, auth key DH-2048, SRP 2FA, framing de sessão (sans-IO) |
+| `crates/rz-client` | Conexão WhatsApp, pareamento QR, envio/recebimento, appstate e mídia |
+| `crates/rz-telegram` | Cliente Telegram assíncrono: auth (QR/telefone/2FA/bot), updates, mídia, grupos |
+| `crates/rz-store` | Persistência SQLite de chaves, conversas, mensagens, sessões/peers Telegram, busca FTS5 e trava `flock` |
+| `crates/rz-hub` | Unificação multiconta: `AccountBackend`, registro e encaminhamento entre plataformas |
 | `crates/rz-control` | Protocolo de controle NDJSON (servidor e cliente) sobre Unix domain socket |
 | `crates/pulso-cli` | Daemon headless e interface de linha de comando para automação e agentes locais |
-| `crates/rz-app` | Interface Slint, i18n, configurações, mídia e atualizador |
+| `crates/rz-app` | Interface Slint, i18n, abas por conta, configurações, mídia e atualizador |
 
 ## Roadmap
 
 Recursos planejados para versões futuras (sem prazos definidos):
 
 - **Chamadas de Áudio e Vídeo**: Integração nativa de chamadas de voz e vídeo.
-- **Suporte Multiconta**: Conectar e alternar entre várias contas do WhatsApp diretamente em Configurações → Contas.
+- **Integração Telegram mais Profunda**: Cobertura de stories/canais, edição de perfil Telegram e metadados de mídia mais ricos.
 
 ## Licença
 

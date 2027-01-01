@@ -1,0 +1,26 @@
+[package]
+name = "rz-mtproto"
+description = "Criptografia e sessão MTProto 2.0 (sans-io): AES-IGE, DH, RSA_PAD, SRP e framing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rz-tl = { path = "../rz-tl" }
+aes = "0.9"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = "0.12"
+crypto-bigint = { version = "0.6", features = ["alloc"] }
+subtle = "2"
+zeroize = "1"
+thiserror = "2"
+getrandom = "0.4"
+
+[dev-dependencies]
+hex = "0.4"
+
+[lints]
+workspace = true

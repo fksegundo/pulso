@@ -1,9 +1,10 @@
-//! Cliente WhatsApp Web multidevice.
+//! Cliente `WhatsApp` Web multidevice.
 //!
 //! Arquitetura: uma task de escrita possui a cifra de saída (o contador AES-GCM
 //! exige ordem total), uma task de leitura descriptografa e despacha nós, e o
 //! despachante acorda IQs pendentes ou processa mensagens em tasks separadas.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 pub mod appstate;
 pub mod avatar;
 mod error;
@@ -22,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
+use futures_util::{SinkExt as _, StreamExt as _};
 use rz_binary::{Node, NodeValue};
 use rz_noise::NoiseCiphers;
 use rz_store::{Device, Store};
@@ -32,7 +34,7 @@ use crate::socket::{connect_ws, encode_frame, exchange_handshake, FrameReader};
 
 /// Nome exibido nas telas "aparelhos conectados" — aparece como navegador
 /// desktop genérico para reduzir atrito de pareamento.
-pub const OS_NAME: &str = "Rustzap";
+pub const OS_NAME: &str = "Pulso";
 
 /// Eventos emitidos pelo cliente para a interface.
 #[derive(Clone, Debug)]
@@ -128,6 +130,8 @@ pub(crate) struct Shared {
     session_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     media_conn: StdMutex<Option<media::MediaConn>>,
     reconnect_tx: mpsc::UnboundedSender<()>,
+    reconnect_rx: StdMutex<Option<mpsc::UnboundedReceiver<()>>>,
+    qr_rotator: StdMutex<Option<tokio::task::AbortHandle>>,
     logged_in: AtomicBool,
     expect_disconnect: AtomicBool,
     os_name: String,
@@ -135,6 +139,8 @@ pub(crate) struct Shared {
     last_ref_at: StdMutex<Option<std::time::Instant>>,
     retry_counts: StdMutex<HashMap<String, u32>>,
     auto_download_media: AtomicBool,
+    require_full_sync: AtomicBool,
+    media_dir: std::path::PathBuf,
 }
 
 pub struct Client {
@@ -149,7 +155,7 @@ impl Clone for Client {
             shutdown: StdMutex::new(
                 self.shutdown
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
             ),
         }
@@ -158,13 +164,14 @@ impl Clone for Client {
 
 fn generate_unique_id() -> String {
     let mut bytes = [0u8; 2];
+    #[allow(clippy::expect_used)]
     getrandom::fill(&mut bytes).expect("rng");
     let id = u16::from_be_bytes(bytes);
     format!("{id}.")
 }
 
 impl Client {
-    pub fn new(store: Arc<Store>) -> Result<Self> {
+    pub fn new(store: Arc<Store>, media_dir: std::path::PathBuf) -> Result<Self> {
         let device = store.device()?.unwrap_or_else(Device::generate);
         if store.device()?.is_none() {
             store.save_device(&device)?;
@@ -188,16 +195,29 @@ impl Client {
                 server_time_offset: std::sync::atomic::AtomicI64::new(0),
                 auto_reconnect: AtomicBool::new(true),
                 reconnect_tx,
+                reconnect_rx: StdMutex::new(Some(reconnect_rx)),
+                qr_rotator: StdMutex::new(None),
                 last_ref_at: StdMutex::new(None),
                 retry_counts: StdMutex::new(HashMap::new()),
                 auto_download_media: AtomicBool::new(true),
+                require_full_sync: AtomicBool::new(true),
+                media_dir,
             }),
             shutdown: StdMutex::new(None),
         };
-        // driver de reconexão: fora do connect para não fechar ciclo de tipos
+        // driver de reconexão: quando instanciado dentro de runtime nasce já;
+        // fora (thread do Slint) fica guardado e nasce no primeiro connect()
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let shared = Arc::clone(&client.shared);
-            handle.spawn(reconnect_driver(shared, reconnect_rx));
+            let rx = client
+                .shared
+                .reconnect_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(rx) = rx {
+                let shared = Arc::clone(&client.shared);
+                handle.spawn(reconnect_driver(shared, rx));
+            }
         }
         Ok(client)
     }
@@ -220,7 +240,7 @@ impl Client {
         self.shared
             .device
             .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -232,6 +252,11 @@ impl Client {
         self.shared.logged_in.load(Ordering::Relaxed)
     }
 
+    /// Diretório de mídia explícito desta conta/instância.
+    pub fn media_dir(&self) -> &std::path::Path {
+        &self.shared.media_dir
+    }
+
     pub fn store(&self) -> &Arc<Store> {
         &self.shared.store
     }
@@ -241,7 +266,7 @@ impl Client {
             .shared
             .unique_id
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let n = self.shared.counter.fetch_add(1, Ordering::Relaxed);
         format!("{unique}{n}")
@@ -252,7 +277,7 @@ impl Client {
             .shared
             .session_locks
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         locks
             .entry(address.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -273,7 +298,7 @@ impl Client {
                 .shared
                 .device
                 .write()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             f(&mut device);
             self.shared.store.save_device(&device)?;
         }
@@ -284,12 +309,37 @@ impl Client {
     ///
     /// Se o dispositivo está pareado, faz login; senão entra em modo de
     /// pareamento e o servidor enviará refs de QR.
+    /// Controla se o primeiro pareamento pede sincronização completa de histórico.
+    pub fn set_require_full_sync(&self, enabled: bool) {
+        self.shared
+            .require_full_sync
+            .store(enabled, Ordering::Relaxed);
+    }
+
     pub async fn connect(&self) -> Result<()> {
+        // garante o driver de reconexão caso Client::new tenha rodado fora de runtime
+        let rx = self
+            .shared
+            .reconnect_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(rx) = rx {
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(reconnect_driver(shared, rx));
+        }
+        self.connect_inner().await
+    }
+
+    async fn connect_inner(&self) -> Result<()> {
         // desliga sessão anterior se houver
         self.disconnect_now();
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown_tx.clone());
+        *self
+            .shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(shutdown_tx.clone());
 
         let mut stream = connect_ws().await?;
         let device = self.device();
@@ -297,7 +347,8 @@ impl Client {
         let payload = if paired {
             handshake::login_payload(&device)?
         } else {
-            handshake::registration_payload(&device, &self.shared.os_name)
+            let full_sync = self.shared.require_full_sync.load(Ordering::Relaxed);
+            handshake::registration_payload(&device, &self.shared.os_name, full_sync)
         };
 
         let hs = Handshake::new();
@@ -308,7 +359,6 @@ impl Client {
         let response = exchange_handshake(&mut stream, first, &mut reader).await?;
         let output = hs.process_server_hello(&response, &device, &payload)?;
         // segundo frame já vai sem o cabeçalho
-        use futures_util::SinkExt;
         stream
             .send(tokio_tungstenite::tungstenite::Message::Binary(
                 encode_frame(&output.client_finish_frame, false).into(),
@@ -316,7 +366,6 @@ impl Client {
             .await?;
 
         // divide o socket e inicia as tasks de leitura/escrita
-        use futures_util::StreamExt;
         let (ws_write, ws_read) = stream.split();
         let NoiseCiphers { write, read } = output.ciphers;
 
@@ -325,7 +374,7 @@ impl Client {
             .shared
             .write_tx
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(write_tx);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(write_tx);
 
         let (node_tx, node_rx) = mpsc::channel::<Node>(256);
 
@@ -359,25 +408,25 @@ impl Client {
 
     /// Desconecta sem emitir evento — uso interno antes de reconectar.
     fn disconnect_now(&self) {
-        if let Some(tx) = self
+        let tx = self
             .shutdown
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(tx) = tx {
             let _ = tx.send(true);
         }
         *self
             .shared
             .write_tx
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Desconecta de propósito: `expect_disconnect` impede que o fim das
     /// tasks seja tratado como queda — sem isso o driver de reconexão
     /// religava a sessão segundos depois do disconnect.
-    pub async fn disconnect(&self) {
+    pub fn disconnect(&self) {
         self.shared.expect_disconnect.store(true, Ordering::Relaxed);
         self.disconnect_now();
         self.shared.logged_in.store(false, Ordering::Relaxed);
@@ -394,7 +443,7 @@ impl Client {
                 .shared
                 .write_tx
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.clone().ok_or(ClientError::NotConnected)?
         };
         tx.send(WriteCmd(data))
@@ -442,7 +491,7 @@ impl Client {
         self.shared
             .waiters
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.to_string(), tx);
         let mut node = Node::new("iq")
             .attr("id", id)
@@ -458,7 +507,7 @@ impl Client {
             self.shared
                 .waiters
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(id);
             return Err(e);
         }
@@ -494,13 +543,13 @@ async fn reconnect_driver(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<(
                 if msg.is_none() {
                     return;
                 }
-                if shared.write_tx.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                if shared.write_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some() {
                     continue; // já reconectado
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
                 tracing::info!("tentando reconectar…");
                 let client = Client::from_shared(Arc::clone(&shared));
-                match client.connect().await {
+                match client.connect_inner().await {
                     Ok(()) => backoff = 3,
                     Err(e) => {
                         tracing::warn!("reconexão falhou: {e}");
@@ -517,7 +566,7 @@ async fn reconnect_driver(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<(
                 let paired = shared
                     .device
                     .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .jid
                     .is_some();
                 if paired {
@@ -526,15 +575,15 @@ async fn reconnect_driver(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<(
                 let stale_secs = shared
                     .last_ref_at
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .map(|t| t.elapsed().as_secs())
                     .unwrap_or(9999);
                 if stale_secs > 150
-                    && shared.write_tx.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                    && shared.write_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
                 {
                     tracing::info!("refs de QR secaram há {stale_secs}s — renovando conexão");
                     let client = Client::from_shared(Arc::clone(&shared));
-                    match client.connect().await {
+                    match client.connect_inner().await {
                         Ok(()) => backoff = 3,
                         Err(e) => tracing::warn!("renovação de QR falhou: {e}"),
                     }
@@ -649,7 +698,10 @@ async fn read_task(
     }
     // conexão morreu
     shared.logged_in.store(false, Ordering::Relaxed);
-    *shared.write_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *shared
+        .write_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let expected = shared.expect_disconnect.swap(false, Ordering::Relaxed);
     if !expected {
         let _ = shared.events.send(Event::Disconnected {
@@ -663,7 +715,7 @@ async fn read_task(
     shared
         .waiters
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
 }
 
@@ -695,14 +747,12 @@ fn wake_waiter(shared: &Shared, node: &Node) -> bool {
     let tx = shared
         .waiters
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&id);
-    if let Some(tx) = tx {
+    tx.is_some_and(|tx| {
         let _ = tx.send(node.clone());
         true
-    } else {
-        false
-    }
+    })
 }
 
 fn dispatch_node(shared: &Arc<Shared>, node: Node) {
@@ -719,8 +769,7 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
             if let Some(t) = t.and_then(|t| t.parse::<i64>().ok()) {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
+                    .map_or(0, |d| d.as_secs() as i64);
                 shared.server_time_offset.store(t - now, Ordering::Relaxed);
             }
             if let Some(lid) = lid {
@@ -733,17 +782,17 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
             });
         }
         "stream:error" => {
-            let text = node.child_nodes().first().map(|c| format!("{}", c.tag));
+            let text = node.child_nodes().first().map(|c| c.tag.clone());
             let conflict = node.get_child("conflict");
             let ctype = conflict.and_then(|c| c.attr_string("type"));
             let code = node.attr_string("code");
             if code.as_deref() == Some("401")
-                || matches!(ctype.as_deref(), Some("replaced") | Some("device_removed"))
+                || matches!(ctype.as_deref(), Some("replaced" | "device_removed"))
             {
                 let _ = shared.events.send(Event::LoggedOut);
             } else {
                 let _ = shared.events.send(Event::StreamError(
-                    text.unwrap_or_else(|| format!("código {:?}", code)),
+                    text.unwrap_or_else(|| format!("código {code:?}")),
                 ));
             }
         }
@@ -763,7 +812,7 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
         "iq" => {
             handle_iq(shared, node);
         }
-        "message" => {
+        "message" | "status" => {
             let shared2 = Arc::clone(shared);
             tokio::spawn(async move {
                 message::handle_message_node(shared2, node).await;
@@ -816,12 +865,27 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                     _ => None,
                 };
                 if let Some(status) = status {
+                    let rcpt_ts = node
+                        .attr_string("t")
+                        .and_then(|t| t.parse::<i64>().ok())
+                        .unwrap_or_else(|| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs() as i64)
+                        });
+                    let ts_str = rcpt_ts.to_string();
                     let _ = shared.store.message_set_status(&id, status);
+                    let _ = shared
+                        .store
+                        .kv_set(&format!("rcpt:{status}:{id}"), ts_str.as_bytes());
                     // recibos com <list> cobrem várias mensagens de uma vez
                     if let Some(list) = node.get_child("list") {
                         for item in list.child_nodes() {
                             if let Some(item_id) = item.attr_string("id") {
                                 let _ = shared.store.message_set_status(&item_id, status);
+                                let _ = shared
+                                    .store
+                                    .kv_set(&format!("rcpt:{status}:{item_id}"), ts_str.as_bytes());
                             }
                         }
                     }
@@ -842,13 +906,13 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
         }
         "presence" | "chatstate" => {
             // canônico sem device — como as conversas são indexadas
-            let chat = node
-                .attr_jid("from")
-                .map(|j| {
+            let chat = node.attr_jid("from").map_or_else(
+                || node.attr_string("from").unwrap_or_default(),
+                |j| {
                     let client = Client::from_shared(Arc::clone(shared));
                     crate::message::canonical_chat_jid(&client, &j)
-                })
-                .unwrap_or_else(|| node.attr_string("from").unwrap_or_default());
+                },
+            );
             let sender = node
                 .attr_string("participant")
                 .unwrap_or_else(|| chat.clone());
@@ -946,7 +1010,7 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
                             );
                             let _ = shared
                                 .store
-                                .kv_set(&format!("tctoken:{sender_user}"), &bytes);
+                                .kv_set(&format!("tctoken:{sender_user}"), bytes);
                             let _ = shared.store.kv_set(
                                 &format!("tctoken_ts:{sender_user}"),
                                 ts.to_string().as_bytes(),
@@ -976,7 +1040,21 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
             tracing::debug!("ignorando {} por ora", node.tag);
         }
         other => {
-            tracing::debug!("nó não tratado: {other}");
+            if node.attr_string("offline").is_some() && node.attr_string("id").is_some() {
+                tracing::warn!(
+                    tag = other,
+                    attrs = ?node.attrs,
+                    "nó offline não tratado — enviando ack para não travar a fila"
+                );
+                let shared2 = Arc::clone(shared);
+                let node_clone = node.clone();
+                tokio::spawn(async move {
+                    let client = Client::from_shared(shared2);
+                    crate::message::send_node_ack(&client, &node_clone).await;
+                });
+            } else {
+                tracing::debug!("nó não tratado: {other}");
+            }
         }
     }
 }
@@ -988,17 +1066,60 @@ fn handle_iq(shared: &Arc<Shared>, node: Node) {
     };
     match child.tag.as_str() {
         "pair-device" => {
-            // refs de QR para pareamento
-            for ref_node in child.child_nodes() {
-                if ref_node.tag != "ref" {
-                    continue;
+            // WhatsApp envia até 6 refs no mesmo pair-device: o 1º vale 60s e
+            // os seguintes valem 20s cada em sequência. Emitir todos de uma vez
+            // fazia a UI pular direto para o último (inválido/expirado).
+            let refs: Vec<Vec<u8>> = child
+                .child_nodes()
+                .iter()
+                .filter(|n| n.tag == "ref")
+                .filter_map(|n| n.content_bytes().map(<[u8]>::to_vec))
+                .collect();
+            if !refs.is_empty() {
+                let prev = shared
+                    .qr_rotator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(prev) = prev {
+                    prev.abort();
                 }
-                if let Some(bytes) = ref_node.content_bytes() {
-                    *shared.last_ref_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(std::time::Instant::now());
-                    let qr = pairing::make_qr_data(shared, bytes);
-                    let _ = shared.events.send(Event::QrCode(qr));
-                }
+                let shared_qr = Arc::clone(shared);
+                let handle = tokio::spawn(async move {
+                    for (idx, bytes) in refs.into_iter().enumerate() {
+                        let paired = shared_qr
+                            .device
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .jid
+                            .is_some();
+                        if paired {
+                            return;
+                        }
+                        *shared_qr
+                            .last_ref_at
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(std::time::Instant::now());
+                        let qr = pairing::make_qr_data(&shared_qr, &bytes);
+                        let _ = shared_qr.events.send(Event::QrCode(qr));
+                        let wait_secs = if idx == 0 { 60 } else { 20 };
+                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                        if shared_qr
+                            .write_tx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_none()
+                        {
+                            return;
+                        }
+                    }
+                });
+                *shared
+                    .qr_rotator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(handle.abort_handle());
             }
             // confirma recebimento do pair-device
             let shared2 = Arc::clone(shared);
@@ -1016,6 +1137,14 @@ fn handle_iq(shared: &Arc<Shared>, node: Node) {
             });
         }
         "pair-success" => {
+            let prev = shared
+                .qr_rotator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(prev) = prev {
+                prev.abort();
+            }
             let shared2 = Arc::clone(shared);
             tokio::spawn(async move {
                 let client = Client::from_shared(shared2);
@@ -1039,7 +1168,10 @@ fn jid_or_default(s: &str) -> Jid {
 }
 
 fn update_device_lid(shared: &Arc<Shared>, lid: &str) -> Result<()> {
-    let mut device = shared.device.write().unwrap_or_else(|e| e.into_inner());
+    let mut device = shared
+        .device
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     device.lid = Some(lid.to_string());
     shared.store.save_device(&device)?;
     Ok(())
@@ -1054,18 +1186,24 @@ impl Client {
     }
 }
 
-/// Rotinas pós-login: upload de prekeys se necessário e modo ativo.
+/// Rotinas pós-login: ativa entrega em tempo real, presença online e upload
+/// de prekeys se necessário.
 async fn post_login_tasks(shared: Arc<Shared>) {
     let client = Client::from_shared(shared);
-    if let Err(e) = prekey::ensure_prekeys_uploaded(&client).await {
-        tracing::warn!("falha no upload de prekeys: {e}");
-    }
+    // ativa entrega em tempo real primeiro para não atrasar mensagens/recibos
+    // caso o check de prekeys demore
     let server = Jid::new("", rz_binary::SERVER_USER);
-    if let Err(e) = client
+    match client
         .send_iq("passive", "set", &server, vec![Node::new("active")])
         .await
     {
-        tracing::warn!("falha ao ativar: {e}");
+        Ok(_) => {
+            tracing::info!(
+                jid = ?client.device().jid,
+                "sessão ativa no servidor (passive=false)"
+            );
+        }
+        Err(e) => tracing::warn!(jid = ?client.device().jid, "falha ao ativar: {e}"),
     }
     // presença online — sem isso outros clientes não sabem que existimos
     // e recibos/presença deles não chegam. o pushname próprio é o que o
@@ -1095,6 +1233,14 @@ async fn post_login_tasks(shared: Arc<Shared>) {
     if let Err(e) = crate::message::send_presence(&client, true).await {
         tracing::warn!("falha ao enviar presença: {e}");
     }
+    if let Err(e) = prekey::ensure_prekeys_uploaded(&client).await {
+        tracing::warn!("falha no upload de prekeys: {e}");
+    }
+    // sincroniza canais do WhatsApp (@newsletter) seguidos pela conta
+    let client_nl = client.clone();
+    tokio::spawn(async move {
+        sync_subscribed_newsletters(&client_nl).await;
+    });
     // appstate sync: contatos, pins, mutes. o telefone pode demorar horas
     // para responder ao pedido de chaves (tela apagada, doze etc.) — o loop
     // persiste até conseguir, com backoff crescente. depois de sincronizado,
@@ -1115,27 +1261,107 @@ async fn post_login_tasks(shared: Arc<Shared>) {
     });
 }
 
-/// Keepalive: ping a cada ~20s; se dois pings seguidos falharem a conexão
-/// está morta e o read loop vai derrubá-la.
+/// Busca canais do `WhatsApp` (`@newsletter`) em que a conta está inscrita via
+/// GraphQL `w:mex` (`xwa2_newsletter_subscribed`, `whatsmeow/newsletter.go`).
+async fn sync_subscribed_newsletters(client: &Client) {
+    let server = Jid::new("", rz_binary::SERVER_USER);
+    let query = Node::new("query")
+        .attr("query_id", "6388546374527196")
+        .bytes(br#"{"variables":{}}"#.to_vec());
+    let Ok(resp) = client.send_iq("w:mex", "get", &server, vec![query]).await else {
+        return;
+    };
+    let Some(bytes) = resp
+        .get_child("result")
+        .and_then(Node::content_bytes)
+        .or_else(|| resp.content_bytes())
+    else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return;
+    };
+    let Some(list) = val
+        .get("data")
+        .and_then(|d| d.get("xwa2_newsletter_subscribed"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_secs() as i64);
+    let mut synced = 0usize;
+    for item in list {
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !id.ends_with("@newsletter") {
+            continue;
+        }
+        let name = item
+            .get("thread_metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(|n| n.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let ts = item
+            .get("thread_metadata")
+            .and_then(|m| m.get("creation_time"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(now);
+        let _ = client.store().upsert_chat(id, name, ts);
+        synced += 1;
+    }
+    if synced > 0 {
+        tracing::info!(
+            count = synced,
+            "canais WhatsApp (@newsletter) sincronizados"
+        );
+    }
+}
+
+/// Keepalive: ping IQ a cada ~25s esperando resposta; se dois pings seguidos
+/// falharem ou derem timeout (TCP half-open), derruba o canal para reconectar.
 async fn keepalive_task(shared: Arc<Shared>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
     let server = Jid::new("", rz_binary::SERVER_USER);
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(25));
     interval.tick().await;
+    let mut consecutive_failures = 0u32;
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if !shared.logged_in.load(Ordering::Relaxed) && shared.write_tx.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                if !shared.logged_in.load(Ordering::Relaxed)
+                    && shared.write_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none()
+                {
+                    consecutive_failures = 0;
                     continue;
                 }
                 let client = Client::from_shared(Arc::clone(&shared));
-                let ping = Node::new("iq")
-                    .attr("id", client.next_request_id())
-                    .attr("xmlns", "w:p")
-                    .attr("type", "get")
-                    .attr("to", NodeValue::Jid(server.clone()))
-                    .children(vec![Node::new("ping")]);
-                if let Err(e) = client.send_node(&ping).await {
-                    tracing::debug!("keepalive falhou: {e}");
+                let ok = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    client.send_iq("w:p", "get", &server, vec![Node::new("ping")]),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if ok {
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                    tracing::warn!(
+                        failures = consecutive_failures,
+                        jid = ?client.device().jid,
+                        "keepalive ping sem resposta"
+                    );
+                    if consecutive_failures >= 2 {
+                        // fecha write_tx para o driver encerrar o socket morto e reconectar
+                        *shared
+                            .write_tx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                        return;
+                    }
                 }
             }
             changed = shutdown.changed() => {
@@ -1145,11 +1371,13 @@ async fn keepalive_task(shared: Arc<Shared>, mut shutdown: tokio::sync::watch::R
     }
 }
 
-/// Calcula um código numérico de segurança (Safety Number) determinístico e
-/// simétrico de 60 dígitos (12 blocos de 5) a partir das identidades pública
-/// local e remota, para verificação fora-de-banda contra MITM.
+/// Calcula um código numérico de segurança (Safety Number) de 60 dígitos.
+///
+/// Determinístico e simétrico (12 blocos de 5) a partir das identidades
+/// pública local e remota, para verificação fora-de-banda contra MITM.
 pub fn safety_number(local_identity: &[u8; 32], remote_identity: &[u8; 32]) -> String {
     use sha2::{Digest, Sha512};
+    use std::fmt::Write as _;
     let fp = |key: &[u8; 32]| -> String {
         let mut hash = key.to_vec();
         for _ in 0..5200 {
@@ -1159,14 +1387,14 @@ pub fn safety_number(local_identity: &[u8; 32], remote_identity: &[u8; 32]) -> S
             hash = h.finalize().to_vec();
         }
         let mut out = String::with_capacity(30);
-        for chunk in hash.chunks_exact(5).take(6) {
+        for chunk in hash.as_chunks::<5>().0.iter().take(6) {
             let val = ((u64::from(chunk[0]) << 32)
                 | (u64::from(chunk[1]) << 24)
                 | (u64::from(chunk[2]) << 16)
                 | (u64::from(chunk[3]) << 8)
                 | u64::from(chunk[4]))
                 % 100_000;
-            out.push_str(&format!("{val:05}"));
+            let _ = write!(out, "{val:05}");
         }
         out
     };
@@ -1186,7 +1414,7 @@ pub fn safety_number(local_identity: &[u8; 32], remote_identity: &[u8; 32]) -> S
 
 // reexportações úteis
 pub use media::{download_media, upload_media, MediaType, UploadResult};
-pub use message::media_dir;
+
 pub use message::{
     check_numbers, create_group, debug_download_media, group_invite_code, group_leave,
     group_members, group_revoke_invite, group_set_description, group_update_participants,
@@ -1208,7 +1436,7 @@ mod security_tests {
         let n1 = safety_number(&a, &b);
         let n2 = safety_number(&b, &a);
         assert_eq!(n1, n2);
-        let digits: String = n1.chars().filter(|c| c.is_ascii_digit()).collect();
+        let digits: String = n1.chars().filter(char::is_ascii_digit).collect();
         assert_eq!(digits.len(), 60);
     }
 
