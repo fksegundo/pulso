@@ -59,8 +59,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install protoc
-        run: brew install protobuf
+      - name: Setup Python 3.12 (required by skia-bindings ninja.py)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install protoc and ninja
+        run: brew install protobuf ninja
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test workspace on macOS (warnings as errors)

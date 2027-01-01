@@ -210,8 +210,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install protoc
-        run: brew install protobuf
+      - name: Setup Python 3.12 (required by skia-bindings ninja.py)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install protoc and ninja
+        run: brew install protobuf ninja
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

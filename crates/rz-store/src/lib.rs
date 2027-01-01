@@ -2071,6 +2071,8 @@ fn restrict_file_0600(path: &Path) {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn restrict_sqlite_files(db_path: &Path) {

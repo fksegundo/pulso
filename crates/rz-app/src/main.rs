@@ -4982,6 +4982,8 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     dirty_chats = true;
+                } else if note == "reload-chats" {
+                    dirty_chats = true;
                 } else if note == "camera-close" {
                     app.set_camera_preview_open(false);
                     app.set_camera_captured(false);
