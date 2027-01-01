@@ -812,7 +812,7 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
         "iq" => {
             handle_iq(shared, node);
         }
-        "message" => {
+        "message" | "status" => {
             let shared2 = Arc::clone(shared);
             tokio::spawn(async move {
                 message::handle_message_node(shared2, node).await;
@@ -1040,7 +1040,21 @@ fn dispatch_node(shared: &Arc<Shared>, node: Node) {
             tracing::debug!("ignorando {} por ora", node.tag);
         }
         other => {
-            tracing::debug!("nó não tratado: {other}");
+            if node.attr_string("offline").is_some() && node.attr_string("id").is_some() {
+                tracing::warn!(
+                    tag = other,
+                    attrs = ?node.attrs,
+                    "nó offline não tratado — enviando ack para não travar a fila"
+                );
+                let shared2 = Arc::clone(shared);
+                let node_clone = node.clone();
+                tokio::spawn(async move {
+                    let client = Client::from_shared(shared2);
+                    crate::message::send_node_ack(&client, &node_clone).await;
+                });
+            } else {
+                tracing::debug!("nó não tratado: {other}");
+            }
         }
     }
 }

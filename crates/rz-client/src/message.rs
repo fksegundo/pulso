@@ -187,8 +187,8 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
         if !notify.is_empty() {
             let sender_num = meta.sender.user.clone();
             let _ = client.store().save_pushname(&sender_num, &notify);
-            // em DM, o nome da conversa é o pushname do remetente
-            if !meta.is_group && !meta.from_me {
+            // em DM, o nome da conversa é o pushname do remetente (nunca em status@broadcast)
+            if !meta.is_group && !meta.from_me && meta.chat.server != "broadcast" {
                 let _ = client.store().upsert_chat(
                     &meta.chat.to_string(),
                     Some(&notify),
@@ -207,7 +207,8 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
         .filter(|c| c.tag == "enc")
         .collect();
     if enc_children.is_empty() {
-        // mensagem sem conteúdo cifrado (unavailable etc.)
+        // mensagem/status sem conteúdo cifrado (unavailable, revogação, etc.):
+        // sempre enviar ack para não travar a fila offline do servidor
         tracing::debug!(
             "mensagem {} sem enc — filhos: {:?}",
             meta.id,
@@ -216,9 +217,7 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
                 .map(|c| c.tag.as_str())
                 .collect::<Vec<_>>()
         );
-        if node.get_child("unavailable").is_some() {
-            send_message_ack(client, node, &meta).await;
-        }
+        send_message_ack(client, node, &meta).await;
         return Ok(());
     }
 
@@ -236,7 +235,7 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
             .unwrap_or(2);
         let result = match enc_type.as_str() {
             "pkmsg" | "msg" => decrypt_dm(client, enc, &encryption_jid, enc_type == "pkmsg").await,
-            "skmsg" if meta.is_group => {
+            "skmsg" if meta.is_group || meta.chat.server == "broadcast" => {
                 decrypt_group(client, enc, &encryption_jid, &meta.chat).await
             }
             other => {
