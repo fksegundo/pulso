@@ -480,7 +480,15 @@ type PendingGifs = Arc<std::sync::Mutex<Option<Result<Vec<media_io::GifResult>, 
 
 /// QR novo chegou: se o modal de nova conta está aberto para esta conta o
 /// código vai para lá; senão cai na tela cheia de pareamento (primeiro uso).
-fn route_qr_to_ui(app: &AppWindow, account: &str, payload: &str, pending: &PendingAdd) {
+/// Com o onboarding aberto a tela cheia nunca rouba o foco — o usuário pode
+/// estar voltando da tela de pareamento para trocar de plataforma.
+fn route_qr_to_ui(
+    app: &AppWindow,
+    account: &str,
+    payload: &str,
+    pending: &PendingAdd,
+    accounts: &Accounts,
+) {
     let in_modal = pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -495,7 +503,12 @@ fn route_qr_to_ui(app: &AppWindow, account: &str, payload: &str, pending: &Pendi
     } else if let Some(img) = qr_image(payload) {
         app.set_qr_image(img);
         app.set_has_qr(true);
-        app.set_needs_pairing(true);
+        // tela cheia só para a conta padrão e nunca com onboarding aberto —
+        // QR de conta secundária ou de vestigial em remoção não rouba a tela
+        let is_default = accounts.default_id().as_deref() == Some(account);
+        if is_default && !app.get_onboarding_open() {
+            app.set_needs_pairing(true);
+        }
     }
 }
 
@@ -518,6 +531,84 @@ fn finish_add_modal(app: &AppWindow, account: &str, pending: &PendingAdd) {
         app.set_add_status(SharedString::from(""));
         app.set_add_has_qr(false);
     }
+}
+
+/// Registra a conta no hub, marca como pendente de auth no modal e dispara
+/// a conexão em background — compartilhado entre o modal "+ Nova Conta" e o
+/// onboarding de primeiro uso, que passam pelo mesmo fluxo de login guiado.
+fn start_account_auth(
+    platform_str: &str,
+    accounts: &Accounts,
+    hub: &Arc<rz_hub::AccountHub>,
+    pending: &PendingAdd,
+    weak: &slint::Weak<AppWindow>,
+    rt: &tokio::runtime::Handle,
+) -> Option<String> {
+    let parsed = match platform_str {
+        "telegram" => rz_hub::Platform::Telegram,
+        _ => rz_hub::Platform::WhatsApp,
+    };
+    // rótulo automático numerado — o usuário renomeia depois nas configurações
+    let count = accounts
+        .entries()
+        .iter()
+        .filter(|e| e.platform == parsed)
+        .count();
+    let label = match parsed {
+        rz_hub::Platform::Telegram => format!("Telegram {}", count + 1),
+        rz_hub::Platform::WhatsApp => format!("WhatsApp {}", count + 1),
+    };
+    let tg_creds = if parsed == rz_hub::Platform::Telegram {
+        let id = std::env::var("PULSO_TG_API_ID")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok());
+        let hash = std::env::var("PULSO_TG_API_HASH").ok();
+        if id.is_none() || hash.is_none() {
+            if let Some(app) = weak.upgrade() {
+                app.set_add_status(SharedString::from(
+                    "Configure PULSO_TG_API_ID e PULSO_TG_API_HASH no ambiente (my.telegram.org)",
+                ));
+            }
+            return None;
+        }
+        (id, hash)
+    } else {
+        (None, None)
+    };
+    let entry = match hub.add_account(parsed, &label, tg_creds.0, tg_creds.1) {
+        Ok(e) => e,
+        Err(e) => {
+            if let Some(app) = weak.upgrade() {
+                app.set_add_status(SharedString::from(format!("erro ao criar conta: {e}")));
+            }
+            return None;
+        }
+    };
+    *pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((entry.id.clone(), platform_str.to_string()));
+    if let Some(app) = weak.upgrade() {
+        app.set_add_platform(SharedString::from(platform_str));
+        app.set_add_status(SharedString::from(""));
+        app.set_add_has_qr(false);
+        // whatsapp vai direto para o QR; telegram escolhe telefone/bot/QR
+        app.set_add_state(SharedString::from(
+            if parsed == rz_hub::Platform::Telegram {
+                "tg-phone"
+            } else {
+                "qr"
+            },
+        ));
+    }
+    let hub2 = Arc::clone(hub);
+    let id = entry.id.clone();
+    rt.spawn(async move {
+        if let Err(e) = hub2.connect_account(Some(&id)).await {
+            tracing::warn!("conectar conta nova {id}: {e}");
+        }
+    });
+    Some(entry.id)
 }
 
 /// Notificação de mensagem telegram — mesmo espírito da whatsapp, mas o
@@ -668,11 +759,18 @@ fn main() -> anyhow::Result<()> {
         Ok(h) => std::sync::Arc::new(h),
         Err(e) => return Err(anyhow::anyhow!("abrir registro de contas: {e}")),
     };
-    // primeiro uso: nenhuma conta registrada — cria a whatsapp inicial no
-    // mesmo espírito do fluxo antigo de pareamento, sem fricção nova
-    if hub.accounts().is_empty() {
-        if let Err(e) = hub.add_account(rz_hub::Platform::WhatsApp, "principal", None, None) {
-            return Err(anyhow::anyhow!("criar conta inicial: {e}"));
+    // primeiro uso: nenhuma conta registrada — a infra do app inteira depende
+    // de uma conta padrão existir (store de configurações, media dir), então
+    // uma whatsapp vestigial é criada só para sustentar o arranque. ela NÃO
+    // conecta: o onboarding pergunta idioma e plataforma primeiro — se a
+    // escolha for whatsapp ela mesma vira a conta real; se for telegram é
+    // removida do registro (os arquivos ficam, como em qualquer remoção)
+    let first_run = hub.accounts().is_empty();
+    let mut vestige_id: Option<String> = None;
+    if first_run {
+        match hub.add_account(rz_hub::Platform::WhatsApp, "principal", None, None) {
+            Ok(e) => vestige_id = Some(e.id),
+            Err(e) => return Err(anyhow::anyhow!("criar conta inicial: {e}")),
         }
     }
     let backend = match hub.backend(None) {
@@ -717,10 +815,14 @@ fn main() -> anyhow::Result<()> {
         let hub_conn = Arc::clone(&hub);
         std::thread::spawn(move || {
             rt.block_on(async move {
-                let h = hub_conn.clone();
-                tokio::spawn(async move {
-                    h.connect_all().await;
-                });
+                // no primeiro uso a conexão espera o onboarding — parear antes
+                // de o usuário escolher a plataforma era exatamente o problema
+                if !first_run {
+                    let h = hub_conn.clone();
+                    tokio::spawn(async move {
+                        h.connect_all().await;
+                    });
+                }
                 // mantém o runtime vivo para sempre
                 std::future::pending::<()>().await;
             });
@@ -758,6 +860,9 @@ fn main() -> anyhow::Result<()> {
         app.set_cfg_language(cfg.language);
         app.global::<I18n>().set_lang(cfg.language);
     }
+    // primeiro uso abre no onboarding (idioma → plataforma) em vez de cair
+    // direto no pareamento whatsapp em português
+    app.set_onboarding_open(first_run);
     let (tray_tx, tray_rx) = std::sync::mpsc::channel::<tray::TrayCommand>();
     let tray_handle = tray::spawn(
         tray_tx,
@@ -3265,66 +3370,14 @@ fn main() -> anyhow::Result<()> {
     let rt_add = rt_handle.clone();
     let pending_add_cb = Arc::clone(&pending_add);
     app.on_add_account(move |platform| {
-        let platform_str = platform.to_string();
-        let parsed = match platform_str.as_str() {
-            "telegram" => rz_hub::Platform::Telegram,
-            _ => rz_hub::Platform::WhatsApp,
-        };
-        // rótulo automático numerado — o usuário renomeia depois nas configurações
-        let count = acc_add
-            .entries()
-            .iter()
-            .filter(|e| e.platform == parsed)
-            .count();
-        let label = match parsed {
-            rz_hub::Platform::Telegram => format!("Telegram {}", count + 1),
-            rz_hub::Platform::WhatsApp => format!("WhatsApp {}", count + 1),
-        };
-        let tg_creds = if parsed == rz_hub::Platform::Telegram {
-            let id = std::env::var("PULSO_TG_API_ID")
-                .ok()
-                .and_then(|v| v.parse::<i32>().ok());
-            let hash = std::env::var("PULSO_TG_API_HASH").ok();
-            if id.is_none() || hash.is_none() {
-                if let Some(app) = weak_add.upgrade() {
-                    app.set_add_status(SharedString::from(
-                        "Configure PULSO_TG_API_ID e PULSO_TG_API_HASH no ambiente (my.telegram.org)",
-                    ));
-                }
-                return;
-            }
-            (id, hash)
-        } else {
-            (None, None)
-        };
-        let entry = match hub_add.add_account(parsed, &label, tg_creds.0, tg_creds.1) {
-            Ok(e) => e,
-            Err(e) => {
-                if let Some(app) = weak_add.upgrade() {
-                    app.set_add_status(SharedString::from(format!("erro ao criar conta: {e}")));
-                }
-                return;
-            }
-        };
-        *pending_add_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entry.id.clone(), platform_str.clone()));
-        if let Some(app) = weak_add.upgrade() {
-            app.set_add_platform(SharedString::from(platform_str.as_str()));
-            app.set_add_status(SharedString::from(""));
-            app.set_add_has_qr(false);
-            // whatsapp vai direto para o QR; telegram escolhe telefone/bot/QR
-            app.set_add_state(SharedString::from(if parsed == rz_hub::Platform::Telegram {
-                "tg-phone"
-            } else {
-                "qr"
-            }));
-        }
-        let hub2 = Arc::clone(&hub_add);
-        let id = entry.id;
-        rt_add.spawn(async move {
-            if let Err(e) = hub2.connect_account(Some(&id)).await {
-                tracing::warn!("conectar conta nova {id}: {e}");
-            }
-        });
+        let _ = start_account_auth(
+            platform.as_ref(),
+            &acc_add,
+            &hub_add,
+            &pending_add_cb,
+            &weak_add,
+            &rt_add,
+        );
     });
 
     // fechar o modal desiste da conta pendente de auth — a conta continua
@@ -3340,6 +3393,106 @@ fn main() -> anyhow::Result<()> {
             app.set_add_state(SharedString::from("pick"));
             app.set_add_status(SharedString::from(""));
             app.set_add_has_qr(false);
+        }
+    });
+
+    // onboarding de primeiro uso: idioma aplica ao vivo e já persiste na
+    // conta vestigial — se ela for substituída (escolha telegram) o idioma é
+    // copiado para a store da conta nova no momento da criação
+    let weak_onb_lang = weak.clone();
+    let cfg_onb_lang = Arc::clone(&settings);
+    let store_onb_lang = Arc::clone(&store);
+    let tray_onb_lang = tray_handle.clone();
+    app.on_onboarding_lang_selected(move |lang| {
+        if let Some(app) = weak_onb_lang.upgrade() {
+            app.global::<I18n>().set_lang(lang);
+            app.set_cfg_language(lang);
+        }
+        cfg_onb_lang
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_language(&store_onb_lang, lang);
+        tray_onb_lang.set_language(lang);
+    });
+
+    // escolha da plataforma no onboarding: whatsapp conecta a conta vestigial
+    // e cai no QR em tela cheia pelo fluxo normal; telegram cria a conta real,
+    // abre o modal de auth guiado e remove a vestigial do registro (nunca
+    // conectou — não há sessão nem dados a preservar)
+    let weak_onb = weak.clone();
+    let acc_onb = Arc::clone(&accounts);
+    let hub_onb = Arc::clone(&hub);
+    let rt_onb = rt_handle.clone();
+    let pending_onb = Arc::clone(&pending_add);
+    let cfg_onb = Arc::clone(&settings);
+    app.on_onboarding_platform(move |platform| {
+        let platform_str = platform.to_string();
+        if let Some(app) = weak_onb.upgrade() {
+            app.set_onboarding_open(false);
+        }
+        if platform_str == "telegram" {
+            let lang = cfg_onb
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .language;
+            let created = start_account_auth(
+                &platform_str,
+                &acc_onb,
+                &hub_onb,
+                &pending_onb,
+                &weak_onb,
+                &rt_onb,
+            );
+            // a conta telegram nova vira a padrão antes de remover a vestigial
+            // e herda o idioma escolhido — a store capturada no arranque morre
+            // com a vestigial, então configurações alteradas só nesta primeira
+            // sessão não persistem (voltam ao padrão no próximo arranque)
+            if let Some(tg_id) = created {
+                if let Some(tg_store) = acc_onb.store(&tg_id) {
+                    cfg_onb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .set_language(&tg_store, lang);
+                }
+                if let Err(e) = hub_onb.set_default_account(&tg_id) {
+                    tracing::warn!("conta padrão telegram {tg_id}: {e}");
+                }
+                if let Some(vid) = &vestige_id {
+                    let hub_rm = Arc::clone(&hub_onb);
+                    let vid = vid.clone();
+                    rt_onb.spawn(async move {
+                        if let Err(e) = hub_rm.remove_account(&vid).await {
+                            tracing::warn!("remover conta vestigial {vid}: {e}");
+                        }
+                    });
+                }
+            }
+            if let Some(app) = weak_onb.upgrade() {
+                app.set_add_account_open(true);
+            }
+        } else {
+            // whatsapp: a vestigial é a conta real — conecta e o QR chega em
+            // tela cheia pelo roteamento normal de eventos. a tela abre já no
+            // "gerando QR" em vez de piscar o shell até o primeiro código chegar
+            if let Some(app) = weak_onb.upgrade() {
+                app.set_needs_pairing(true);
+            }
+            let hub_c = Arc::clone(&hub_onb);
+            rt_onb.spawn(async move {
+                hub_c.connect_all().await;
+            });
+        }
+    });
+
+    // desistir do pareamento em tela cheia: volta para a escolha de plataforma
+    // do onboarding — a conta whatsapp continua tentando ao fundo, mas o QR
+    // não rouba a tela enquanto o onboarding estiver aberto
+    let weak_pb = weak.clone();
+    app.on_pairing_back(move || {
+        if let Some(app) = weak_pb.upgrade() {
+            app.set_needs_pairing(false);
+            app.set_onboarding_step(SharedString::from("platform"));
+            app.set_onboarding_open(true);
         }
     });
 
@@ -3644,7 +3797,19 @@ fn main() -> anyhow::Result<()> {
             wa_paired || tg_paired
         })
     });
-    app.set_needs_pairing(!any_paired);
+    // a tela cheia de pareamento é específica de whatsapp: exige uma conta
+    // wa sem pareamento — usuário só-telegram não pareado cai no shell e
+    // refaz o login pelo modal, nunca numa tela de QR de whatsapp
+    let any_unpaired_wa = accounts.entries().iter().any(|e| {
+        e.platform == rz_hub::Platform::WhatsApp
+            && accounts
+                .store(&e.id)
+                .is_some_and(|st| st.device().ok().flatten().is_none_or(|d| d.jid.is_none()))
+    });
+    // no primeiro uso quem manda é o onboarding — a tela cheia de pareamento
+    // só aparece quando o QR chegar de fato (escolha whatsapp) ou em bancos
+    // migrados ainda não pareados, preservando o fluxo de antes
+    app.set_needs_pairing(!any_paired && any_unpaired_wa && !first_run);
     let weak3 = weak.clone();
     let acc_timer = Arc::clone(&accounts);
     let bridged_timer = Arc::clone(&bridged);
@@ -3855,7 +4020,7 @@ fn main() -> anyhow::Result<()> {
                         match tg_ev {
                             T::QrToken(token) => {
                                 let payload = format!("tg://login?token={token}");
-                                route_qr_to_ui(&app, &account, &payload, &pending_add);
+                                route_qr_to_ui(&app, &account, &payload, &pending_add, &acc_timer);
                             }
                             T::Message(msg) => {
                                 dirty_chats = true;
@@ -3919,7 +4084,7 @@ fn main() -> anyhow::Result<()> {
                         let md_ev = acc_timer.media_dir(&account).unwrap_or_default();
                         match wa_ev {
                             Event::QrCode(qr) => {
-                                route_qr_to_ui(&app, &account, &qr, &pending_add);
+                                route_qr_to_ui(&app, &account, &qr, &pending_add, &acc_timer);
                             }
                             Event::PairSuccess { jid } => {
                                 app.set_status_text(SharedString::from(format!(

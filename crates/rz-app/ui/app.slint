@@ -61,6 +61,8 @@ export global I18n {
     out property <string> add-tg-or: lang == 1 ? "or" : (lang == 2 ? "o" : "ou");
     out property <string> add-tg-use-qr: lang == 1 ? "use QR code instead" : (lang == 2 ? "usar código QR" : "entrar com QR code");
     out property <string> add-back: lang == 1 ? "back" : (lang == 2 ? "volver" : "voltar");
+    out property <string> onb-tagline: lang == 1 ? "Your messengers, one app" : (lang == 2 ? "Tus mensajeros, una app" : "Seus mensageiros, um só app");
+    out property <string> onb-continue: lang == 1 ? "Continue" : (lang == 2 ? "Continuar" : "Continuar");
     out property <string> filter-unread: lang == 1 ? "Unread" : (lang == 2 ? "No leídos" : "Não lidas");
     out property <string> filter-groups: lang == 1 ? "Groups" : (lang == 2 ? "Grupos" : "Grupos");
 
@@ -1772,6 +1774,10 @@ export component AppWindow inherits Window {
     in-out property <string> current-chat-account: "";
     in-out property <string> current-chat-platform: "";
     in-out property <string> current-chat-via: "";
+    // Onboarding de primeiro uso: idioma e depois plataforma, antes de
+    // qualquer pareamento — some para sempre depois da primeira escolha
+    in-out property <bool> onboarding-open: false;
+    in-out property <string> onboarding-step: "lang";
     // Modal "+ Nova Conta": escolha de plataforma e login guiado por estado
     in-out property <bool> add-account-open: false;
     in-out property <string> add-platform: "whatsapp";
@@ -1929,6 +1935,9 @@ export component AppWindow inherits Window {
     in-out property <string> account-confirm-remove: "";
     callback add-account(string);
     callback add-account-close();
+    callback onboarding-lang-selected(int);
+    callback onboarding-platform(string);
+    callback pairing-back();
     callback add-auth-phone(string);
     callback add-auth-code(string);
     callback add-auth-password(string);
@@ -2234,6 +2243,22 @@ export component AppWindow inherits Window {
                                     font-size: 12px;
                                     font-weight: 600;
                                     horizontal-alignment: center;
+                                }
+
+                                // desistir do pareamento e voltar à escolha de plataforma
+                                Rectangle {
+                                    height: 28px;
+                                    pair-back := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.pairing-back(); }
+                                    }
+                                    Text {
+                                        text: "← " + I18n.add-back;
+                                        color: pair-back.has-hover ? Theme.purple : Theme.fg-muted;
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
@@ -7122,6 +7147,281 @@ export component AppWindow inherits Window {
                                             color: root.paste-has-image ? Theme.rail : Theme.fg-muted;
                                             font-size: 13px;
                                             font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ======================== ONBOARDING PRIMEIRO USO ========================
+            if root.onboarding-open: Rectangle {
+                background: Theme.canvas;
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 420px;
+                            background: Theme.surface;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            border-radius: 20px;
+                            drop-shadow-blur: 24px;
+                            drop-shadow-color: #00000066;
+
+                            VerticalLayout {
+                                padding: 32px;
+                                spacing: 16px;
+                                alignment: center;
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 12px;
+                                    Image {
+                                        source: @image-url("../assets/pulso-icon.svg");
+                                        width: 44px;
+                                        height: 44px;
+                                    }
+                                    Text {
+                                        text: "Pulso";
+                                        color: Theme.fg;
+                                        font-size: 30px;
+                                        font-weight: 800;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                Text {
+                                    text: I18n.onb-tagline;
+                                    color: Theme.fg-secondary;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                }
+
+                                // ---------- etapa lang: idioma estilo Telegram ----------
+                                if root.onboarding-step == "lang": VerticalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        height: 52px;
+                                        border-radius: 12px;
+                                        background: onb-pt.has-hover ? Theme.elevated : Theme.canvas;
+                                        border-width: 1px;
+                                        border-color: I18n.lang == 0 ? Theme.purple : Theme.border;
+                                        onb-pt := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.onboarding-lang-selected(0); }
+                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Português (Brasil)";
+                                                color: Theme.fg;
+                                                font-size: 14px;
+                                                font-weight: I18n.lang == 0 ? 700 : 400;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            if I18n.lang == 0: Text {
+                                                text: "✓";
+                                                color: Theme.purple;
+                                                font-size: 15px;
+                                                font-weight: 800;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 52px;
+                                        border-radius: 12px;
+                                        background: onb-en.has-hover ? Theme.elevated : Theme.canvas;
+                                        border-width: 1px;
+                                        border-color: I18n.lang == 1 ? Theme.purple : Theme.border;
+                                        onb-en := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.onboarding-lang-selected(1); }
+                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            Text {
+                                                text: "English";
+                                                color: Theme.fg;
+                                                font-size: 14px;
+                                                font-weight: I18n.lang == 1 ? 700 : 400;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            if I18n.lang == 1: Text {
+                                                text: "✓";
+                                                color: Theme.purple;
+                                                font-size: 15px;
+                                                font-weight: 800;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 52px;
+                                        border-radius: 12px;
+                                        background: onb-es.has-hover ? Theme.elevated : Theme.canvas;
+                                        border-width: 1px;
+                                        border-color: I18n.lang == 2 ? Theme.purple : Theme.border;
+                                        onb-es := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.onboarding-lang-selected(2); }
+                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            Text {
+                                                text: "Español";
+                                                color: Theme.fg;
+                                                font-size: 14px;
+                                                font-weight: I18n.lang == 2 ? 700 : 400;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            if I18n.lang == 2: Text {
+                                                text: "✓";
+                                                color: Theme.purple;
+                                                font-size: 15px;
+                                                font-weight: 800;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 44px;
+                                        border-radius: 10px;
+                                        background: onb-next.has-hover ? Theme.purple-hover : Theme.purple;
+                                        onb-next := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.onboarding-step = "platform"; }
+                                        }
+                                        Text {
+                                            text: I18n.onb-continue + " →";
+                                            color: Theme.rail;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+
+                                // ---------- etapa platform: whatsapp ou telegram ----------
+                                if root.onboarding-step == "platform": VerticalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: I18n.add-pick-subtitle;
+                                        color: Theme.fg-secondary;
+                                        font-size: 13px;
+                                        horizontal-alignment: center;
+                                    }
+                                    Rectangle {
+                                        height: 74px;
+                                        border-radius: 12px;
+                                        background: onb-wa.has-hover ? Theme.elevated : Theme.canvas;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        onb-wa := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.onboarding-platform("whatsapp"); }
+                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 12px;
+                                            Rectangle {
+                                                width: 38px;
+                                                height: 38px;
+                                                border-radius: 19px;
+                                                background: #50fa7b22;
+                                                Text {
+                                                    text: "WA";
+                                                    color: Theme.green;
+                                                    font-size: 13px;
+                                                    font-weight: 800;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: "WhatsApp";
+                                                    color: Theme.fg;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                }
+                                                Text {
+                                                    text: I18n.add-wa-desc;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11.5px;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 74px;
+                                        border-radius: 12px;
+                                        background: onb-tg.has-hover ? Theme.elevated : Theme.canvas;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        onb-tg := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.onboarding-platform("telegram"); }
+                                        }
+                                        HorizontalLayout {
+                                            padding: 12px;
+                                            spacing: 12px;
+                                            Rectangle {
+                                                width: 38px;
+                                                height: 38px;
+                                                border-radius: 19px;
+                                                background: #8be9fd22;
+                                                Text {
+                                                    text: "TG";
+                                                    color: Theme.cyan;
+                                                    font-size: 13px;
+                                                    font-weight: 800;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: "Telegram";
+                                                    color: Theme.fg;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                }
+                                                Text {
+                                                    text: I18n.add-tg-desc;
+                                                    color: Theme.fg-muted;
+                                                    font-size: 11.5px;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 30px;
+                                        onb-back := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.onboarding-step = "lang"; }
+                                        }
+                                        Text {
+                                            text: "← " + I18n.add-back;
+                                            color: onb-back.has-hover ? Theme.purple : Theme.fg-muted;
+                                            font-size: 12px;
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
                                         }
