@@ -14,7 +14,6 @@ rz-telegram = { path = "../rz-telegram" }
 slint = { version = "=1.9.2", default-features = false, features = [
     "std",
     "backend-winit",
-    "renderer-skia",
     "compat-1-2",
 ] }
 i-slint-backend-winit = "=1.9.2"
@@ -37,6 +36,12 @@ candle-core = "0.8"
 candle-nn = "0.8"
 candle-transformers = "0.8"
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+slint = { version = "=1.9.2", default-features = false, features = ["renderer-skia"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+slint = { version = "=1.9.2", default-features = false, features = ["renderer-femtovg", "renderer-software"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.4", features = ["blocking"] }

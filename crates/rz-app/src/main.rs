@@ -200,7 +200,7 @@ fn local_tm(ts: i64) -> LocalTm {
 #[allow(unsafe_code)]
 fn local_tm(ts: i64) -> LocalTm {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{FileTimeToLocalFileTime, FileTimeToSystemTime};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
     // Windows FILETIME: intervalos de 100ns desde 1601-01-01 (11644473600s antes de 1970-01-01)
     let ticks = (ts.saturating_add(11_644_473_600)).max(0) as u64 * 10_000_000;
@@ -208,11 +208,11 @@ fn local_tm(ts: i64) -> LocalTm {
         dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
-    let mut local_ft: FILETIME = unsafe { std::mem::zeroed() };
+    let mut utc_st: SYSTEMTIME = unsafe { std::mem::zeroed() };
     let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe {
-        FileTimeToLocalFileTime(&raw const utc, &raw mut local_ft);
-        FileTimeToSystemTime(&raw const local_ft, &raw mut st);
+        FileTimeToSystemTime(&raw const utc, &raw mut utc_st);
+        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &raw const utc_st, &raw mut st);
     }
     let year = i32::from(st.wYear);
     let mon = i32::from(st.wMonth).saturating_sub(1);
