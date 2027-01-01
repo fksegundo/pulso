@@ -18,6 +18,7 @@ pub(crate) mod peers;
 pub(crate) mod profile;
 pub(crate) mod updates;
 
+pub use auth::AuthOutcome;
 pub use error::{Result, TgError};
 
 use std::path::PathBuf;

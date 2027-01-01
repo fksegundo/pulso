@@ -36,10 +36,11 @@ pub struct CameraStream {
     stop_flag: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
+    media_dir: PathBuf,
 }
 
 impl CameraStream {
-    pub fn start() -> Result<Self, String> {
+    pub fn start(media_dir: &Path) -> Result<Self, String> {
         let mut last_err = String::from("nenhuma câmera disponível");
         for i in 0..10 {
             let dev = format!("/dev/video{i}");
@@ -111,6 +112,7 @@ impl CameraStream {
                         stop_flag,
                         child: child_arc,
                         latest_frame,
+                        media_dir: media_dir.to_path_buf(),
                     });
                 }
                 Err(e) => last_err = format!("ffmpeg indisponível: {e}"),
@@ -142,7 +144,7 @@ impl CameraStream {
         if bytes.len() != CAM_FRAME_BYTES {
             return Err("frame da câmera incompleto".into());
         }
-        let out = private_outgoing_dir().join(format!("pulso-photo-{}.jpg", unix_ms()));
+        let out = private_outgoing_dir(&self.media_dir).join(format!("pulso-photo-{}.jpg", unix_ms()));
         let mut child = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -305,8 +307,8 @@ pub struct AudioRecorder {
 }
 
 impl AudioRecorder {
-    pub fn start() -> Result<Self, String> {
-        let path = private_outgoing_dir().join(format!("pulso-voice-{}.ogg", unix_ms()));
+    pub fn start(media_dir: &Path) -> Result<Self, String> {
+        let path = private_outgoing_dir(media_dir).join(format!("pulso-voice-{}.ogg", unix_ms()));
         let child = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -480,8 +482,8 @@ pub struct GifResult {
     pub title: String,
 }
 
-fn private_outgoing_dir() -> PathBuf {
-    let dir = rz_client::media_dir().join("outgoing");
+fn private_outgoing_dir(media_dir: &Path) -> PathBuf {
+    let dir = media_dir.join("outgoing");
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
     {
@@ -491,8 +493,8 @@ fn private_outgoing_dir() -> PathBuf {
     dir
 }
 
-fn private_tmp_dir() -> PathBuf {
-    let dir = rz_client::media_dir().join(".tmp");
+fn private_tmp_dir(media_dir: &Path) -> PathBuf {
+    let dir = media_dir.join(".tmp");
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
     {
@@ -662,11 +664,11 @@ pub fn list_local_stickers(media_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Converte qualquer imagem local em WebP 512x512 para envio como figurinha.
-pub fn image_to_webp_sticker(path: &Path) -> Result<Vec<u8>, String> {
+pub fn image_to_webp_sticker(media_dir: &Path, path: &Path) -> Result<Vec<u8>, String> {
     if path.extension().and_then(|e| e.to_str()) == Some("webp") {
         return std::fs::read(path).map_err(|e| format!("ler webp: {e}"));
     }
-    let out = private_tmp_dir().join(format!("pulso-sticker-{}.webp", unix_ms()));
+    let out = private_tmp_dir(media_dir).join(format!("pulso-sticker-{}.webp", unix_ms()));
     let ok = Command::new("ffmpeg")
         .args([
             "-y",
@@ -698,8 +700,8 @@ pub fn image_to_webp_sticker(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// Converte uma imagem para JPEG quadrado 640x640 para foto de perfil.
-pub fn image_to_avatar_jpeg(path: &Path) -> Result<Vec<u8>, String> {
-    let out = private_tmp_dir().join(format!("pulso-avatar-{}.jpg", unix_ms()));
+pub fn image_to_avatar_jpeg(media_dir: &Path, path: &Path) -> Result<Vec<u8>, String> {
+    let out = private_tmp_dir(media_dir).join(format!("pulso-avatar-{}.jpg", unix_ms()));
     let ok = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(path)
@@ -944,12 +946,12 @@ fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
-fn transcode_bytes_to_png(bytes: &[u8], src_ext: &str) -> Result<PathBuf, String> {
-    let tmp = private_tmp_dir().join(format!("pulso-paste-src-{}.{src_ext}", unix_ms()));
+fn transcode_bytes_to_png(media_dir: &Path, bytes: &[u8], src_ext: &str) -> Result<PathBuf, String> {
+    let tmp = private_tmp_dir(media_dir).join(format!("pulso-paste-src-{}.{src_ext}", unix_ms()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("gravar imagem temporária: {e}"))?;
     restrict_file_0600(&tmp);
 
-    let out = private_outgoing_dir().join(format!("pulso-paste-{}.png", unix_ms()));
+    let out = private_outgoing_dir(media_dir).join(format!("pulso-paste-{}.png", unix_ms()));
     let ok = Command::new("ffmpeg")
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(&tmp)
@@ -972,7 +974,7 @@ fn transcode_bytes_to_png(bytes: &[u8], src_ext: &str) -> Result<PathBuf, String
 }
 
 /// Lê a imagem detectada do clipboard e salva em `media/outgoing` em formato pronto para prévia e envio.
-pub fn read_clipboard_image(source: ClipboardImageSource) -> Result<PastedImage, String> {
+pub fn read_clipboard_image(media_dir: &Path, source: ClipboardImageSource) -> Result<PastedImage, String> {
     let (bytes, raw_mime) = match source {
         ClipboardImageSource::WlPaste(mime) => {
             let out = Command::new("wl-paste")
@@ -1020,7 +1022,7 @@ pub fn read_clipboard_image(source: ClipboardImageSource) -> Result<PastedImage,
     };
 
     if let Some(ext) = direct_ext {
-        let out = private_outgoing_dir().join(format!("pulso-paste-{}.{ext}", unix_ms()));
+        let out = private_outgoing_dir(media_dir).join(format!("pulso-paste-{}.{ext}", unix_ms()));
         std::fs::write(&out, &bytes).map_err(|e| format!("salvar imagem colada: {e}"))?;
         restrict_file_0600(&out);
         return Ok(PastedImage {
@@ -1037,13 +1039,13 @@ pub fn read_clipboard_image(source: ClipboardImageSource) -> Result<PastedImage,
         _ => "bin",
     };
 
-    match transcode_bytes_to_png(&bytes, src_ext) {
+    match transcode_bytes_to_png(media_dir, &bytes, src_ext) {
         Ok(path) => Ok(PastedImage {
             path,
             mime: "image/png".to_string(),
         }),
         Err(_) if lower == "image/webp" => {
-            let out = private_outgoing_dir().join(format!("pulso-paste-{}.webp", unix_ms()));
+            let out = private_outgoing_dir(media_dir).join(format!("pulso-paste-{}.webp", unix_ms()));
             std::fs::write(&out, &bytes).map_err(|err| format!("salvar imagem colada: {err}"))?;
             restrict_file_0600(&out);
             Ok(PastedImage {

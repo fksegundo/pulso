@@ -1074,6 +1074,7 @@ fn main() -> anyhow::Result<()> {
     let weak_rec = weak.clone();
     let notice_rec = notice_tx.clone();
     let cc_rec = Arc::clone(&current_chat);
+    let md_vs = media_dir.clone();
     app.on_voice_start(move || {
         if cc_rec.lock().unwrap().is_empty() {
             return;
@@ -1082,7 +1083,7 @@ fn main() -> anyhow::Result<()> {
         if slot.is_some() {
             return;
         }
-        match media_io::AudioRecorder::start() {
+        match media_io::AudioRecorder::start(&md_vs) {
             Ok(r) => {
                 *slot = Some(r);
                 if let Some(app) = weak_rec.upgrade() {
@@ -1599,6 +1600,7 @@ fn main() -> anyhow::Result<()> {
     let client_mp = client.clone();
     let rt_mp = rt_handle.clone();
     let notice_mp = notice_tx.clone();
+    let md_ma = media_dir.clone();
     app.on_change_my_avatar(move || {
         let client = client_mp.clone();
         let rt = rt_mp.clone();
@@ -1611,7 +1613,7 @@ fn main() -> anyhow::Result<()> {
             else {
                 return;
             };
-            match media_io::image_to_avatar_jpeg(&path) {
+            match media_io::image_to_avatar_jpeg(&md_ma, &path) {
                 Ok(jpeg) => {
                     rt.spawn(async move {
                         match rz_client::avatar::set_profile_picture(&client, &jpeg).await {
@@ -2007,6 +2009,7 @@ fn main() -> anyhow::Result<()> {
     let cam_open = Arc::clone(&camera_stream);
     let weak_co = weak.clone();
     let notice_co = notice_tx.clone();
+    let md_co2 = media_dir.clone();
     app.on_camera_open(move || {
         if let Some(app) = weak_co.upgrade() {
             app.set_camera_preview_open(true);
@@ -2015,11 +2018,12 @@ fn main() -> anyhow::Result<()> {
         }
         let cam = Arc::clone(&cam_open);
         let notice = notice_co.clone();
+        let md_co_inner = md_co2.clone();
         std::thread::spawn(move || {
             if let Some(old) = cam.lock().unwrap().take() {
                 old.stop();
             }
-            match media_io::CameraStream::start() {
+            match media_io::CameraStream::start(&md_co_inner) {
                 Ok(stream) => {
                     *cam.lock().unwrap() = Some(stream);
                 }
@@ -2067,6 +2071,7 @@ fn main() -> anyhow::Result<()> {
     let pp_retake = Arc::clone(&pending_photo);
     let weak_rt = weak.clone();
     let notice_rt = notice_tx.clone();
+    let md_rt2 = media_dir.clone();
     app.on_camera_retake(move || {
         if let Some(old) = pp_retake.lock().unwrap().take() {
             let _ = std::fs::remove_file(old);
@@ -2077,11 +2082,12 @@ fn main() -> anyhow::Result<()> {
         }
         let cam = Arc::clone(&cam_retake);
         let notice = notice_rt.clone();
+        let md_rt_inner = md_rt2.clone();
         std::thread::spawn(move || {
             if let Some(old) = cam.lock().unwrap().take() {
                 old.stop();
             }
-            match media_io::CameraStream::start() {
+            match media_io::CameraStream::start(&md_rt_inner) {
                 Ok(stream) => {
                     *cam.lock().unwrap() = Some(stream);
                 }
@@ -2167,6 +2173,7 @@ fn main() -> anyhow::Result<()> {
     let pg_open = Arc::clone(&paste_gen);
     let weak_paste = weak.clone();
     let notice_paste = notice_tx.clone();
+    let md_pc = media_dir.clone();
     app.on_paste_clipboard_image(move || {
         let jid = cc_paste.lock().map(|g| g.clone()).unwrap_or_default();
         if jid.is_empty() {
@@ -2192,8 +2199,9 @@ fn main() -> anyhow::Result<()> {
         let pg = Arc::clone(&pg_open);
         let weak_ui = weak_paste.clone();
         let notice = notice_paste.clone();
+        let md_pc_inner = md_pc.clone();
         std::thread::spawn(move || {
-            let res = media_io::read_clipboard_image(source);
+            let res = media_io::read_clipboard_image(&md_pc_inner, source);
             if pg.load(std::sync::atomic::Ordering::SeqCst) != gen {
                 if let Ok(pasted) = res {
                     let _ = std::fs::remove_file(pasted.path);
@@ -2414,6 +2422,7 @@ fn main() -> anyhow::Result<()> {
     let client_st = client.clone();
     let rt_st = rt_handle.clone();
     let notice_st = notice_tx.clone();
+    let md_ss = media_dir.clone();
     app.on_sticker_send(move |path| {
         let jid = cc_st.lock().unwrap().clone();
         if jid.is_empty() {
@@ -2423,7 +2432,8 @@ fn main() -> anyhow::Result<()> {
         let client = client_st.clone();
         let rt = rt_st.clone();
         let notice = notice_st.clone();
-        std::thread::spawn(move || match media_io::image_to_webp_sticker(&path) {
+        let md_ss_inner = md_ss.clone();
+        std::thread::spawn(move || match media_io::image_to_webp_sticker(&md_ss_inner, &path) {
             Ok(webp) => {
                 rt.spawn(async move {
                     let Ok(jid) = jid.parse() else { return };
@@ -2452,6 +2462,7 @@ fn main() -> anyhow::Result<()> {
     let client_st2 = client.clone();
     let rt_st2 = rt_handle.clone();
     let notice_st2 = notice_tx.clone();
+    let md_sp = media_dir.clone();
     app.on_sticker_pick_new(move || {
         let jid = cc_st2.lock().unwrap().clone();
         if jid.is_empty() {
@@ -2468,7 +2479,7 @@ fn main() -> anyhow::Result<()> {
             else {
                 return;
             };
-            match media_io::image_to_webp_sticker(&path) {
+            match media_io::image_to_webp_sticker(&md_sp, &path) {
                 Ok(webp) => {
                     rt.spawn(async move {
                         let Ok(jid) = jid.parse() else { return };

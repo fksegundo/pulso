@@ -4368,6 +4368,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rz-hub"
+version = "0.3.1"
+dependencies = [
+ "getrandom 0.4.4",
+ "rz-client",
+ "rz-store",
+ "rz-telegram",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "rz-mtproto"
 version = "0.3.1"
 dependencies = [
