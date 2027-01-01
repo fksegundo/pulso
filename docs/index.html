@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Pulso: native WhatsApp client for Linux</title>
-  <meta name="description" content="Pulso is an unofficial, open-source WhatsApp client for Linux, written in Rust with a Slint interface. No Electron, no embedded browser." />
+  <title>Pulso: native WhatsApp &amp; Telegram client for Linux</title>
+  <meta name="description" content="Pulso is an unofficial, open-source multi-account WhatsApp and Telegram client for Linux, written in Rust with a Slint interface. No Electron, no embedded browser." />
   <meta name="theme-color" content="#1e1f29" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="Pulso: native WhatsApp client for Linux" />
@@ -53,8 +53,8 @@
       </svg>
       <div class="wrap hero-grid">
         <div class="hero-copy">
-          <h1 data-pt="WhatsApp nativo no seu Linux.">WhatsApp, native on your Linux desktop.</h1>
-          <p class="lead" data-pt="O Pulso é um cliente de código aberto escrito do zero em Rust, com interface em Slint. Sem Electron e sem navegador embutido.">Pulso is an open-source client written from scratch in Rust, with a Slint interface. No Electron, no embedded browser.</p>
+          <h1 data-pt="WhatsApp e Telegram, nativos no seu Linux.">WhatsApp &amp; Telegram, native on your Linux desktop.</h1>
+          <p class="lead" data-pt="O Pulso é um cliente multiconta de código aberto escrito do zero em Rust, com interface em Slint. Sem Electron e sem navegador embutido.">Pulso is an open-source multi-account client written from scratch in Rust, with a Slint interface. No Electron, no embedded browser.</p>
           <div class="actions">
             <a class="btn primary" href="#install" data-pt="Instalar o Pulso">Install Pulso</a>
             <a class="btn" href="https://github.com/fksegundo/pulso" data-pt="Ver o código">View the source</a>
@@ -106,6 +106,7 @@
         <p data-pt="Leia o QR code com o celular e suas conversas passam a chegar no Pulso.">Scan the QR code with your phone and your chats start arriving in Pulso.</p>
       </div>
       <dl>
+        <div><dt data-pt="Múltiplas contas e Telegram">Multi-account &amp; Telegram</dt><dd data-pt="Conecte várias contas de WhatsApp e Telegram ao mesmo tempo, com banco e mídia isolados, abas por conta, visão unificada “Todas” e encaminhamento entre plataformas.">Connect several WhatsApp and Telegram accounts at once, with isolated databases and media, per-account tabs, a unified “All” inbox and cross-platform forwarding.</dd></div>
         <div><dt data-pt="Conversas e grupos">Chats and groups</dt><dd data-pt="Responda, edite, reaja, fixe e encaminhe várias mensagens de uma vez. Apague só para você ou para todos.">Reply, edit, react, pin and forward several messages at once. Delete for yourself or for everyone.</dd></div>
         <div><dt data-pt="Áudios">Voice notes</dt><dd data-pt="Grave pelo microfone e ouça na própria conversa, com a forma de onda.">Record from your microphone and listen inside the chat, waveform included.</dd></div>
         <div><dt data-pt="Fotos, vídeos e arquivos">Photos, videos and files</dt><dd data-pt="Envie documentos, figurinhas e GIFs, ou fotografe com a câmera do computador.">Send documents, stickers and GIFs, or take a picture with your computer's camera.</dd></div>
@@ -129,6 +130,27 @@
           <li><code class="sample">&lt;enc type="msg"&gt;</code><h3>rz-binary</h3><p data-pt="A mensagem cifrada entra em um nó binário do WhatsApp.">The encrypted message goes into a WhatsApp binary node.</p></li>
           <li><code class="sample">e1 7c 04 b8 2d…</code><h3>rz-noise</h3><p data-pt="O canal Noise cifra o pacote de novo e ele segue para o servidor.">The Noise channel encrypts the packet again and it leaves for the server.</p></li>
         </ol>
+      </div>
+    </section>
+
+    <section class="wrap showcase">
+      <div class="section-head">
+        <h2 data-pt="Comece pelo idioma e conecte quantas contas quiser">Start with your language and link as many accounts as you need</h2>
+        <p data-pt="Escolha o idioma ao vivo no primeiro uso, selecione WhatsApp ou Telegram e adicione novas contas quando quiser — por QR code, telefone + código (com 2FA) ou token de bot.">Pick your language live on first launch, choose WhatsApp or Telegram, and add extra accounts anytime — via QR code, phone + code (with 2FA) or bot token.</p>
+      </div>
+      <div class="shots">
+        <figure>
+          <img src="assets/onboarding-lang.png" width="1180" height="760" loading="lazy" alt="Pulso first-run language picker showing Português (Brasil), English and Español." data-pt-alt="Seleção de idioma no primeiro uso do Pulso com Português (Brasil), English e Español." />
+          <figcaption data-pt="Seleção de idioma no primeiro uso.">First-run language selection.</figcaption>
+        </figure>
+        <figure>
+          <img src="assets/onboarding-platform.png" width="1180" height="760" loading="lazy" alt="Pulso onboarding screen letting you choose between WhatsApp and Telegram." data-pt-alt="Tela de onboarding do Pulso para escolher entre WhatsApp e Telegram." />
+          <figcaption data-pt="Escolha de plataforma antes de parear.">Platform picker before pairing.</figcaption>
+        </figure>
+        <figure class="wide">
+          <img src="assets/telegram-login.png" width="1180" height="760" loading="lazy" alt="Pulso multi-account sidebar with WhatsApp and Telegram tabs and the New account Telegram login modal." data-pt-alt="Barra de múltiplas contas do Pulso com abas de WhatsApp e Telegram e modal de login do Telegram." />
+          <figcaption data-pt="Abas de múltiplas contas e modal de login do Telegram (telefone, token de bot ou QR).">Multi-account tabs and Telegram login modal (phone, bot token or QR).</figcaption>
+        </figure>
       </div>
     </section>
 
@@ -188,9 +210,8 @@ pulso-cli listen --events message --json</code></pre></div>
         <h2 data-pt="O que ainda não faz">What it doesn't do yet</h2>
         <ul>
           <li data-pt="Chamadas de voz e vídeo">Voice and video calls</li>
-          <li data-pt="Mais de uma conta ao mesmo tempo">More than one account at a time</li>
         </ul>
-        <p data-pt="Tudo isso está planejado, sem data definida.">All of these are planned, with no set dates.</p>
+        <p data-pt="Isso está planejado, sem data definida.">This is planned, with no set date.</p>
       </div>
     </section>
   </main>

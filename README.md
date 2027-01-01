@@ -5,7 +5,7 @@
 <h1 align="center">Pulso</h1>
 
 <p align="center">
-  <strong>Native Linux WhatsApp desktop client built with Rust & Slint.</strong><br/>
+  <strong>Native Linux WhatsApp &amp; Telegram desktop client built with Rust &amp; Slint.</strong><br/>
   Zero Electron. Pure native performance. Dracula-inspired UI.
 </p>
 
@@ -18,6 +18,19 @@
 > **Disclaimer:** Pulso is an independent, unofficial open-source WhatsApp client implementing the WhatsApp Web multi-device protocol. It is not affiliated with or endorsed by Meta or WhatsApp. Use at your own discretion.
 
 ## Screenshots
+
+### First-Run Onboarding (Language & Platform)
+<p align="center">
+  <img src="docs/assets/onboarding-lang.png" width="760" alt="Pulso first-run language selection" />
+</p>
+<p align="center">
+  <img src="docs/assets/onboarding-platform.png" width="760" alt="Pulso platform selection: WhatsApp or Telegram" />
+</p>
+
+### Multi-Account & Telegram Login
+<p align="center">
+  <img src="docs/assets/telegram-login.png" width="760" alt="Pulso multi-account sidebar and Telegram login modal" />
+</p>
 
 ### Pairing / Connection
 <p align="center">
