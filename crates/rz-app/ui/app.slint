@@ -208,6 +208,7 @@ export struct MessageItem {
     status-tooltip: string,
     media: image,
     has-media: bool,
+    has-audio: bool,
     media-path: string,
     quoted-text: string,
     reaction: string,
@@ -888,6 +889,7 @@ component ChatListItem inherits Rectangle {
         width: parent.width - 16px;
         height: parent.height - 4px;
         border-radius: 10px;
+        clip: true;
         background: selected ? Theme.selection : (touch.has-hover ? Theme.surface : transparent);
         border-width: selected ? 1px : 0px;
         border-color: selected ? #bd93f944 : transparent;
@@ -967,6 +969,7 @@ component ChatListItem inherits Rectangle {
                         text: chat.preview;
                         color: chat.unread > 0 ? Theme.fg-secondary : Theme.fg-muted;
                         font-size: compact ? 12px : 13px;
+                        height: 18px;
                         overflow: elide;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
@@ -1229,20 +1232,41 @@ component MessageBubble inherits Rectangle {
                         }
                     }
                     if msg.has-media: Rectangle {
-                        border-radius: 10px;
+                        border-radius: msg.kind == "sticker" ? 8px : 10px;
                         clip: true;
-                        max-width: 280px;
-                        max-height: 260px;
-                        background: #00000028;
+                        width: msg.kind == "sticker" ? 168px : 264px;
+                        height: msg.kind == "sticker" ? 168px : 220px;
+                        background: msg.kind == "sticker" ? transparent : #00000028;
                         Image {
                             source: msg.media;
-                            max-width: 280px;
-                            max-height: 260px;
+                            width: 100%;
+                            height: 100%;
                             image-fit: contain;
                         }
                         if msg.kind != "video": TouchArea {
                             mouse-cursor: pointer;
                             clicked => { root.open-image(msg.media); }
+                        }
+                        if msg.kind == "sticker" && msg.has-audio && msg.media-path != "": Rectangle {
+                            x: parent.width - 34px;
+                            y: parent.height - 34px;
+                            width: 28px;
+                            height: 28px;
+                            border-radius: 14px;
+                            background: #191a21dd;
+                            border-width: 1px;
+                            border-color: Theme.purple;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.play-media(msg.msg-id, msg.media-path); }
+                            }
+                            Text {
+                                text: root.playing-msg-id == msg.msg-id ? "❚❚" : "▶";
+                                color: Theme.fg;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
                         }
                         if msg.kind == "video" && msg.media-path != "": Rectangle {
                             x: parent.width / 2 - 22px;

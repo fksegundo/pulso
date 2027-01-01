@@ -1183,8 +1183,13 @@ async fn post_login_tasks(shared: Arc<Shared>) {
         .send_iq("passive", "set", &server, vec![Node::new("active")])
         .await
     {
-        Ok(_) => tracing::info!("sessão ativa no servidor (passive=false)"),
-        Err(e) => tracing::warn!("falha ao ativar: {e}"),
+        Ok(_) => {
+            tracing::info!(
+                jid = ?client.device().jid,
+                "sessão ativa no servidor (passive=false)"
+            );
+        }
+        Err(e) => tracing::warn!(jid = ?client.device().jid, "falha ao ativar: {e}"),
     }
     // presença online — sem isso outros clientes não sabem que existimos
     // e recibos/presença deles não chegam. o pushname próprio é o que o
@@ -1217,6 +1222,11 @@ async fn post_login_tasks(shared: Arc<Shared>) {
     if let Err(e) = prekey::ensure_prekeys_uploaded(&client).await {
         tracing::warn!("falha no upload de prekeys: {e}");
     }
+    // sincroniza canais do WhatsApp (@newsletter) seguidos pela conta
+    let client_nl = client.clone();
+    tokio::spawn(async move {
+        sync_subscribed_newsletters(&client_nl).await;
+    });
     // appstate sync: contatos, pins, mutes. o telefone pode demorar horas
     // para responder ao pedido de chaves (tela apagada, doze etc.) — o loop
     // persiste até conseguir, com backoff crescente. depois de sincronizado,
@@ -1237,27 +1247,107 @@ async fn post_login_tasks(shared: Arc<Shared>) {
     });
 }
 
-/// Keepalive: ping a cada ~20s; se dois pings seguidos falharem a conexão
-/// está morta e o read loop vai derrubá-la.
+/// Busca canais do `WhatsApp` (`@newsletter`) em que a conta está inscrita via
+/// GraphQL `w:mex` (`xwa2_newsletter_subscribed`, `whatsmeow/newsletter.go`).
+async fn sync_subscribed_newsletters(client: &Client) {
+    let server = Jid::new("", rz_binary::SERVER_USER);
+    let query = Node::new("query")
+        .attr("query_id", "6388546374527196")
+        .bytes(br#"{"variables":{}}"#.to_vec());
+    let Ok(resp) = client.send_iq("w:mex", "get", &server, vec![query]).await else {
+        return;
+    };
+    let Some(bytes) = resp
+        .get_child("result")
+        .and_then(Node::content_bytes)
+        .or_else(|| resp.content_bytes())
+    else {
+        return;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return;
+    };
+    let Some(list) = val
+        .get("data")
+        .and_then(|d| d.get("xwa2_newsletter_subscribed"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_secs() as i64);
+    let mut synced = 0usize;
+    for item in list {
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !id.ends_with("@newsletter") {
+            continue;
+        }
+        let name = item
+            .get("thread_metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(|n| n.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let ts = item
+            .get("thread_metadata")
+            .and_then(|m| m.get("creation_time"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(now);
+        let _ = client.store().upsert_chat(id, name, ts);
+        synced += 1;
+    }
+    if synced > 0 {
+        tracing::info!(
+            count = synced,
+            "canais WhatsApp (@newsletter) sincronizados"
+        );
+    }
+}
+
+/// Keepalive: ping IQ a cada ~25s esperando resposta; se dois pings seguidos
+/// falharem ou derem timeout (TCP half-open), derruba o canal para reconectar.
 async fn keepalive_task(shared: Arc<Shared>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
     let server = Jid::new("", rz_binary::SERVER_USER);
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(20));
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(25));
     interval.tick().await;
+    let mut consecutive_failures = 0u32;
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if !shared.logged_in.load(Ordering::Relaxed) && shared.write_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+                if !shared.logged_in.load(Ordering::Relaxed)
+                    && shared.write_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none()
+                {
+                    consecutive_failures = 0;
                     continue;
                 }
                 let client = Client::from_shared(Arc::clone(&shared));
-                let ping = Node::new("iq")
-                    .attr("id", client.next_request_id())
-                    .attr("xmlns", "w:p")
-                    .attr("type", "get")
-                    .attr("to", NodeValue::Jid(server.clone()))
-                    .children(vec![Node::new("ping")]);
-                if let Err(e) = client.send_node(&ping).await {
-                    tracing::debug!("keepalive falhou: {e}");
+                let ok = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    client.send_iq("w:p", "get", &server, vec![Node::new("ping")]),
+                )
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if ok {
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                    tracing::warn!(
+                        failures = consecutive_failures,
+                        jid = ?client.device().jid,
+                        "keepalive ping sem resposta"
+                    );
+                    if consecutive_failures >= 2 {
+                        // fecha write_tx para o driver encerrar o socket morto e reconectar
+                        *shared
+                            .write_tx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                        return;
+                    }
                 }
             }
             changed = shutdown.changed() => {

@@ -84,7 +84,14 @@ pub(crate) fn ingest_chat(client: &TgClient, c: &Object) {
         is_bot: false,
         updated: now(),
     };
-    let _ = is_channel;
+    if is_channel {
+        let key = format!("tg:is_group:{}", peer.peer_key);
+        if c.bool_field("megagroup") {
+            let _ = client.store().kv_set(&key, b"1");
+        } else if c.bool_field("broadcast") {
+            let _ = client.store().kv_set(&key, b"0");
+        }
+    }
     if let Err(e) = client.store().upsert_tg_peer(&peer) {
         tracing::warn!(%e, "falha ao gravar peer chat/channel");
     }

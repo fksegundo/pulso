@@ -350,8 +350,15 @@ fn load_chats_one(
             if chat_filter == 1 && unread == 0 {
                 continue;
             }
-            let is_group = jid.ends_with("@g.us") || jid.starts_with("tg:chat:");
-            let is_channel = jid.ends_with("@newsletter") || jid.starts_with("tg:channel:");
+            let is_tg_megagroup = jid.starts_with("tg:channel:")
+                && store
+                    .kv_get(&format!("tg:is_group:{jid}"))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == b"1");
+            let is_group = jid.ends_with("@g.us") || jid.starts_with("tg:chat:") || is_tg_megagroup;
+            let is_channel = jid.ends_with("@newsletter")
+                || (jid.starts_with("tg:channel:") && !is_tg_megagroup);
             if chat_filter == 2 && !is_group {
                 continue;
             }
@@ -397,13 +404,20 @@ fn load_chats_one(
                 ),
                 None => (String::new(), false, String::new()),
             };
+            let clean_preview: String = preview
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(60)
+                .collect();
             out.push(UiChat {
                 jid,
                 account: account.to_string(),
                 platform: platform.to_string(),
                 account_label: account_label.to_string(),
                 name: display,
-                preview: preview.chars().take(60).collect(),
+                preview: clean_preview,
                 ts: last_ts,
                 unread: unread as i32,
                 last_from_me,
@@ -1250,8 +1264,8 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            // membros de grupo e presença granulada são whatsapp-only:
-            // telegram não expõe equivalente na UI atual
+            // membros de grupo e presença granulada são whatsapp-only;
+            // download sob demanda de mídias funciona nas duas plataformas
             if let Some(client) = wa {
                 // baixa sob demanda mídias de HistorySync (imagens, áudios, figurinhas,
                 // vídeos) visíveis nesta conversa que ainda não estão em disco
@@ -1273,6 +1287,11 @@ fn main() -> anyhow::Result<()> {
                         let _ = rz_client::subscribe_presence(&client, &chat_jid).await;
                     }
                 }
+            } else if let Some(rz_hub::AccountBackend::Telegram(tg)) = &backend {
+                let recent = store2
+                    .messages_for_chat(&jid_bg, 40, None)
+                    .unwrap_or_default();
+                download_missing_tg_media(tg, &store2, &recent, &notice_bg).await;
             }
         });
     });
@@ -5173,6 +5192,104 @@ async fn download_missing_wa_media(
     }
 }
 
+/// Baixa sob demanda mídias ausentes em disco de mensagens do Telegram
+/// (fotos, vídeos, figurinhas, áudios), transcodificando stickers `.webp`
+/// para `.png` e gerando thumbnails `.thumb.jpg` para vídeos.
+async fn download_missing_tg_media(
+    tg: &rz_telegram::TgClient,
+    store: &Arc<Store>,
+    msgs: &[rz_store::StoredMessage],
+    notice: &std_mpsc::Sender<String>,
+) {
+    static INFLIGHT_TG: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+    let mut downloaded_any = false;
+    let mut count = 0usize;
+    for m in msgs {
+        if count >= 20 {
+            break;
+        }
+        if !matches!(
+            m.kind.as_str(),
+            "image" | "video" | "gif" | "audio" | "ptt" | "sticker"
+        ) {
+            continue;
+        }
+        if let Some(existing) = m
+            .media_path
+            .as_deref()
+            .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
+        {
+            if m.kind == "sticker" && is_webp_path(existing) {
+                let existing_owned = existing.to_string();
+                if let Ok(Some(png)) =
+                    tokio::task::spawn_blocking(move || ensure_webp_sticker_png(&existing_owned))
+                        .await
+                {
+                    let _ = store.message_set_media_path_in_chat(&m.chat_jid, &m.msg_id, &png);
+                    downloaded_any = true;
+                }
+            } else if matches!(m.kind.as_str(), "video" | "gif") {
+                if let Some(parent) = std::path::Path::new(existing).parent() {
+                    let thumb = parent.join(format!("{}.thumb.jpg", m.msg_id));
+                    if !thumb.exists() {
+                        let existing_owned = existing.to_string();
+                        if tokio::task::spawn_blocking(move || {
+                            ensure_video_thumb(&existing_owned, &thumb)
+                        })
+                        .await
+                        .unwrap_or(false)
+                        {
+                            downloaded_any = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(id) = m.msg_id.parse::<i32>() else {
+            continue;
+        };
+        let key = format!("{}:{}", m.chat_jid, m.msg_id);
+        {
+            let mut set = INFLIGHT_TG
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !set.insert(key.clone()) {
+                continue;
+            }
+        }
+        count += 1;
+        if let Ok(mut path) = tg.download_media(&m.chat_jid, id).await {
+            if m.kind == "sticker" && is_webp_path(&path) {
+                let orig = path.clone();
+                if let Ok(Some(png)) =
+                    tokio::task::spawn_blocking(move || ensure_webp_sticker_png(&orig)).await
+                {
+                    path = png;
+                }
+            } else if matches!(m.kind.as_str(), "video" | "gif") {
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    let thumb = parent.join(format!("{}.thumb.jpg", m.msg_id));
+                    let orig = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || ensure_video_thumb(&orig, &thumb))
+                        .await;
+                }
+            }
+            let _ = store.message_set_media_path_in_chat(&m.chat_jid, &m.msg_id, &path);
+            downloaded_any = true;
+        }
+        INFLIGHT_TG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    }
+    if downloaded_any {
+        let _ = notice.send("reload-chat".to_string());
+    }
+}
+
 fn spawn_missing_story_media(
     accounts: &Accounts,
     rt: &tokio::runtime::Handle,
@@ -6137,6 +6254,67 @@ fn build_status_tooltip(store: &Store, m: &rz_store::StoredMessage) -> String {
     lines.join("\n")
 }
 
+/// Verifica (com cache em memória) se um arquivo de mídia contém faixa de áudio
+/// reproduzível — usado para exibir botão de play em figurinhas com áudio.
+fn probe_has_audio(path: &str) -> bool {
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    if path.is_empty() || !std::path::Path::new(path).exists() {
+        return false;
+    }
+    if let Some(&cached) = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(path)
+    {
+        return cached;
+    }
+    let has = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path,
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(path.to_string(), has);
+    has
+}
+
+/// Se um sticker tiver faixa de áudio (no próprio arquivo ou em um irmão
+/// `.mp4`/`.webm`/`.ogg`), devolve o caminho reproduzível.
+fn sticker_audio_path(media_path: Option<&str>) -> Option<String> {
+    let p = media_path?;
+    if p.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(p);
+    let mut candidates = vec![path.to_path_buf()];
+    for ext in ["mp4", "webm", "ogg", "opus", "m4a", "webp"] {
+        let alt = path.with_extension(ext);
+        if alt != path {
+            candidates.push(alt);
+        }
+    }
+    for cand in candidates {
+        let s = cand.to_string_lossy();
+        if probe_has_audio(&s) {
+            return Some(s.into_owned());
+        }
+    }
+    None
+}
+
 fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Path, chat_jid: &str) {
     let limit = MSG_PAGE_LIMIT
         .load(std::sync::atomic::Ordering::Relaxed)
@@ -6232,20 +6410,29 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             .map(|img| (img, true))
             .unwrap_or_default();
         let display_kind_label = if !has_media
-            && m.raw.is_some()
             && (m.media_path.is_none()
                 || (m.kind == "sticker" && m.media_path.as_deref().is_some_and(is_webp_path)))
+            && (m.raw.is_some() || chat_jid.starts_with("tg:"))
         {
             match m.kind.as_str() {
                 "sticker" => "Carregando figurinha…".to_string(),
                 "image" => "Carregando imagem…".to_string(),
-                "video" => "Carregando vídeo…".to_string(),
+                "video" | "gif" => "Carregando vídeo…".to_string(),
                 "audio" | "ptt" => "Carregando áudio…".to_string(),
                 _ => kind_label(&m.kind).into_owned(),
             }
         } else {
             kind_label(&m.kind).into_owned()
         };
+        let sticker_audio = if m.kind == "sticker" {
+            sticker_audio_path(m.media_path.as_deref())
+        } else {
+            None
+        };
+        let has_audio = sticker_audio.is_some();
+        let effective_media_path = sticker_audio
+            .or_else(|| m.media_path.clone())
+            .unwrap_or_default();
         let (audio_duration, waveform_vec) =
             if (m.kind == "audio" || m.kind == "ptt") && m.media_path.is_some() {
                 let p = m.media_path.as_deref().unwrap_or("");
@@ -6287,7 +6474,8 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             status_tooltip: SharedString::from(build_status_tooltip(store, m)),
             media,
             has_media,
-            media_path: SharedString::from(m.media_path.clone().unwrap_or_default()),
+            has_audio,
+            media_path: SharedString::from(effective_media_path),
             date_label: SharedString::from(date_label),
             first_in_group,
             audio_duration: SharedString::from(audio_duration),
