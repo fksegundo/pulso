@@ -1,8 +1,9 @@
-//! Noise no perfil WhatsApp Web: handshake `Noise_XX_25519_AESGCM_SHA256`
+//! Noise no perfil `WhatsApp` Web: handshake `Noise_XX_25519_AESGCM_SHA256`
 //! com prologo binário proprio, seguido de frames AES-GCM com nonce por contador.
 //!
 //! Sans-io: este crate só transforma bytes. Quem dirige o socket é o rz-client.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
@@ -36,7 +37,7 @@ pub const NOISE_PATTERN_XX: &[u8; 32] = b"Noise_XX_25519_AESGCM_SHA256\0\0\0\0";
 /// Cabeçalho de conexão: "WA" + versão 6 + versão do dicionário de tokens 3.
 pub const WA_CONN_HEADER: [u8; 4] = [b'W', b'A', 6, 3];
 
-/// Chave pública XEdDSA raiz da cadeia de certificados Noise do WhatsApp.
+/// Chave pública `XEdDSA` raiz da cadeia de certificados Noise do `WhatsApp`.
 pub const WA_CERT_PUB_KEY: [u8; 32] = [
     0x14, 0x23, 0x75, 0x57, 0x4d, 0x0a, 0x58, 0x71, 0x66, 0xaa, 0xe7, 0x1e, 0xbe, 0x51, 0x64, 0x37,
     0xc4, 0xa2, 0x8b, 0x73, 0xe3, 0x69, 0x5c, 0x6c, 0xe1, 0xf7, 0xf9, 0x54, 0x5d, 0xa8, 0xee, 0x6b,
@@ -226,6 +227,9 @@ pub struct NoiseCiphers {
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

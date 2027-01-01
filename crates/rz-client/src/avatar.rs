@@ -131,15 +131,14 @@ pub async fn set_profile_picture(client: &Client, jpeg: &[u8]) -> Result<String>
         )
         .await?;
     // Salva localmente sob nosso JID
-    let own_jid = client
-        .device()
-        .jid
-        .map(|j| {
+    let own_jid = client.device().jid.map_or_else(
+        || "me".into(),
+        |j| {
             j.parse::<Jid>()
                 .map(|p| p.to_non_ad().to_string())
                 .unwrap_or(j)
-        })
-        .unwrap_or_else(|| "me".into());
+        },
+    );
     let dir = client.media_dir().join("avatars");
     let _ = std::fs::create_dir_all(&dir);
     let fname = format!("{}.jpg", own_jid.replace(['@', ':', '.'], "_"));

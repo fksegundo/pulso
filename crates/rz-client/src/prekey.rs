@@ -187,10 +187,7 @@ fn parse_bundle(user: &Node) -> Result<PreKeyBundle> {
         .get_child("key")
         .and_then(|k| parse_key_node(k).ok());
 
-    let device_id = user
-        .attr_jid("jid")
-        .map(|j| u32::from(j.device))
-        .unwrap_or(0);
+    let device_id = user.attr_jid("jid").map_or(0, |j| u32::from(j.device));
 
     Ok(PreKeyBundle {
         registration_id,

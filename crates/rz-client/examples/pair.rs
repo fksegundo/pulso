@@ -6,6 +6,9 @@
 //!   cargo run -p rz-client --example pair -- db.sqlite --send 5511NNNNN "texto"
 //!   cargo run -p rz-client --example pair -- db.sqlite --listen
 
+// exemplo de desenvolvimento — falhar com panic é o comportamento certo
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,8 +30,7 @@ async fn main() {
     let store = Arc::new(rz_store::Store::open(&PathBuf::from(&db_path)).expect("abrir sqlite"));
     let media_dir = PathBuf::from(&db_path)
         .parent()
-        .map(|d| d.join("media"))
-        .unwrap_or_else(|| PathBuf::from("media"));
+        .map_or_else(|| PathBuf::from("media"), |d| d.join("media"));
     let client = Client::new(store, media_dir).expect("cliente");
 
     let mut events = client.events();
@@ -79,13 +81,13 @@ async fn main() {
                 Event::OfflineSyncPreview {
                     total, messages, ..
                 } => {
-                    println!(">>> sync offline: {messages}/{total} mensagens chegando")
+                    println!(">>> sync offline: {messages}/{total} mensagens chegando");
                 }
                 Event::OfflineSyncCompleted { count } => {
-                    println!(">>> sync offline concluída ({count})")
+                    println!(">>> sync offline concluída ({count})");
                 }
                 Event::MessageRevoked { chat, msg_id } => {
-                    println!(">>> REVOGADA em {chat}: {msg_id}")
+                    println!(">>> REVOGADA em {chat}: {msg_id}");
                 }
                 Event::MessageEdited {
                     chat,
@@ -101,10 +103,10 @@ async fn main() {
                 Event::RetryRequest {
                     chat, id, count, ..
                 } => {
-                    println!(">>> retry pedido por {chat} para {id} (x{count})")
+                    println!(">>> retry pedido por {chat} para {id} (x{count})");
                 }
                 Event::MediaReady { id, path, .. } => {
-                    println!(">>> mídia baixada {id}: {path}")
+                    println!(">>> mídia baixada {id}: {path}");
                 }
                 Event::HistorySyncProgress { chunk, total } => {
                     println!(">>> history sync {chunk}/{total}");

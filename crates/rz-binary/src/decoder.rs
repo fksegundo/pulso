@@ -165,23 +165,20 @@ impl<'a> Decoder<'a> {
             Value::None => String::new(),
             _ => return Err(BinaryError::InvalidJid("user inesperado".into())),
         };
-        let server = match self.read_value(true)? {
-            Value::Str(s) => s,
-            _ => return Err(BinaryError::InvalidJid("server inesperado".into())),
+        let Value::Str(server) = self.read_value(true)? else {
+            return Err(BinaryError::InvalidJid("server inesperado".into()));
         };
         Ok(Value::Jid(Jid::new(user, server)))
     }
 
     fn read_interop_jid(&mut self) -> Result<Value> {
-        let user = match self.read_value(true)? {
-            Value::Str(s) => s,
-            _ => return Err(BinaryError::InvalidJid("interop user".into())),
+        let Value::Str(user) = self.read_value(true)? else {
+            return Err(BinaryError::InvalidJid("interop user".into()));
         };
         let device = self.read_int_n(2)? as u16;
         let integrator = self.read_int_n(2)? as u16;
-        let server = match self.read_value(true)? {
-            Value::Str(s) => s,
-            _ => return Err(BinaryError::InvalidJid("interop server".into())),
+        let Value::Str(server) = self.read_value(true)? else {
+            return Err(BinaryError::InvalidJid("interop server".into()));
         };
         let mut jid = Jid::new(user, server);
         jid.device = device;
@@ -190,14 +187,12 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_fb_jid(&mut self) -> Result<Value> {
-        let user = match self.read_value(true)? {
-            Value::Str(s) => s,
-            _ => return Err(BinaryError::InvalidJid("fb user".into())),
+        let Value::Str(user) = self.read_value(true)? else {
+            return Err(BinaryError::InvalidJid("fb user".into()));
         };
         let device = self.read_int_n(2)? as u16;
-        let server = match self.read_value(true)? {
-            Value::Str(s) => s,
-            _ => return Err(BinaryError::InvalidJid("fb server".into())),
+        let Value::Str(server) = self.read_value(true)? else {
+            return Err(BinaryError::InvalidJid("fb server".into()));
         };
         let mut jid = Jid::new(user, server);
         jid.device = device;
@@ -238,9 +233,8 @@ impl<'a> Decoder<'a> {
         let mut node = Node::new(tag);
         let attr_count = (list_size - 1) >> 1;
         for _ in 0..attr_count {
-            let key = match self.read_value(true)? {
-                Value::Str(s) => s,
-                _ => return Err(BinaryError::NonStringKey),
+            let Value::Str(key) = self.read_value(true)? else {
+                return Err(BinaryError::NonStringKey);
             };
             let value = match self.read_value(true)? {
                 Value::Str(s) => NodeValue::String(s),

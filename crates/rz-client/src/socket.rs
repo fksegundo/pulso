@@ -33,7 +33,7 @@ pub async fn connect_ws() -> Result<WsStream> {
     Ok(stream)
 }
 
-/// Envia um frame com o prefixo de comprimento. `header` (o WA_CONN_HEADER)
+/// Envia um frame com o prefixo de comprimento. `header` (o `WA_CONN_HEADER`)
 /// é anexado apenas uma vez, antes do primeiro frame.
 pub fn encode_frame(data: &[u8], include_header: bool) -> Vec<u8> {
     let header_len = if include_header { 4 } else { 0 };
@@ -136,7 +136,7 @@ mod tests {
     fn varios_frames_num_buffer() {
         let f1 = encode_frame(b"um", false);
         let f2 = encode_frame(b"dois!", false);
-        let mut joined = f1.clone();
+        let mut joined = f1;
         joined.extend_from_slice(&f2);
         let mut reader = FrameReader::default();
         let frames = reader.feed(&joined);

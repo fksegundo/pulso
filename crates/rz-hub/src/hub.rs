@@ -180,14 +180,14 @@ impl AccountHub {
     pub async fn disconnect_account(&self, id_or_label: Option<&str>) -> Result<()> {
         let live = self.live_of_or_err(id_or_label)?;
         live.backend.disconnect().await;
-        self.set_state(&live, AccountState::Disconnected);
+        Self::set_state(&live, AccountState::Disconnected);
         Ok(())
     }
 
     pub async fn logout_account(&self, id_or_label: Option<&str>) -> Result<()> {
         let live = self.live_of_or_err(id_or_label)?;
         live.backend.logout().await?;
-        self.set_state(&live, AccountState::LoggedOut);
+        Self::set_state(&live, AccountState::LoggedOut);
         Ok(())
     }
 
@@ -197,8 +197,7 @@ impl AccountHub {
         self.live_of(id_or_label).map(|live| {
             live.state
                 .read()
-                .map(|s| s.clone())
-                .unwrap_or(AccountState::Disconnected)
+                .map_or(AccountState::Disconnected, |s| s.clone())
         })
     }
 
@@ -323,7 +322,7 @@ impl AccountHub {
                                 .ok()
                                 .and_then(|r| r.default_id().map(str::to_string))
                                 .is_none()
-                                && entries.first().map(|f| f.id == e.id).unwrap_or(false)
+                                && entries.first().is_some_and(|f| f.id == e.id)
                         })
                         .cloned(),
                 )
@@ -403,25 +402,25 @@ impl AccountHub {
             }
         };
         let live = Arc::new(LiveAccount {
-            backend: backend.clone(),
+            backend,
             state: StdRwLock::new(AccountState::Disconnected),
             label: entry.label.clone(),
             cancel: StdRwLock::new(None),
         });
         // task de tradução de eventos plataforma → unificados
-        let task = spawn_event_bridge(self.clone(), entry.clone(), live.clone());
+        let task = spawn_event_bridge(self.clone(), &entry, live.clone());
         if let Ok(mut c) = live.cancel.write() {
             *c = Some(task);
         }
         if let Ok(mut live_map) = self.inner.live.write() {
-            live_map.insert(entry.id.clone(), live.clone());
+            live_map.insert(entry.id, live.clone());
         }
         Ok(live)
     }
 
-    fn set_state(&self, live: &Arc<LiveAccount>, state: AccountState) {
+    fn set_state(live: &Arc<LiveAccount>, state: AccountState) {
         if let Ok(mut s) = live.state.write() {
-            *s = state.clone();
+            *s = state;
         }
     }
 
@@ -445,6 +444,7 @@ impl AccountHub {
     }
 
     /// Mídia unificada.
+    #[allow(clippy::too_many_arguments)] // delegação 1:1 do backend — agrupar aqui não reduz complexidade real
     pub async fn send_media(
         &self,
         account: Option<&str>,
@@ -466,7 +466,7 @@ impl AccountHub {
 /// Atualiza o estado corrente da conta como efeito colateral.
 fn spawn_event_bridge(
     hub: AccountHub,
-    entry: AccountEntry,
+    entry: &AccountEntry,
     live: Arc<LiveAccount>,
 ) -> tokio::task::JoinHandle<()> {
     let account = entry.id.clone();
@@ -495,7 +495,7 @@ fn spawn_event_bridge(
                                 _ => None,
                             };
                             if let Some(st) = state {
-                                hub.set_state(&live, st.clone());
+                                AccountHub::set_state(&live, st.clone());
                                 hub.emit(AccountEvent::StateChanged {
                                     account: account.clone(),
                                     platform,
@@ -548,7 +548,7 @@ fn spawn_event_bridge(
                                 _ => None,
                             };
                             if let Some(st) = state {
-                                hub.set_state(&live, st.clone());
+                                AccountHub::set_state(&live, st.clone());
                                 hub.emit(AccountEvent::StateChanged {
                                     account: account.clone(),
                                     platform,
@@ -570,7 +570,7 @@ fn spawn_event_bridge(
     }
 }
 
-/// Traduz um evento bruto do WhatsApp para o envelope unificado.
+/// Traduz um evento bruto do `WhatsApp` para o envelope unificado.
 /// Público para que consumidores fora do hub (ex.: pulso-api) serializem
 /// eventos no mesmo formato sem duplicar a lógica.
 #[must_use]
@@ -695,7 +695,7 @@ pub fn translate_tg_event(
                 } else {
                     "text".into()
                 },
-                body: msg.text.clone(),
+                body: msg.text,
                 media_path: None,
                 status: String::new(),
                 quoted_id: None,

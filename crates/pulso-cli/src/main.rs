@@ -1,5 +1,6 @@
 //! `pulso-cli`: daemon headless e cliente de linha de comando do Pulso.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod daemon;
 mod output;
 
@@ -16,7 +17,7 @@ use rz_control::{Command, ControlClient, MediaKind};
     about = "Controle o Pulso (WhatsApp) pela linha de comando"
 )]
 struct Cli {
-    /// Socket de controle (padrão: $XDG_RUNTIME_DIR/pulso/control.sock)
+    /// Socket de controle (padrão: $`XDG_RUNTIME_DIR/pulso/control.sock`)
     #[arg(long, global = true, env = "PULSO_SOCKET")]
     socket: Option<PathBuf>,
     /// Saída em JSON (ideal para scripts e agentes)
@@ -110,7 +111,7 @@ enum Sub {
         #[command(subcommand)]
         action: GroupCmd,
     },
-    /// Gerencia contas (WhatsApp e Telegram)
+    /// Gerencia contas (`WhatsApp` e Telegram)
     Account {
         #[command(subcommand)]
         action: AccountCmd,
@@ -331,7 +332,7 @@ async fn main() -> Result<()> {
             AccountCmd::Disconnect { .. } => (Command::DisconnectAccount, output::Kind::Raw),
             AccountCmd::Logout { .. } => (Command::LogoutAccount, output::Kind::Raw),
             AccountCmd::Login { account: acct } => {
-                return login_interativo(&socket, acct.or(cli.account.clone())).await;
+                return login_interativo(&socket, acct.or_else(|| cli.account.clone())).await;
             }
         },
         Sub::TgPhone { phone } => (Command::TgAuthPhone { phone }, output::Kind::Raw),
@@ -426,7 +427,7 @@ async fn login_interativo(socket: &std::path::Path, account: Option<String>) -> 
                                 .is_some_and(|l| l.eq_ignore_ascii_case(n))
                     })
                 })
-                .or(arr.first())
+                .or_else(|| arr.first())
         })
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("nenhuma conta registrada — use account add"))?;

@@ -4,6 +4,10 @@
 use prost::Message as _;
 use rz_proto::whatsapp as wa;
 use rz_store::StoredMessage;
+use std::io::Read as _;
+
+/// o blob é zlib (limitado a 64 MiB contra zip bombs)
+const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 
 use crate::error::{ClientError, Result};
 use crate::media::{download_media, MediaType};
@@ -32,11 +36,8 @@ pub async fn handle_history_sync_notification(
         .await?
     };
 
-    // o blob é zlib (limitado a 64 MiB contra zip bombs)
-    const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
     let decoder = flate2::read::ZlibDecoder::new(data.as_slice());
     let mut raw = Vec::new();
-    use std::io::Read;
     decoder
         .take((MAX_HISTORY_BYTES as u64) + 1)
         .read_to_end(&mut raw)
@@ -56,7 +57,7 @@ pub async fn handle_history_sync_notification(
         history.conversations.len()
     );
 
-    import_history(client, &history).await;
+    import_history(client, &history);
     client.emit(Event::HistorySyncProgress {
         chunk,
         total: progress,
@@ -64,7 +65,7 @@ pub async fn handle_history_sync_notification(
     Ok(())
 }
 
-async fn import_history(client: &Client, history: &wa::HistorySync) {
+fn import_history(client: &Client, history: &wa::HistorySync) {
     let store = client.store();
 
     // salt NCT (campo 19): base do cstoken anti-spam exigido em DMs
@@ -125,7 +126,7 @@ async fn import_history(client: &Client, history: &wa::HistorySync) {
             let remote_jid = key.remote_jid.clone().unwrap_or_else(|| chat_jid.clone());
             let from_me = key.from_me.unwrap_or(false);
             let sender = if from_me {
-                client.device().jid.clone().unwrap_or_else(|| "me".into())
+                client.device().jid.unwrap_or_else(|| "me".into())
             } else {
                 key.participant
                     .clone()
@@ -133,17 +134,17 @@ async fn import_history(client: &Client, history: &wa::HistorySync) {
                     .unwrap_or_else(|| remote_jid.clone())
             };
             let ts = wmi.message_timestamp.unwrap_or(0) as i64;
-            let (kind, body) = match &wmi.message {
-                Some(m) => {
+            let (kind, body) = wmi.message.as_ref().map_or_else(
+                || ("other".into(), None),
+                |m| {
                     let kind = crate::message::detect_content_type(m);
                     let body = crate::message::extract_text(m);
                     (kind, body)
-                }
-                None => ("other".into(), None),
-            };
-            let raw = wmi.message.as_ref().map(|m| m.encode_to_vec());
+                },
+            );
+            let raw = wmi.message.as_ref().map(prost::Message::encode_to_vec);
             let stored = StoredMessage {
-                chat_jid: remote_jid.clone(),
+                chat_jid: remote_jid,
                 msg_id,
                 sender,
                 ts,
@@ -177,8 +178,8 @@ async fn import_history(client: &Client, history: &wa::HistorySync) {
 }
 
 /// Pede ao telefone as mensagens anteriores a uma mensagem conhecida —
-/// history sync sob demanda. A resposta chega como HistorySync comum
-/// (tipo ON_DEMAND) e passa pelo mesmo pipeline de importação.
+/// history sync sob demanda. A resposta chega como `HistorySync` comum
+/// (tipo `ON_DEMAND`) e passa pelo mesmo pipeline de importação.
 pub async fn request_history_on_demand(
     client: &Client,
     chat_jid: &str,
@@ -214,9 +215,11 @@ pub async fn request_history_on_demand(
         .map(|_| ())
 }
 
-/// Dispara backfill automático uma única vez por conversa: se o chat tem
-/// poucas mensagens, pede ao telefone as 50 anteriores à mais antiga.
-/// Semântica de falha é leve — no pior caso nada chega e seguimos sem.
+/// Dispara backfill automático uma única vez por conversa.
+///
+/// Se o chat tem poucas mensagens, pede ao telefone as 50 anteriores à
+/// mais antiga. Semântica de falha é leve — no pior caso nada chega e
+/// seguimos sem.
 pub fn maybe_request_backfill(client: &Client, chat_jid: &str) {
     if chat_jid.ends_with("@g.us") || chat_jid.ends_with("@broadcast") {
         return; // grupos: histórico de membros novos não existe no telefone dos outros
@@ -253,7 +256,7 @@ pub fn maybe_request_backfill(client: &Client, chat_jid: &str) {
 
 /// Recibo de protocolo: avisa o telefone que o history sync chegou.
 pub async fn send_protocol_receipt(client: &Client, id: &str, receipt_type: &str) -> Result<()> {
-    let own_jid = client.device().jid.clone().unwrap_or_default();
+    let own_jid = client.device().jid.unwrap_or_default();
     let jid: rz_binary::Jid = own_jid
         .parse()
         .map_err(|_| ClientError::Internal("jid próprio".into()))?;

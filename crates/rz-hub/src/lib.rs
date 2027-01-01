@@ -1,6 +1,6 @@
 //! Camada unificada multi-conta e multi-plataforma.
 //!
-//! `AccountHub` gerencia várias contas simultâneas de WhatsApp e Telegram —
+//! `AccountHub` gerencia várias contas simultâneas de `WhatsApp` e Telegram —
 //! cada uma com seu próprio SQLite (flock exclusivo) e diretório de mídia —
 //! e expõe uma interface única consumida pelo Desktop (`rz-app`), pelo CLI
 //! (`pulso-cli` via `rz-control`) e pelo servidor HTTP (`pulso-api`).
@@ -9,6 +9,7 @@
 //! língua (`AccountBackend`) e o encaminhamento cross-plataforma vive aqui,
 //! uma vez só.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod backend;
 mod error;
 mod event;
@@ -75,7 +76,7 @@ impl std::str::FromStr for Platform {
 pub enum AccountState {
     Disconnected,
     Connecting,
-    /// QR disponível para escaneamento (pareamento WhatsApp ou login Telegram).
+    /// QR disponível para escaneamento (pareamento `WhatsApp` ou login Telegram).
     Qr {
         payload: String,
     },

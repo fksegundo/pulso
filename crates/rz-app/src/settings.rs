@@ -164,6 +164,9 @@ fn set_i32(store: &Store, key: &str, value: i32) {
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

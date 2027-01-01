@@ -52,6 +52,8 @@
 - **System Tray & Background Sync**: Close to the Linux system tray while keeping sync and desktop notifications running in the background.
 - **Search & Contact Sharing**: Global message search, in-chat search, WhatsApp contact lookup by name or number, and clickable vCard contact sharing.
 - **Safe Built-in Updater**: Checks [GitHub Releases](https://github.com/fksegundo/pulso/releases) for new versions and **always asks for your permission** before downloading and updating your AppImage or standalone binary.
+- **Multi-Account & Multi-Messenger**: Connect several WhatsApp **and Telegram** accounts at the same time — each with its own database, session, and media storage. Per-account sidebar tabs plus a unified "All" inbox with platform badges, `Ctrl+0..9` tab switching, cross-account forwarding (including WhatsApp ↔ Telegram), aggregated global search, and a full account manager in Settings → Accounts.
+- **Native Telegram Protocol**: Custom sans-IO implementation of MTProto 2.0 (`rz-tl` + `rz-mtproto`: Type Language codec, AES-256-IGE, 2048-bit Diffie-Hellman, SRP 2FA) with QR, phone+code, cloud-password and bot-token login — no Telegram SDK or TDLib.
 - **Command-Line Interface (`pulso-cli`)**: Run a lightweight headless daemon (zero GUI dependencies) or control a running Pulso Desktop instance via Unix socket, with `--json` output and real-time NDJSON event streaming (`listen`) for scripts and local AI agents.
 
 ## Installation
@@ -103,9 +105,25 @@ pulso-cli status
 pulso-cli send 5511999999999 "hello from the terminal"
 pulso-cli chats --unread --json
 pulso-cli listen --events message --json   # real-time NDJSON stream for local agents & scripts
+
+# multiple accounts (WhatsApp + Telegram)
+pulso-cli account add telegram            # interactive login (QR, phone+code or bot token)
+pulso-cli -a work send 5511999999999 "hi" # per-account targeting
+pulso-cli forward MSG_ID --to @user --to-account telegram
 ```
 
 See the full command reference in [`crates/pulso-cli/README.md`](crates/pulso-cli/README.md), the [CLI documentation site](https://fksegundo.github.io/pulso/cli/), and the low-level Unix socket spec in [`crates/rz-control/PROTOCOL.md`](crates/rz-control/PROTOCOL.md).
+
+## Telegram Accounts
+
+Telegram login requires application credentials (`api_id` / `api_hash`) from [my.telegram.org](https://my.telegram.org) (free, one per user). Provide them via environment — they apply to the Desktop app, the CLI daemon, and new accounts alike:
+
+```bash
+export PULSO_TG_API_ID=12345678
+export PULSO_TG_API_HASH=0123456789abcdef0123456789abcdef
+```
+
+Then add the account from the **+** tab button in the sidebar, `pulso-cli account add telegram`, or Settings → Accounts. Login options: QR code scan, phone + code (+ cloud password for 2FA), or bot token.
 
 ## Architecture
 
@@ -115,18 +133,22 @@ See the full command reference in [`crates/pulso-cli/README.md`](crates/pulso-cl
 | `crates/rz-noise` | Noise protocol handshake and encrypted framing (sans-IO) |
 | `crates/rz-signal` | X3DH, Double Ratchet, and Group Sender Keys (sans-IO) |
 | `crates/rz-proto` | Protobuf message definitions (`prost`) |
-| `crates/rz-client` | Connection, QR pairing, messaging, app state sync, media |
-| `crates/rz-store` | SQLite persistence for keys, chats, messages, FTS5 search, and `flock` lock |
+| `crates/rz-tl` | Telegram Type Language codec and typed RPC schema (sans-IO) |
+| `crates/rz-mtproto` | MTProto 2.0: AES-256-IGE, DH-2048 auth key, SRP 2FA, session framing (sans-IO) |
+| `crates/rz-client` | WhatsApp connection, QR pairing, messaging, app state sync, media |
+| `crates/rz-telegram` | Async Telegram client: auth (QR/phone/2FA/bot), updates, media, groups |
+| `crates/rz-store` | SQLite persistence for keys, chats, messages, Telegram sessions/peers, FTS5 search, and `flock` lock |
+| `crates/rz-hub` | Multi-account unification: `AccountBackend`, registry, cross-platform forwarding |
 | `crates/rz-control` | NDJSON control protocol (server & client) over Unix domain socket |
 | `crates/pulso-cli` | Headless daemon and command-line interface for automation & local agents |
-| `crates/rz-app` | Slint desktop UI, i18n, settings, media I/O, and updater |
+| `crates/rz-app` | Slint desktop UI, i18n, account tabs, settings, media I/O, and updater |
 
 ## Roadmap
 
 Planned features for future releases (no fixed timelines):
 
 - **Audio & Video Calls**: Native peer-to-peer voice and video calling integration.
-- **Multi-Account Support**: Connect and switch between multiple WhatsApp accounts directly from Settings → Accounts.
+- **Deeper Telegram Integration**: Stories/channels coverage, Telegram profile editing, and richer media metadata probing.
 
 ## License
 

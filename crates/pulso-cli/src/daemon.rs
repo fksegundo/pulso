@@ -54,7 +54,7 @@ pub async fn run(_db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()
     let shutdown = Arc::clone(&server.shutdown);
     let _server_task = server
         .spawn(Arc::clone(&hub))
-        .with_context(|| format!("socket de controle {socket:?}"))?;
+        .with_context(|| format!("socket de controle {}", socket.display()))?;
     tracing::info!("socket de controle em {socket:?}");
 
     // eventos de auth/conexão para o operador (conteúdo de mensagens não é impresso)

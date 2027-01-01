@@ -1,6 +1,8 @@
 //! Recebimento e envio de mensagens: descriptografia pkmsg/msg/skmsg,
 //! distribuição de sender keys, fanout por dispositivo e recibos.
 
+use sha2::Digest as _;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use prost::Message as _;
@@ -197,7 +199,7 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
     }
     // em grupos, garante o assunto como nome da conversa (uma vez)
     if meta.is_group {
-        maybe_fetch_group_subject(client, &meta.chat).await;
+        maybe_fetch_group_subject(client, &meta.chat);
     }
     let enc_children: Vec<&Node> = node
         .child_nodes()
@@ -282,7 +284,7 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
                     .shared()
                     .retry_counts
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let c = counts.entry(meta.id.clone()).or_insert(0);
                 *c += 1;
                 *c
@@ -309,7 +311,7 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
 }
 
 /// Recibo de entrega pós-descriptografia — whatsmeow sendMessageReceipt.
-/// type: "sender" para cópias nossas, "peer_msg" para peer messages;
+/// type: "sender" para cópias nossas, "`peer_msg`" para peer messages;
 /// mensagens de outros não levam type quando estamos ativos.
 async fn send_delivery_receipt(client: &Client, node: &Node, meta: &MessageMeta) {
     let mut receipt = Node::new("receipt").attr("id", meta.id.clone());
@@ -407,7 +409,7 @@ async fn handle_plaintext(
     //    (whatsapp diz que não acontece, mas o check é de graça)
     let unwrapped_for_proto = unwrap_message(&msg);
     if let Some(protocol) = unwrapped_for_proto.protocol_message.clone() {
-        handle_protocol_message(client, meta, &protocol, &real_chat).await?;
+        handle_protocol_message(client, meta, &protocol, &real_chat);
         return Ok(());
     }
 
@@ -569,7 +571,7 @@ pub(crate) fn extract_text(msg: &wa::Message) -> Option<String> {
     if let Some(etm) = &msg.extended_text_message {
         return etm.text.clone();
     }
-    for m in [
+    if let Some(m) = [
         msg.image_message.as_ref().and_then(|m| m.caption.as_ref()),
         msg.video_message.as_ref().and_then(|m| m.caption.as_ref()),
         msg.document_message
@@ -578,6 +580,7 @@ pub(crate) fn extract_text(msg: &wa::Message) -> Option<String> {
     ]
     .into_iter()
     .flatten()
+    .next()
     {
         return Some(m.clone());
     }
@@ -603,7 +606,7 @@ pub(crate) fn extract_text(msg: &wa::Message) -> Option<String> {
             out.push_str("localização");
         }
         if let (Some(lat), Some(lon)) = (loc.degrees_latitude, loc.degrees_longitude) {
-            out.push_str(&format!("\nhttps://maps.google.com/?q={lat},{lon}"));
+            let _ = write!(out, "\nhttps://maps.google.com/?q={lat},{lon}");
         }
         return Some(out);
     }
@@ -646,7 +649,7 @@ pub(crate) fn extract_text(msg: &wa::Message) -> Option<String> {
         let mut out = format!("📊 {}", poll.name.clone().unwrap_or_default());
         for opt in &poll.options {
             if let Some(name) = &opt.option_name {
-                out.push_str(&format!("\n▫️ {name}"));
+                let _ = write!(out, "\n▫️ {name}");
             }
         }
         return Some(out);
@@ -659,8 +662,8 @@ pub(crate) fn extract_text(msg: &wa::Message) -> Option<String> {
     None
 }
 
-/// Extrai referência de mensagem citada — context_info mora nos subtipos
-/// (extended_text, image, video, document...). Retorna (stanza_id, prévia).
+/// Extrai referência de mensagem citada — `context_info` mora nos subtipos
+/// (`extended_text`, image, video, document...). Retorna (`stanza_id`, prévia).
 pub(crate) fn extract_quote(msg: &wa::Message) -> (Option<String>, Option<String>) {
     let msg = unwrap_message(msg);
     let ci = msg
@@ -704,13 +707,11 @@ pub(crate) fn extract_quote(msg: &wa::Message) -> (Option<String>, Option<String
 
 pub(crate) fn detect_content_type(msg: &wa::Message) -> String {
     let msg = unwrap_message(msg);
-    let msg = match &msg.device_sent_message {
-        Some(dsm) => match &dsm.message {
-            Some(inner) => inner.as_ref(),
-            None => msg,
-        },
-        None => msg,
-    };
+    let msg = msg
+        .device_sent_message
+        .as_ref()
+        .and_then(|dsm| dsm.message.as_deref())
+        .unwrap_or(msg);
     let kind = if msg.conversation.is_some() || msg.extended_text_message.is_some() {
         "text"
     } else if msg.image_message.is_some() {
@@ -741,12 +742,12 @@ pub(crate) fn detect_content_type(msg: &wa::Message) -> String {
     kind.into()
 }
 
-async fn handle_protocol_message(
+fn handle_protocol_message(
     client: &Client,
     meta: &MessageMeta,
     protocol: &wa::message::ProtocolMessage,
     real_chat: &str,
-) -> Result<()> {
+) {
     use rz_proto::whatsapp::message::protocol_message::Type as PType;
     let ptype = protocol.r#type.unwrap_or(-1);
     // revogação: "apagar para todos"
@@ -830,7 +831,6 @@ async fn handle_protocol_message(
             crate::appstate::initial_sync(&client4).await;
         });
     }
-    Ok(())
 }
 
 /// Identidade sob a qual as sessões de criptografia do remetente são
@@ -944,7 +944,7 @@ async fn decrypt_dm(client: &Client, enc: &Node, sender: &Jid, is_prekey: bool) 
             });
             let _ = store.delete_session(&address);
             let _ = store.delete_identity(&address);
-            record = Default::default();
+            record = rz_signal::SessionRecord::default();
             outcome = rz_signal::SessionState::decrypt_pre_key(
                 &mut record,
                 &ciphertext,
@@ -955,12 +955,16 @@ async fn decrypt_dm(client: &Client, enc: &Node, sender: &Jid, is_prekey: bool) 
             );
         }
         if let Err(e) = &outcome {
-            let hexl = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            let hexl = |b: &[u8]| {
+                b.iter().fold(String::new(), |mut acc, x| {
+                    let _ = write!(acc, "{x:02x}");
+                    acc
+                })
+            };
             let stored = record
                 .current
                 .as_ref()
-                .map(|c| hexl(&c.remote_identity))
-                .unwrap_or_else(|| "sem sessão".into());
+                .map_or_else(|| "sem sessão".into(), |c| hexl(&c.remote_identity));
             tracing::warn!(
                 "decrypt_pre_key falhou em {address}: {e} | identidade wire={} stored={}",
                 hexl(&wrapper.identity),
@@ -1089,13 +1093,11 @@ pub async fn get_user_devices(client: &Client, jids: &[Jid]) -> Result<Vec<Jid>>
                 let _ = client.store().save_lid_mapping(&base_jid.user, lid_user);
             }
         }
-        let devices_node = match user.get_child("devices") {
-            Some(d) => d,
-            None => continue,
+        let Some(devices_node) = user.get_child("devices") else {
+            continue;
         };
-        let device_list = match devices_node.get_child("device-list") {
-            Some(d) => d,
-            None => continue,
+        let Some(device_list) = devices_node.get_child("device-list") else {
+            continue;
         };
         for device in device_list.child_nodes() {
             if device.tag != "device" {
@@ -1149,7 +1151,7 @@ async fn process_bundle(client: &Client, jid: &Jid, bundle: &PreKeyBundle) -> Re
     Ok(())
 }
 
-/// Criptografa `plaintext` para um dispositivo. Retorna (nó enc, era_pkmsg).
+/// Criptografa `plaintext` para um dispositivo. Retorna (nó enc, `era_pkmsg`).
 async fn encrypt_for_device(
     client: &Client,
     plaintext: &[u8],
@@ -1293,7 +1295,7 @@ async fn issue_privacy_token_inner(
                             "tctoken de {user} na resposta da emissão ({} bytes)",
                             bytes.len()
                         );
-                        let _ = client.store().kv_set(&format!("tctoken:{user}"), &bytes);
+                        let _ = client.store().kv_set(&format!("tctoken:{user}"), bytes);
                         let _ = client
                             .store()
                             .kv_set(&format!("tctoken_ts:{user}"), ts.to_string().as_bytes());
@@ -1313,7 +1315,7 @@ async fn issue_privacy_token_inner(
     Ok(())
 }
 
-/// cstoken anti-spam (whatsmeow generateCsToken): HMAC-SHA256(nct_salt,
+/// cstoken anti-spam (whatsmeow generateCsToken): `HMAC-SHA256`(`nct_salt`,
 /// lid do destinatário). O servidor exige essa prova em DMs — sem ela a
 /// mensagem é aceita no ack mas descartada sem nunca chegar aos devices.
 fn cs_token_for(client: &Client, to: &Jid) -> Option<Vec<u8>> {
@@ -1337,7 +1339,7 @@ fn cs_token_for(client: &Client, to: &Jid) -> Option<Vec<u8>> {
 /// inclui em toda mensagem que carrega pkmsg: é como o destinatário
 /// verifica que a identidade nova realmente pertence à nossa conta.
 fn device_identity_node(client: &Client) -> Option<Node> {
-    let bytes = client.device().account.clone().unwrap_or_default();
+    let bytes = client.device().account.unwrap_or_default();
     if bytes.is_empty() {
         None
     } else {
@@ -1345,7 +1347,7 @@ fn device_identity_node(client: &Client) -> Option<Node> {
     }
 }
 
-/// Envia uma mensagem de texto (ou qualquer wa::Message) para um chat 1:1.
+/// Envia uma mensagem de texto (ou qualquer `wa::Message`) para um chat 1:1.
 pub async fn send_message(client: &Client, to: &Jid, message: &wa::Message) -> Result<String> {
     send_message_attrs(client, to, message, &[]).await
 }
@@ -1514,7 +1516,26 @@ async fn send_message_attrs(
         || message.edited_message.is_some();
     let now = chrono_now();
     let chat_key = canonical_chat_jid(client, to);
-    if !is_annotation {
+    if is_annotation {
+        // mesmo sem bolha, o raw é necessário para reenvio pós-retry —
+        // guarda silenciosamente com tipo invisível à UI
+        let raw = rz_store::StoredMessage {
+            chat_jid: chat_key.clone(),
+            msg_id: id.clone(),
+            sender: own_jid_str.clone(),
+            ts: now,
+            from_me: true,
+            kind: "hidden".into(),
+            body: None,
+            raw: Some(message.encode_to_vec()),
+            media_path: None,
+            status: "pending".into(),
+            quoted_id: None,
+            quoted_body: None,
+            reactions: None,
+        };
+        let _ = client.store().insert_message(&raw);
+    } else {
         let (quoted_id, quoted_body) = extract_quote(message);
         let optimistic = rz_store::StoredMessage {
             chat_jid: chat_key.clone(),
@@ -1543,25 +1564,6 @@ async fn send_message_attrs(
             raw: message.clone(),
             content_type: detect_content_type(message),
         })));
-    } else {
-        // mesmo sem bolha, o raw é necessário para reenvio pós-retry —
-        // guarda silenciosamente com tipo invisível à UI
-        let raw = rz_store::StoredMessage {
-            chat_jid: chat_key.clone(),
-            msg_id: id.clone(),
-            sender: own_jid_str.clone(),
-            ts: now,
-            from_me: true,
-            kind: "hidden".into(),
-            body: None,
-            raw: Some(message.encode_to_vec()),
-            media_path: None,
-            status: "pending".into(),
-            quoted_id: None,
-            quoted_body: None,
-            reactions: None,
-        };
-        let _ = client.store().insert_message(&raw);
     }
 
     // o servidor confirma com <ack id=…> — registra waiter antes de enviar
@@ -1570,14 +1572,14 @@ async fn send_message_attrs(
         .shared()
         .waiters
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id.clone(), tx);
     if let Err(e) = client.send_node(&node).await {
         client
             .shared()
             .waiters
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         let _ = client.store().message_set_status(&id, "failed");
         return Err(e);
@@ -1592,7 +1594,7 @@ async fn send_message_attrs(
             let ts = ack
                 .attr_string("t")
                 .and_then(|t| t.parse::<i64>().ok())
-                .unwrap_or_else(|| chrono_now());
+                .unwrap_or_else(chrono_now);
             let _ = client.store().message_set_status(&id, "server_ack");
             // fluxo whatsmeow: após DM enviada, registra a interação no
             // servidor emitindo o trusted-contact token (uma vez/semana)
@@ -1775,10 +1777,7 @@ async fn send_group_message_inner(
     let group_id = to.to_string();
 
     // nossa identidade de remetente no grupo é o LID
-    let sender_lid = match own_lid {
-        Some(l) => l.clone(),
-        None => own_jid.clone(),
-    };
+    let sender_lid = own_lid.map_or_else(|| own_jid.clone(), Jid::clone);
     // o nome da sender key carrega o device real — whatsmeow usa
     // getOwnLID().SignalAddress() com device, e os receptores derivam o
     // nome do from da mensagem (que o servidor carimba com nosso device)
@@ -1816,7 +1815,7 @@ async fn send_group_message_inner(
     let skdm_plaintext = skdm.encode_to_vec();
 
     // devices de todos os participantes
-    let participant_jids: Vec<Jid> = participants.iter().map(|p| p.to_non_ad()).collect();
+    let participant_jids: Vec<Jid> = participants.iter().map(rz_binary::Jid::to_non_ad).collect();
     let mut devices = get_user_devices(client, &participant_jids).await?;
     devices.sort();
     devices.dedup();
@@ -1892,33 +1891,30 @@ async fn send_group_message_inner(
         .shared()
         .waiters
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id.clone(), tx);
     if let Err(e) = client.send_node(&node).await {
         client
             .shared()
             .waiters
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         let _ = client.store().message_set_status(&id, "failed");
         return Err(e);
     }
-    match tokio::time::timeout(std::time::Duration::from_secs(12), rx).await {
-        Ok(Ok(ack)) => {
-            if let Some(err) = ack.attr_string("error") {
-                let _ = client.store().message_set_status(&id, "failed");
-                return Err(ClientError::Internal(format!("servidor rejeitou: {err}")));
-            }
-            let _ = client.store().message_set_status(&id, "server_ack");
-            Ok(id)
-        }
-        _ => {
+    if let Ok(Ok(ack)) = tokio::time::timeout(std::time::Duration::from_secs(12), rx).await {
+        if let Some(err) = ack.attr_string("error") {
             let _ = client.store().message_set_status(&id, "failed");
-            Err(ClientError::Internal(
-                "timeout aguardando ack de grupo".into(),
-            ))
+            return Err(ClientError::Internal(format!("servidor rejeitou: {err}")));
         }
+        let _ = client.store().message_set_status(&id, "server_ack");
+        Ok(id)
+    } else {
+        let _ = client.store().message_set_status(&id, "failed");
+        Err(ClientError::Internal(
+            "timeout aguardando ack de grupo".into(),
+        ))
     }
 }
 
@@ -1926,15 +1922,6 @@ async fn send_group_message_inner(
 /// grupo com `<query request="interactive"/>` — como o whatsmeow. Também
 /// aproveita os pares PN/LID que o servidor devolve em cada participante.
 pub async fn get_group_participants(client: &Client, group: &Jid) -> Result<Vec<Jid>> {
-    let resp = client
-        .send_iq(
-            "w:g2",
-            "get",
-            group,
-            vec![Node::new("query").attr("request", "interactive")],
-        )
-        .await?;
-    let mut out = Vec::new();
     fn scan(node: &Node, out: &mut Vec<Jid>, client: &Client) {
         for child in node.child_nodes() {
             if child.tag == "participant" {
@@ -1952,6 +1939,16 @@ pub async fn get_group_participants(client: &Client, group: &Jid) -> Result<Vec<
             }
         }
     }
+    let resp = client
+        .send_iq(
+            "w:g2",
+            "get",
+            group,
+            vec![Node::new("query").attr("request", "interactive")],
+        )
+        .await?;
+
+    let mut out = Vec::new();
     scan(&resp, &mut out, client);
     Ok(out)
 }
@@ -1969,7 +1966,6 @@ fn participant_list_hash_v2(devices: &[Jid]) -> String {
         })
         .collect();
     strs.sort();
-    use sha2::Digest as _;
     let digest = sha2::Sha256::digest(strs.concat().as_bytes());
     format!(
         "2:{}",
@@ -1980,11 +1976,10 @@ fn participant_list_hash_v2(devices: &[Jid]) -> String {
 fn chrono_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Gera ID de mensagem no formato do WhatsApp Web: hex uppercase aleatório.
+/// Gera ID de mensagem no formato do `WhatsApp` Web: hex uppercase aleatório.
 pub fn generate_message_id(client: &Client) -> String {
     // formato web (whatsmeow GenerateMessageID): "3EB0" + 9 bytes do sha256
     // de (timestamp-be + user@c.us + 16 random) em hex maiúsculo — o
@@ -1993,7 +1988,7 @@ pub fn generate_message_id(client: &Client) -> String {
     let now = chrono_now();
     let mut data = Vec::with_capacity(8 + 32 + 16);
     data.extend_from_slice(&now.to_be_bytes());
-    if let Some(jid) = client.device().jid.clone() {
+    if let Some(jid) = client.device().jid {
         let user = jid.split('@').next().unwrap_or(&jid);
         data.extend_from_slice(user.as_bytes());
         data.extend_from_slice(b"@c.us");
@@ -2002,15 +1997,12 @@ pub fn generate_message_id(client: &Client) -> String {
     #[allow(clippy::expect_used)]
     getrandom::fill(&mut rand).expect("rng");
     data.extend_from_slice(&rand);
-    use sha2::Digest;
     let hash = sha2::Sha256::digest(&data);
-    format!(
-        "3EB0{}",
-        hash[..9]
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<String>()
-    )
+    let hex = hash[..9].iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02X}");
+        acc
+    });
+    format!("3EB0{hex}")
 }
 
 /// Envia um texto simples — atalho de conveniência.
@@ -2022,9 +2014,11 @@ pub async fn send_text(client: &Client, to: &Jid, text: &str) -> Result<String> 
     send_message(client, to, &message).await
 }
 
-/// Envia texto como resposta a outra mensagem. O contexto leva o stanza
-/// id, o participante original e o conteúdo citado embutido — sem o
-/// quoted_message embutido os telefones renderizam a resposta sem prévia.
+/// Envia texto como resposta a outra mensagem.
+///
+/// O contexto leva o stanza id, o participante original e o conteúdo
+/// citado embutido — sem o `quoted_message` embutido os telefones
+/// renderizam a resposta sem prévia.
 pub async fn send_text_reply(
     client: &Client,
     to: &Jid,
@@ -2087,7 +2081,7 @@ pub(crate) async fn send_node_ack(client: &Client, node: &Node) {
 }
 
 /// Pede ao NOSSO telefone primário que reenvie uma mensagem que não
-/// conseguimos descriptografar — whatsmeow BuildUnavailableMessageRequest.
+/// conseguimos descriptografar — whatsmeow `BuildUnavailableMessageRequest`.
 /// É a cura de última instância: o primário tem o histórico completo e
 /// responde com o conteúdo em peer message cifrada para nós.
 pub(crate) async fn send_unavailable_request(client: &Client, meta: &MessageMeta) -> Result<()> {
@@ -2365,17 +2359,17 @@ async fn resend_to_device(
 async fn process_retry_keys(client: &Client, sender: &Jid, keys: &Node) -> Result<()> {
     let identity = keys
         .get_child("identity")
-        .and_then(|n| n.content_bytes().map(|b| b.to_vec()))
+        .and_then(|n| n.content_bytes().map(<[u8]>::to_vec))
         .ok_or_else(|| ClientError::Internal("retry keys sem identity".into()))?;
     let signed_value = keys
         .get_child("skey")
         .and_then(|n| n.get_child("value"))
-        .and_then(|n| n.content_bytes().map(|b| b.to_vec()))
+        .and_then(|n| n.content_bytes().map(<[u8]>::to_vec))
         .ok_or_else(|| ClientError::Internal("retry keys sem skey".into()))?;
     let signed_id = keys
         .get_child("skey")
         .and_then(|n| n.get_child("id"))
-        .and_then(|n| n.content_bytes().map(|b| b.to_vec()))
+        .and_then(|n| n.content_bytes().map(<[u8]>::to_vec))
         .map(|b| {
             let mut buf = [0u8; 4];
             buf[4 - b.len()..].copy_from_slice(&b);
@@ -2385,21 +2379,20 @@ async fn process_retry_keys(client: &Client, sender: &Jid, keys: &Node) -> Resul
     let signature = keys
         .get_child("skey")
         .and_then(|n| n.get_child("signature"))
-        .and_then(|n| n.content_bytes().map(|b| b.to_vec()));
-    let (one_time, one_time_id) = match keys.get_child("key") {
-        Some(k) => (
+        .and_then(|n| n.content_bytes().map(<[u8]>::to_vec));
+    let (one_time, one_time_id) = keys.get_child("key").map_or((None, None), |k| {
+        (
             k.get_child("value")
-                .and_then(|v| v.content_bytes().map(|b| b.to_vec())),
+                .and_then(|v| v.content_bytes().map(<[u8]>::to_vec)),
             k.get_child("id")
-                .and_then(|v| v.content_bytes().map(|b| b.to_vec()))
+                .and_then(|v| v.content_bytes().map(<[u8]>::to_vec))
                 .map(|b| {
                     let mut buf = [0u8; 4];
                     buf[4 - b.len()..].copy_from_slice(&b);
                     u32::from_be_bytes(buf)
                 }),
-        ),
-        None => (None, None),
-    };
+        )
+    });
     let signed_sig: [u8; 64] = signature
         .and_then(|s| s.try_into().ok())
         .unwrap_or([0u8; 64]);
@@ -2520,13 +2513,11 @@ macro_rules! media_from {
 pub(crate) fn extract_media_info(msg: &wa::Message) -> Option<MediaInfo> {
     use crate::media::MediaType as MT;
     let msg = unwrap_message(msg);
-    let msg = match &msg.device_sent_message {
-        Some(dsm) => match &dsm.message {
-            Some(inner) => inner.as_ref(),
-            None => msg,
-        },
-        None => msg,
-    };
+    let msg = msg
+        .device_sent_message
+        .as_ref()
+        .and_then(|dsm| dsm.message.as_deref())
+        .unwrap_or(msg);
     media_from!(msg, image_message, MT::Image)
         .or_else(|| media_from!(msg, video_message, MT::Video))
         .or_else(|| media_from!(msg, audio_message, MT::Audio))
@@ -2567,9 +2558,8 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
             Err(e) => last_err = Some(e),
         }
     }
-    let data = match data {
-        Some(d) => d,
-        None => return Err(last_err.unwrap_or(ClientError::Internal("download falhou".into()))),
+    let Some(data) = data else {
+        return Err(last_err.unwrap_or(ClientError::Internal("download falhou".into())));
     };
     let ext = safe_media_extension(&info.mimetype);
     let safe_id = sanitize_filename_stem(msg_id);
@@ -2590,8 +2580,7 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
                 .arg(&path2)
                 .arg(&png2)
                 .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+                .is_ok_and(|o| o.status.success())
         })
         .await
         .unwrap_or(false);
@@ -2604,8 +2593,8 @@ async fn download_message_media(client: &Client, info: &MediaInfo, msg_id: &str)
 }
 
 /// Busca o assunto do grupo uma única vez por conversa.
-async fn maybe_fetch_group_subject(client: &Client, group: &Jid) {
-    let key = format!("groupmeta:{}", group);
+fn maybe_fetch_group_subject(client: &Client, group: &Jid) {
+    let key = format!("groupmeta:{group}");
     if client.store().kv_get(&key).ok().flatten().is_some() {
         return;
     }
@@ -2627,8 +2616,7 @@ pub async fn refresh_group_meta(client: &Client, group: &Jid) {
     if let Ok(subject) = fetch_group_subject(client, group).await {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs() as i64);
         let _ = client
             .store()
             .upsert_chat(&group.to_string(), Some(&subject), now);
@@ -2668,8 +2656,7 @@ pub async fn set_group_subject(client: &Client, group: &Jid, subject: &str) -> R
         .await?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     let _ = client
         .store()
         .upsert_chat(&group.to_non_ad().to_string(), Some(trimmed), now);
@@ -2686,8 +2673,8 @@ pub async fn post_text_status(client: &Client, text: &str) -> Result<String> {
     let msg = wa::Message {
         extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
             text: Some(trimmed.into()),
-            background_argb: Some(0xFF4C3F7A),
-            text_argb: Some(0xFFF8F8F2),
+            background_argb: Some(0xFF4C_3F7A),
+            text_argb: Some(0xFFF8_F8F2),
             ..Default::default()
         })),
         ..Default::default()
@@ -2702,8 +2689,7 @@ pub async fn post_text_status(client: &Client, text: &str) -> Result<String> {
                 "LOCALST{}",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
+                    .map_or(0, |d| d.as_millis())
             )
         }
     };
@@ -2713,8 +2699,7 @@ pub async fn post_text_status(client: &Client, text: &str) -> Result<String> {
         .unwrap_or_else(|| "me@s.whatsapp.net".into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     let _ = client.store().insert_message(&rz_store::StoredMessage {
         msg_id: id.clone(),
         chat_jid: "status@broadcast".into(),
@@ -2750,8 +2735,7 @@ pub async fn post_image_status(
                 "LOCALST{}",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
+                    .map_or(0, |d| d.as_millis())
             )
         }
     };
@@ -2761,8 +2745,7 @@ pub async fn post_image_status(
         .unwrap_or_else(|| "me@s.whatsapp.net".into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     let _ = client.store().insert_message(&rz_store::StoredMessage {
         msg_id: id.clone(),
         chat_jid: "status@broadcast".into(),
@@ -2770,7 +2753,7 @@ pub async fn post_image_status(
         ts: now,
         from_me: true,
         kind: "image".into(),
-        body: caption.map(|s| s.to_string()),
+        body: caption.map(std::string::ToString::to_string),
         status: "sent".into(),
         media_path: Some(local_path.to_string()),
         quoted_id: None,
@@ -2796,7 +2779,7 @@ pub async fn send_image(
         image_message: Some(Box::new(wa::message::ImageMessage {
             url: Some(up.url),
             mimetype: Some(mimetype.into()),
-            caption: caption.map(|c| c.into()),
+            caption: caption.map(std::convert::Into::into),
             file_sha256: Some(up.file_sha256),
             file_length: Some(up.file_length),
             media_key: Some(up.media_key),
@@ -2828,13 +2811,12 @@ pub async fn send_video(
     let up = crate::media::upload_media(client, data, crate::media::MediaType::Video).await?;
     let key_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     let message = wa::Message {
         video_message: Some(Box::new(wa::message::VideoMessage {
             url: Some(up.url),
             mimetype: Some(mimetype.into()),
-            caption: caption.map(|c| c.into()),
+            caption: caption.map(std::convert::Into::into),
             file_sha256: Some(up.file_sha256),
             file_length: Some(up.file_length),
             media_key: Some(up.media_key),
@@ -2859,7 +2841,7 @@ pub async fn send_video(
     Ok(id)
 }
 
-/// Envia um GIF animado (no protocolo WhatsApp é um VideoMessage MP4 com `gif_playback = true`).
+/// Envia um GIF animado (no protocolo `WhatsApp` é um `VideoMessage` MP4 com `gif_playback = true`).
 pub async fn send_gif(
     client: &Client,
     to: &Jid,
@@ -2875,13 +2857,12 @@ pub async fn send_gif(
     let up = crate::media::upload_media(client, mp4_data, crate::media::MediaType::Video).await?;
     let key_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     let message = wa::Message {
         video_message: Some(Box::new(wa::message::VideoMessage {
             url: Some(up.url),
             mimetype: Some("video/mp4".into()),
-            caption: caption.map(|c| c.into()),
+            caption: caption.map(std::convert::Into::into),
             file_sha256: Some(up.file_sha256),
             file_length: Some(up.file_length),
             media_key: Some(up.media_key),
@@ -2911,8 +2892,7 @@ pub async fn send_sticker(client: &Client, to: &Jid, webp_data: &[u8]) -> Result
     let up = crate::media::upload_media(client, webp_data, crate::media::MediaType::Image).await?;
     let key_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs() as i64);
     let message = wa::Message {
         sticker_message: Some(Box::new(wa::message::StickerMessage {
             url: Some(up.url),
@@ -2937,8 +2917,7 @@ pub async fn send_sticker(client: &Client, to: &Jid, webp_data: &[u8]) -> Result
 fn probe_video(data: &[u8], media_dir: &std::path::Path) -> (u32, u32, u32, Option<Vec<u8>>) {
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let tmp_dir = media_dir.join(".tmp");
     if ensure_private_media_dir(&tmp_dir).is_err() {
         return (0, 0, 0, None);
@@ -2973,8 +2952,14 @@ fn probe_video(data: &[u8], media_dir: &std::path::Path) -> (u32, u32, u32, Opti
                 .and_then(|s| s.as_array())
                 .and_then(|a| a.first())
             {
-                width = st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                height = st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                width = st
+                    .get("width")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32;
+                height = st
+                    .get("height")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32;
             }
             if let Some(fmt) = json.get("format") {
                 seconds = fmt
@@ -2993,8 +2978,7 @@ fn probe_video(data: &[u8], media_dir: &std::path::Path) -> (u32, u32, u32, Opti
         .args(["-frames:v", "1", "-vf", "scale=320:-2"])
         .arg(&thumb_path)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     let thumbnail = if thumb_ok {
         std::fs::read(&thumb_path).ok()
     } else {
@@ -3016,7 +3000,10 @@ pub(crate) fn sanitize_filename_stem(raw: &str) -> String {
     if cleaned.is_empty() {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(raw.as_bytes());
-        digest[..12].iter().map(|b| format!("{b:02x}")).collect()
+        digest[..12].iter().fold(String::new(), |mut acc, b| {
+            let _ = write!(acc, "{b:02x}");
+            acc
+        })
     } else {
         cleaned
     }
@@ -3090,7 +3077,7 @@ pub async fn send_document(
         document_message: Some(Box::new(wa::message::DocumentMessage {
             url: Some(up.url),
             mimetype: Some(mimetype.into()),
-            caption: caption.map(|c| c.into()),
+            caption: caption.map(std::convert::Into::into),
             file_sha256: Some(up.file_sha256),
             file_length: Some(up.file_length),
             media_key: Some(up.media_key),
@@ -3155,8 +3142,7 @@ pub async fn send_reaction(
             sender_timestamp_ms: Some(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0),
+                    .map_or(0, |d| d.as_millis() as i64),
             ),
             ..Default::default()
         }),
@@ -3165,7 +3151,7 @@ pub async fn send_reaction(
     let id = send_message(client, to, &message).await?;
     // a cópia DSM não volta para o device que enviou — sem isso nossa
     // própria reação nunca apareceria na UI. emoji vazio = remover
-    let own = client.device().jid.clone().unwrap_or_default();
+    let own = client.device().jid.unwrap_or_default();
     let _ = client
         .store()
         .message_set_reaction(target_msg_id, &own, emoji);
@@ -3190,8 +3176,7 @@ pub async fn send_read_receipt(
     }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let mut node = Node::new("receipt")
         .attr("id", ids[0].clone())
         .attr("type", "read")
@@ -3233,6 +3218,7 @@ pub async fn send_presence(client: &Client, available: bool) -> Result<()> {
 }
 
 /// Envia indicador de digitação (chatstate).
+///
 /// Assina presença de um contato — sem isso o servidor não nos manda
 /// quando ele fica online nem os chatstates de digitação. whatsmeow
 /// envia um tctoken anti-spam quando tem; contatos com conversa ativa
@@ -3261,7 +3247,7 @@ pub async fn send_typing_state(client: &Client, chat: &Jid, state: &str) -> Resu
     client.send_node(&node).await
 }
 
-/// Resultado da verificação de existência de um número no WhatsApp via `usync`.
+/// Resultado da verificação de existência de um número no `WhatsApp` via `usync`.
 #[derive(Clone, Debug)]
 pub struct CheckedNumber {
     pub query: String,
@@ -3269,13 +3255,13 @@ pub struct CheckedNumber {
     pub jid: Option<String>,
 }
 
-/// Verifica se números existem no WhatsApp via IQ `usync` (`<contact/>`),
+/// Verifica se números existem no `WhatsApp` via IQ `usync` (`<contact/>`),
 /// tratando a ambiguidade do 9º dígito em números móveis brasileiros.
 pub async fn check_numbers(client: &Client, numbers: &[String]) -> Result<Vec<CheckedNumber>> {
     let mut users: Vec<Node> = Vec::new();
     let mut normalized_queries: Vec<(String, Vec<String>)> = Vec::new();
     for raw in numbers {
-        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
         if digits.is_empty() {
             normalized_queries.push((raw.clone(), Vec::new()));
             continue;
@@ -3327,7 +3313,7 @@ pub async fn check_numbers(client: &Client, numbers: &[String]) -> Result<Vec<Ch
             let is_in = contact.attr_string("type").as_deref() == Some("in");
             let phone = contact
                 .content_bytes()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
             if is_in && !jid_str.is_empty() {
                 found.insert(phone, jid_str.clone());
@@ -3447,10 +3433,11 @@ pub async fn group_set_description(client: &Client, group: &Jid, description: &s
     Ok(())
 }
 
-/// Envia mensagem de protocolo para nossos próprios aparelhos
-/// (category="peer") — usada para pedir chaves de appstate ao telefone.
+/// Envia mensagem de protocolo para nossos próprios aparelhos.
+///
+/// (`category="peer"`) — usada para pedir chaves de appstate ao telefone.
 /// Segue o formato do whatsmeow: meta appdata + fanout cifrado.
-/// Cria um grupo — whatsmeow CreateGroup. Retorna o JID do grupo criado.
+/// Cria um grupo — whatsmeow `CreateGroup`. Retorna o JID do grupo criado.
 pub async fn create_group(client: &Client, subject: &str, participants: &[Jid]) -> Result<String> {
     let server = Jid::new("", "g.us");
     let mut children = vec![Node::new("member_add_mode").bytes(b"all_member".to_vec())];
@@ -3497,9 +3484,9 @@ pub async fn send_peer_message(
     send_peer_message_attrs(client, message, high_priority, false).await
 }
 
-/// Variante com controle do push_priority: `high_force` acorda o telefone
+/// Variante com controle do `push_priority`: `high_force` acorda o telefone
 /// mesmo em doze profundo (android mata o processo de push normal) e leva
-/// privacy_sensitive — whatsmeow usa exatamente isso para history sync
+/// `privacy_sensitive` — whatsmeow usa exatamente isso para history sync
 /// sob demanda, send.go:~1067.
 pub async fn send_peer_message_attrs(
     client: &Client,
@@ -3616,8 +3603,7 @@ pub async fn send_edit(
             timestamp_ms: Some(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0),
+                    .map_or(0, |d| d.as_millis() as i64),
             ),
             ..Default::default()
         })),
@@ -3647,14 +3633,14 @@ pub(crate) fn extract_vcard_phone(vcard: &str) -> Option<String> {
         let upper = trimmed.to_ascii_uppercase();
         if let Some(pos) = upper.find("WAID=") {
             let rest = &trimmed[pos + 5..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             if digits.len() >= 6 {
                 return Some(digits);
             }
         }
         if upper.starts_with("TEL") {
             if let Some((_, val)) = trimmed.split_once(':') {
-                let digits: String = val.chars().filter(|c| c.is_ascii_digit()).collect();
+                let digits: String = val.chars().filter(char::is_ascii_digit).collect();
                 if digits.len() >= 6 {
                     return Some(digits);
                 }
@@ -3672,7 +3658,7 @@ pub async fn send_contact(
     phone: &str,
 ) -> Result<String> {
     let name = display_name.trim();
-    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
     let vcard = if digits.is_empty() {
         format!("BEGIN:VCARD\nVERSION:3.0\nN:;{name};;;\nFN:{name}\nEND:VCARD")
     } else {

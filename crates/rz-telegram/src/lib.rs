@@ -5,6 +5,7 @@
 //! próprio `Store` SQLite e diretório de mídia explícito — duas contas
 //! nunca dividem auth keys, sessões ou arquivos.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 pub(crate) mod auth;
 pub mod connection;
 pub mod dcs;

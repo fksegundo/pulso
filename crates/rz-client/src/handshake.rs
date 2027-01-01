@@ -11,7 +11,7 @@ pub const WA_CERT_ISSUER_SERIAL: i64 = 0;
 
 /// Versão do cliente web que nos apresentamos como. Atualizar junto com o
 /// schema protobuf quando o servidor passar a exigir versão mais nova.
-pub const WA_VERSION: (u32, u32, u32) = (2, 3000, 1060380832);
+pub const WA_VERSION: (u32, u32, u32) = (2, 3000, 1_060_380_832);
 
 fn version_hash() -> [u8; 16] {
     let text = format!("{}.{}.{}", WA_VERSION.0, WA_VERSION.1, WA_VERSION.2);
@@ -22,9 +22,81 @@ fn version_hash() -> [u8; 16] {
 }
 
 /// md5 simples — usado apenas para o build hash da versão, não é segurança.
+#[allow(clippy::many_single_char_names)] // a,b,c,d,f,g seguem a notação do RFC 1321
 fn md5_compute(data: &[u8]) -> [u8; 16] {
     // implementação mínima local evita mais uma dependência
-    let mut state: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
     let bitlen = (data.len() as u64).wrapping_mul(8);
     let mut msg = data.to_vec();
     msg.push(0x80);
@@ -32,24 +104,7 @@ fn md5_compute(data: &[u8]) -> [u8; 16] {
         msg.push(0);
     }
     msg.extend_from_slice(&bitlen.to_le_bytes());
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
-        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
-        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
-        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
-        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-        0xeb86d391,
-    ];
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             // chunks_exact(64) garante os 4 bytes — indexação direta sem unwrap
@@ -60,7 +115,7 @@ fn md5_compute(data: &[u8]) -> [u8; 16] {
                 chunk[i * 4 + 3],
             ]);
         }
-        let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
+        let [mut a, mut b, mut c, mut d] = state;
         for i in 0..64 {
             let (f, g) = match i {
                 0..=15 => ((b & c) | (!b & d), i),
@@ -227,7 +282,7 @@ impl Handshake {
         Self { noise, ephemeral }
     }
 
-    /// Primeiro frame: ClientHello com a chave efêmera.
+    /// Primeiro frame: `ClientHello` com a chave efêmera.
     pub fn client_hello(&self) -> Vec<u8> {
         wa::HandshakeMessage {
             client_hello: Some(wa::handshake_message::ClientHello {
@@ -239,7 +294,7 @@ impl Handshake {
         .encode_to_vec()
     }
 
-    /// Processa o ServerHello e produz o ClientFinish + cifras de transporte.
+    /// Processa o `ServerHello` e produz o `ClientFinish` + cifras de transporte.
     pub fn process_server_hello(
         mut self,
         response: &[u8],
@@ -358,8 +413,7 @@ pub fn verify_server_cert(cert_bytes: &[u8], server_static: &[u8; 32]) -> Result
     }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     for (details, name) in [(&int_details, "intermediário"), (&leaf_details, "folha")] {
         if let Some(nb) = details.not_before {
             if now < nb {
@@ -404,7 +458,11 @@ mod tests {
     }
 
     fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
+        use std::fmt::Write as _;
+        b.iter().fold(String::new(), |mut acc, x| {
+            let _ = write!(acc, "{x:02x}");
+            acc
+        })
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! (como nos demais crates sans-io do workspace), com pontos injetáveis nos
 //! testes determinísticos.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 pub mod dh;
 mod error;
 pub mod handshake;

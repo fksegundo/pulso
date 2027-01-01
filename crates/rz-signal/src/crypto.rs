@@ -1,4 +1,4 @@
-//! Primitivas de derivação e cifragem do Signal Protocol (HKDF/HMAC/AES-CBC).
+//! Primitivas de derivação e cifragem do Signal Protocol (`HKDF`/HMAC/AES-CBC).
 
 use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use aes::Aes256;
@@ -22,7 +22,7 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-/// HKDF-SHA256 RFC 5869.
+/// `HKDF`-SHA256 RFC 5869.
 pub fn hkdf_sha256(salt: &[u8], input: &[u8], info: &[u8], output: &mut [u8]) -> Result<()> {
     Hkdf::<Sha256>::new(Some(salt), input)
         .expand(info, output)

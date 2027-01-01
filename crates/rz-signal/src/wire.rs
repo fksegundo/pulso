@@ -1,4 +1,4 @@
-//! Formatos de fio das mensagens do Signal Protocol usadas pelo WhatsApp.
+//! Formatos de fio das mensagens do Signal Protocol usadas pelo `WhatsApp`.
 //!
 //! Codificação protobuf manual: os campos são fixos e poucos, então a
 //! serialização própria evita ambiguidades de ordem/presença. O byte inicial
@@ -100,6 +100,7 @@ impl<'a> Fields<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Value<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
@@ -113,7 +114,7 @@ pub(crate) fn as_u32(v: Value<'_>) -> Result<u32> {
     }
 }
 
-pub(crate) fn as_bytes<'a>(v: Value<'a>) -> Result<&'a [u8]> {
+pub(crate) fn as_bytes(v: Value<'_>) -> Result<&[u8]> {
     match v {
         Value::Bytes(b) => Ok(b),
         _ => Err(SignalError::Encoding("esperado bytes")),
@@ -280,7 +281,7 @@ impl SenderKeyDistribution {
                         as_bytes(v)?
                             .try_into()
                             .map_err(|_| SignalError::Encoding("chain key"))?,
-                    )
+                    );
                 }
                 4 => signing = Some(decode_public(as_bytes(v)?)?),
                 _ => {}
@@ -349,6 +350,9 @@ impl SenderKeyMessage {
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

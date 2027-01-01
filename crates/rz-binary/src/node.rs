@@ -5,7 +5,7 @@ use crate::jid::Jid;
 /// Quando uma string com cara de JID é decodificada do fio, ela permanece
 /// string — a tipagem só existe para forçar a forma AD-JID na codificação
 /// quando necessário.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeValue {
     String(String),
     Jid(Jid),
@@ -90,7 +90,7 @@ impl std::fmt::Display for NodeValue {
 ///
 /// Strings em conteúdo são tratadas como bytes pelo protocolo; quem monta o
 /// nó decide a codificação UTF-8.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeContent {
     Bytes(Vec<u8>),
     Nodes(Vec<Node>),
@@ -126,10 +126,10 @@ impl From<String> for NodeContent {
     }
 }
 
-/// Um nó do XML binário do WhatsApp.
+/// Um nó do XML binário do `WhatsApp`.
 ///
 /// Atributos guardam ordem de inserção para uma serialização determinística.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Node {
     pub tag: String,
     pub attrs: Vec<(String, NodeValue)>,
@@ -145,11 +145,13 @@ impl Node {
         }
     }
 
+    #[must_use]
     pub fn attr(mut self, key: impl Into<String>, value: impl Into<NodeValue>) -> Self {
         self.attrs.push((key.into(), value.into()));
         self
     }
 
+    #[must_use]
     pub fn attr_opt(mut self, key: impl Into<String>, value: Option<impl Into<NodeValue>>) -> Self {
         if let Some(v) = value {
             self.attrs.push((key.into(), v.into()));
@@ -157,16 +159,19 @@ impl Node {
         self
     }
 
+    #[must_use]
     pub fn content(mut self, content: impl Into<NodeContent>) -> Self {
         self.content = Some(content.into());
         self
     }
 
-    pub fn children(mut self, nodes: Vec<Node>) -> Self {
+    #[must_use]
+    pub fn children(mut self, nodes: Vec<Self>) -> Self {
         self.content = Some(NodeContent::Nodes(nodes));
         self
     }
 
+    #[must_use]
     pub fn bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.content = Some(NodeContent::Bytes(bytes.into()));
         self
@@ -191,14 +196,14 @@ impl Node {
     }
 
     /// Filhos, ou fatia vazia quando o conteúdo não é lista.
-    pub fn child_nodes(&self) -> &[Node] {
+    pub fn child_nodes(&self) -> &[Self] {
         match &self.content {
             Some(NodeContent::Nodes(nodes)) => nodes,
             _ => &[],
         }
     }
 
-    pub fn get_child(&self, tag: &str) -> Option<&Node> {
+    pub fn get_child(&self, tag: &str) -> Option<&Self> {
         self.child_nodes().iter().find(|n| n.tag == tag)
     }
 

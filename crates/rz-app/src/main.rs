@@ -1,4 +1,4 @@
-//! Pulso — cliente WhatsApp desktop nativo em Rust + Slint.
+//! Pulso — cliente `WhatsApp` desktop nativo em Rust + Slint.
 
 mod media_io;
 mod settings;
@@ -17,7 +17,14 @@ use rz_store::Store;
 use settings::AppSettings;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-slint::include_modules!();
+// código gerado pelo slint — fora do nosso controle e reescrito a cada
+// build; lints de estilo/corretude se aplicam a código escrito à mão
+#[allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+mod slint_gen {
+    use slint::include_modules;
+    include_modules!();
+}
+use slint_gen::*;
 
 #[derive(Clone)]
 struct UiChat {
@@ -94,12 +101,13 @@ impl Accounts {
 /// Garante ícone e entrada `.desktop` em `~/.local/share` para que o Wayland/KDE
 /// exiba o ícone do Pulso na barra de tarefas (casando por `xdg_app_id = "pulso"`).
 fn ensure_desktop_integration() {
-    let data_home = std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+    let data_home = std::env::var("XDG_DATA_HOME").map_or_else(
+        |_| {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
             PathBuf::from(home).join(".local/share")
-        });
+        },
+        PathBuf::from,
+    );
     let icon_dir = data_home.join("icons/hicolor/scalable/apps");
     let app_dir = data_home.join("applications");
     let _ = std::fs::create_dir_all(&icon_dir);
@@ -109,8 +117,7 @@ fn ensure_desktop_integration() {
     let _ = std::fs::write(&icon_path, include_bytes!("../assets/pulso-icon.svg"));
 
     let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "rz-app".into());
+        .map_or_else(|_| "rz-app".into(), |p| p.to_string_lossy().into_owned());
     let desktop = format!(
         "[Desktop Entry]\n\
          Type=Application\n\
@@ -128,11 +135,13 @@ fn ensure_desktop_integration() {
 
 fn db_path() -> PathBuf {
     let dirs = std::env::var("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".local/share")
-        })
+        .map_or_else(
+            |_| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                PathBuf::from(home).join(".local/share")
+            },
+            PathBuf::from,
+        )
         .join("rustzap");
     let _ = std::fs::create_dir_all(&dirs);
     dirs.join("rustzap.db")
@@ -141,11 +150,10 @@ fn db_path() -> PathBuf {
 fn now_ts() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// `tm` local do timestamp — localtime_r é thread-safe ao contrário de
+/// `tm` local do timestamp — `localtime_r` é thread-safe ao contrário de
 /// localtime, que compartilha buffer estático entre threads
 #[allow(unsafe_code)]
 fn local_tm(ts: i64) -> libc::tm {
@@ -153,7 +161,7 @@ fn local_tm(ts: i64) -> libc::tm {
     // SAFETY: libc::tm é POD e será totalmente preenchido por localtime_r.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: ponteiros válidos e thread-safe (localtime_r).
-    unsafe { libc::localtime_r(&t, &mut tm) };
+    unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
     tm
 }
 
@@ -230,8 +238,7 @@ fn kind_label(kind: &str) -> std::borrow::Cow<'_, str> {
 fn initial_of(name: &str) -> String {
     name.chars()
         .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "#".into())
+        .map_or_else(|| "#".into(), |c| c.to_uppercase().collect())
 }
 
 /// cor determinística (0..6) para avatares sem foto
@@ -273,7 +280,7 @@ fn parse_contact_body(body: &str) -> (String, String) {
             .next()
             .unwrap_or("")
             .chars()
-            .filter(|c| c.is_ascii_digit())
+            .filter(char::is_ascii_digit)
             .collect();
         return (name, phone);
     }
@@ -287,15 +294,20 @@ static SEARCH_FILTER: std::sync::Mutex<String> = std::sync::Mutex::new(String::n
 static CHAT_FILTER: std::sync::Mutex<i32> = std::sync::Mutex::new(0);
 
 fn ui_filter() -> String {
-    SEARCH_FILTER.lock().unwrap().clone()
+    SEARCH_FILTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn ui_chat_filter() -> i32 {
-    *CHAT_FILTER.lock().unwrap()
+    *CHAT_FILTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Conversas de uma conta, já com a identidade visual embutida.
-/// `needle`/chat_filter seguem a mesma lógica da era mono-conta.
+/// `needle`/`chat_filter` seguem a mesma lógica da era mono-conta.
 fn load_chats_one(
     store: &Store,
     account: &str,
@@ -336,7 +348,7 @@ fn load_chats_one(
                 let hay_num = jid.split('@').next().unwrap_or(&jid).to_lowercase();
                 let hay_phone = resolve_phone_display(store, &jid).to_lowercase();
                 let hay_phone_digits: String =
-                    hay_phone.chars().filter(|c| c.is_ascii_digit()).collect();
+                    hay_phone.chars().filter(char::is_ascii_digit).collect();
                 if !hay_name.contains(&needle)
                     && !hay_num.contains(&needle)
                     && !hay_phone.contains(&needle)
@@ -429,7 +441,7 @@ fn qr_image(data: &str) -> Option<slint::Image> {
     Some(slint::Image::from_rgba8(pixels))
 }
 
-/// Subtítulo "via WhatsApp · Apelido" do cabeçalho da conversa.
+/// Subtítulo "via `WhatsApp` · Apelido" do cabeçalho da conversa.
 fn via_label(accounts: &Accounts, account: &str) -> String {
     accounts
         .entry(account)
@@ -463,12 +475,15 @@ fn default_wa(accounts: &Accounts) -> Option<(Client, Arc<Store>)> {
 /// tela cheia de pareamento quando o modal está aberto para ela.
 type PendingAdd = Arc<std::sync::Mutex<Option<(String, String)>>>;
 
+/// Resultado pendente de busca de GIFs aguardando o timer da UI.
+type PendingGifs = Arc<std::sync::Mutex<Option<Result<Vec<media_io::GifResult>, String>>>>;
+
 /// QR novo chegou: se o modal de nova conta está aberto para esta conta o
 /// código vai para lá; senão cai na tela cheia de pareamento (primeiro uso).
 fn route_qr_to_ui(app: &AppWindow, account: &str, payload: &str, pending: &PendingAdd) {
     let in_modal = pending
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .is_some_and(|(id, _)| id == account);
     if in_modal {
@@ -487,7 +502,9 @@ fn route_qr_to_ui(app: &AppWindow, account: &str, payload: &str, pending: &Pendi
 /// Login concluído: fecha o modal se era dessa conta e repovoa as abas.
 fn finish_add_modal(app: &AppWindow, account: &str, pending: &PendingAdd) {
     let was_pending = {
-        let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.as_ref().is_some_and(|(id, _)| id == account) {
             *slot = None;
             true
@@ -514,8 +531,7 @@ fn notify_tg(
 ) {
     let label = accounts
         .entry(account)
-        .map(|e| e.label)
-        .unwrap_or_else(|| account.to_string());
+        .map_or_else(|| account.to_string(), |e| e.label);
     let chat_name = chat_display_name(store, &msg.chat);
     let body = if show_preview {
         msg.text.clone().unwrap_or_else(|| {
@@ -541,11 +557,13 @@ fn notify_tg(
 fn spawn_account_bridges(
     hub: &Arc<AccountHub>,
     bridged: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    ev_tx: std_mpsc::Sender<UiEvent>,
+    ev_tx: &std_mpsc::Sender<UiEvent>,
 ) {
     for entry in hub.accounts() {
         {
-            let set = bridged.lock().unwrap_or_else(|e| e.into_inner());
+            let set = bridged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if set.contains(&entry.id) {
                 continue; // já tem ponte
             }
@@ -555,20 +573,26 @@ fn spawn_account_bridges(
         };
         bridged
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(entry.id.clone());
         match backend.platform() {
             rz_hub::Platform::WhatsApp => {
                 let Some(mut rx) = backend.wa_events() else {
                     continue;
                 };
-                let id = entry.id.clone();
+                let id = entry.id;
                 let tx = ev_tx.clone();
                 std::thread::spawn(move || {
-                    let rt2 = tokio::runtime::Builder::new_current_thread()
+                    let rt2 = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .expect("rt");
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            tracing::warn!("ponte {id}: falha ao criar runtime: {e}");
+                            return;
+                        }
+                    };
                     rt2.block_on(async move {
                         loop {
                             match rx.recv().await {
@@ -590,13 +614,19 @@ fn spawn_account_bridges(
                 let Some(mut rx) = backend.tg_events() else {
                     continue;
                 };
-                let id = entry.id.clone();
+                let id = entry.id;
                 let tx = ev_tx.clone();
                 std::thread::spawn(move || {
-                    let rt2 = tokio::runtime::Builder::new_current_thread()
+                    let rt2 = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
-                        .expect("rt");
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            tracing::warn!("ponte {id}: falha ao criar runtime: {e}");
+                            return;
+                        }
+                    };
                     rt2.block_on(async move {
                         loop {
                             match rx.recv().await {
@@ -626,18 +656,14 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(db_path);
+    let path = std::env::args().nth(1).map_or_else(db_path, PathBuf::from);
     // o hub é o dono das contas: migra o banco legado in-place (sem copiar
     // `.db` separado do `-wal`) e instancia o backend com flock exclusivo.
     // Duas instâncias no mesmo banco corrompem o ratchet das sessões signal
     // — o flock sobrevive a kill -9 porque o kernel solta a trava na morte.
     let accounts_dir = path
         .parent()
-        .map(|d| d.join("accounts"))
-        .unwrap_or_else(|| PathBuf::from("accounts"));
+        .map_or_else(|| PathBuf::from("accounts"), |d| d.join("accounts"));
     let hub = match rz_hub::AccountHub::open(&accounts_dir, Some(&path)) {
         Ok(h) => std::sync::Arc::new(h),
         Err(e) => return Err(anyhow::anyhow!("abrir registro de contas: {e}")),
@@ -653,8 +679,9 @@ fn main() -> anyhow::Result<()> {
         Ok(b) => b,
         Err(rz_hub::HubError::Store(rz_store::StoreError::Locked(lock_path))) => {
             eprintln!(
-                "Pulso já está rodando com este banco ({lock_path:?}).\n\
-                 Feche a outra instância primeiro — duas instâncias corrompem a sessão."
+                "Pulso já está rodando com este banco ({}).\n\
+                 Feche a outra instância primeiro — duas instâncias corrompem a sessão.",
+                lock_path.display()
             );
             std::process::exit(1);
         }
@@ -667,15 +694,14 @@ fn main() -> anyhow::Result<()> {
     let default_entry = hub.default_account();
     let media_dir = default_entry
         .as_ref()
-        .map(|e| e.media_dir.clone())
-        .unwrap_or_else(|| PathBuf::from("media"));
+        .map_or_else(|| PathBuf::from("media"), |e| e.media_dir.clone());
     let client_opt = backend.as_whatsapp().cloned();
     let settings = Arc::new(std::sync::Mutex::new(AppSettings::load(&store)));
     if let Some(client) = &client_opt {
         client.set_auto_download_media(
             settings
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .auto_download_media,
         );
     }
@@ -707,7 +733,7 @@ fn main() -> anyhow::Result<()> {
     let (ev_tx, ev_rx) = std_mpsc::channel::<UiEvent>();
     let bridged: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
         Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-    spawn_account_bridges(&hub, &bridged, ev_tx.clone());
+    spawn_account_bridges(&hub, &bridged, &ev_tx);
 
     ensure_desktop_integration();
     let _ = slint::set_xdg_app_id("pulso");
@@ -716,7 +742,9 @@ fn main() -> anyhow::Result<()> {
 
     // aplica configurações persistidas na UI
     {
-        let cfg = settings.lock().unwrap();
+        let cfg = settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         app.set_cfg_notifications_enabled(cfg.notifications_enabled);
         app.set_cfg_notifications_preview(cfg.notifications_preview);
         app.set_cfg_show_delivery_status(cfg.show_delivery_status);
@@ -731,7 +759,13 @@ fn main() -> anyhow::Result<()> {
         app.global::<I18n>().set_lang(cfg.language);
     }
     let (tray_tx, tray_rx) = std::sync::mpsc::channel::<tray::TrayCommand>();
-    let tray_handle = tray::spawn(tray_tx, settings.lock().unwrap().language);
+    let tray_handle = tray::spawn(
+        tray_tx,
+        settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .language,
+    );
     app.set_app_version(SharedString::from(updater::CURRENT_VERSION));
     apply_quick_reactions(&app, &load_quick_reactions(&store));
     if let Some(client) = &client_opt {
@@ -779,7 +813,11 @@ fn main() -> anyhow::Result<()> {
     let cfg_close = Arc::clone(&settings);
     let tray_close = tray_handle.clone();
     app.on_window_close(move || {
-        let to_tray = cfg_close.lock().unwrap().minimize_to_tray && tray_close.is_active();
+        let to_tray = cfg_close
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .minimize_to_tray
+            && tray_close.is_active();
         if to_tray {
             if let Some(app) = weak_close.upgrade() {
                 let _ = app.hide();
@@ -791,13 +829,15 @@ fn main() -> anyhow::Result<()> {
     let cfg_close_req = Arc::clone(&settings);
     let tray_close_req = tray_handle.clone();
     app.window().on_close_requested(move || {
-        let to_tray = cfg_close_req.lock().unwrap().minimize_to_tray && tray_close_req.is_active();
-        if to_tray {
-            slint::CloseRequestResponse::HideWindow
-        } else {
+        let to_tray = cfg_close_req
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .minimize_to_tray
+            && tray_close_req.is_active();
+        if !to_tray {
             let _ = slint::quit_event_loop();
-            slint::CloseRequestResponse::HideWindow
         }
+        slint::CloseRequestResponse::HideWindow
     });
     let weak_res = weak.clone();
     app.on_window_resize(move || {
@@ -894,9 +934,16 @@ fn main() -> anyhow::Result<()> {
     let notice_sel = notice_tx.clone();
     let md_sel = media_dir.clone();
     app.on_chat_selected(move |account, jid| {
-        *rt_sel.lock().unwrap() = None;
-        *et_sel.lock().unwrap() = None;
-        fs_sel.lock().unwrap().clear();
+        *rt_sel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *et_sel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        fs_sel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         if let Some(app) = weak2.upgrade() {
             app.set_reply_text(SharedString::from(""));
             app.set_is_editing(false);
@@ -910,7 +957,8 @@ fn main() -> anyhow::Result<()> {
         }
         let account = account.to_string();
         let jid_string = jid.to_string();
-        *cc.lock().unwrap() = (account.clone(), jid_string.clone());
+        *cc.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (account.clone(), jid_string.clone());
         let Some(store) = acc_sel.store(&account) else {
             tracing::warn!("chat_selected em conta desconhecida: {account}");
             return;
@@ -933,13 +981,16 @@ fn main() -> anyhow::Result<()> {
             let active = app.get_active_account().to_string();
             reload_chats(&app, &acc_sel, &active, &ui_filter());
         }
-        let send_receipts = cfg_sel.lock().unwrap().send_read_receipts;
+        let send_receipts = cfg_sel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .send_read_receipts;
         let backend = acc_sel.backend(&account);
         let wa = acc_sel.wa(&account);
         let store2 = Arc::clone(&store);
         let gm_bg = Arc::clone(&gm_sel);
         let notice_bg = notice_sel.clone();
-        let jid_bg = jid_string.clone();
+        let jid_bg = jid_string;
         rt_read.spawn(async move {
             // leitura vai pela abstração — funciona igual nas duas plataformas
             if send_receipts {
@@ -957,7 +1008,10 @@ fn main() -> anyhow::Result<()> {
                     if chat_jid.is_group() {
                         if let Ok(members) = rz_client::group_members(&client, &chat_jid).await {
                             let names = resolve_member_names(&client, &store2, &members);
-                            gm_bg.lock().unwrap().insert(jid_bg.clone(), names);
+                            gm_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(jid_bg.clone(), names);
                             let _ = notice_bg.send("group-members".to_string());
                         }
                     } else {
@@ -969,7 +1023,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     let cc2 = Arc::clone(&current_chat);
-    let send_tx2 = send_tx.clone();
+    let send_tx2 = send_tx;
     let rt_send = Arc::clone(&reply_target);
     let et_send = Arc::clone(&edit_target);
     let acc_send_edit = Arc::clone(&accounts);
@@ -977,12 +1031,19 @@ fn main() -> anyhow::Result<()> {
     let notice_edit = notice_tx.clone();
     let weak_send = weak.clone();
     app.on_send_message(move |text| {
-        let (cur_acc, jid) = cc2.lock().unwrap().clone();
+        let (cur_acc, jid) = cc2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             return;
         }
         // modo edição: o envio altera a mensagem original em vez de criar outra
-        if let Some(mid) = et_send.lock().unwrap().take() {
+        let taken_mid = et_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mid) = taken_mid {
             if let Some(app) = weak_send.upgrade() {
                 app.set_reply_text(SharedString::from(""));
                 app.set_is_editing(false);
@@ -1010,7 +1071,10 @@ fn main() -> anyhow::Result<()> {
             });
             return;
         }
-        let reply = rt_send.lock().unwrap().take();
+        let reply = rt_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let _ = send_tx2.try_send((cur_acc, jid, text.to_string(), reply));
     });
 
@@ -1024,7 +1088,10 @@ fn main() -> anyhow::Result<()> {
     let rt_act = rt_handle.clone();
     let notice_act = notice_tx.clone();
     app.on_message_action(move |msg_id, action, arg| {
-        let (cur_acc, chat) = cc_bc.lock().unwrap().clone();
+        let (cur_acc, chat) = cc_bc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         // a mensagem mora no store da conta da conversa aberta — não no da
         // conta padrão, senão ações em outras contas falhariam silenciosas
         let Some(store_bc) = acc_act.store(&cur_acc) else {
@@ -1035,8 +1102,13 @@ fn main() -> anyhow::Result<()> {
         };
         match action.as_str() {
             "reply" => {
-                *et_bc.lock().unwrap() = None;
-                *rt_bc.lock().unwrap() = Some((m.msg_id.clone(), m.sender.clone()));
+                *et_bc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *rt_bc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((m.msg_id.clone(), m.sender.clone()));
                 let preview: String = preview_text(&m.kind, m.body.as_deref())
                     .chars()
                     .take(60)
@@ -1047,12 +1119,18 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             "forward" => {
-                *rt_bc.lock().unwrap() = None;
-                *et_bc.lock().unwrap() = None;
+                *rt_bc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *et_bc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 let count = {
-                    let mut sel = fs_bc.lock().unwrap();
+                    let mut sel = fs_bc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if !sel.contains(&m.msg_id) {
-                        sel.push(m.msg_id.clone());
+                        sel.push(m.msg_id);
                     }
                     sel.len()
                 };
@@ -1061,7 +1139,12 @@ fn main() -> anyhow::Result<()> {
                     app.set_forward_select_mode(true);
                     app.set_forward_selected_count(count as i32);
                     app.set_reply_text(SharedString::from(forward_banner_text(count)));
-                    sync_selected_flags(&app, &fs_bc.lock().unwrap());
+                    sync_selected_flags(
+                        &app,
+                        &fs_bc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
                 }
             }
             "pin" => {
@@ -1091,8 +1174,8 @@ fn main() -> anyhow::Result<()> {
                 }
                 let backend = acc_act.backend(&cur_acc);
                 let notice = notice_act.clone();
-                let mid = m.msg_id.clone();
-                let chat2 = chat.clone();
+                let mid = m.msg_id;
+                let chat2 = chat;
                 rt_act.spawn(async move {
                     if let Some(backend) = backend {
                         match backend.send_reaction(&chat2, &mid, &emoji).await {
@@ -1106,15 +1189,19 @@ fn main() -> anyhow::Result<()> {
                 });
             }
             "copy" => {
-                if let Some(body) = m.body.clone() {
+                if let Some(body) = m.body {
                     copy_to_clipboard(&body);
                     let _ = notice_act.send("toast:Mensagem copiada".to_string());
                 }
             }
             "edit" => {
-                *rt_bc.lock().unwrap() = None;
-                *et_bc.lock().unwrap() = Some(m.msg_id.clone());
-                let body = m.body.clone().unwrap_or_default();
+                *rt_bc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *et_bc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m.msg_id.clone());
+                let body = m.body.unwrap_or_default();
                 let preview: String = body.chars().take(60).collect();
                 if let Some(app) = weak_bc.upgrade() {
                     app.set_is_editing(true);
@@ -1125,7 +1212,9 @@ fn main() -> anyhow::Result<()> {
             "delete_local" => {
                 let _ = store_bc.message_delete_local(&m.msg_id);
                 {
-                    let mut sel = fs_bc.lock().unwrap();
+                    let mut sel = fs_bc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     sel.retain(|id| id != &m.msg_id);
                 }
                 if let Some(app) = weak_bc.upgrade() {
@@ -1141,8 +1230,8 @@ fn main() -> anyhow::Result<()> {
             "revoke" => {
                 let backend = acc_act.backend(&cur_acc);
                 let notice = notice_act.clone();
-                let mid = m.msg_id.clone();
-                let chat2 = chat.clone();
+                let mid = m.msg_id;
+                let chat2 = chat;
                 rt_act.spawn(async move {
                     if let Some(backend) = backend {
                         match backend
@@ -1168,18 +1257,29 @@ fn main() -> anyhow::Result<()> {
     let rt_ty = rt_handle.clone();
     let cfg_ty = Arc::clone(&settings);
     let last_typing = Arc::new(std::sync::Mutex::new(
-        std::time::Instant::now() - std::time::Duration::from_secs(10),
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap_or_else(std::time::Instant::now),
     ));
     app.on_composing(move || {
-        if !cfg_ty.lock().unwrap().send_typing_indicator {
+        if !cfg_ty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .send_typing_indicator
+        {
             return;
         }
-        let (cur_acc, jid) = cc_ty.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_ty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             return;
         }
         {
-            let mut last = last_typing.lock().unwrap();
+            let mut last = last_typing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if last.elapsed().as_secs() < 4 {
                 return;
             }
@@ -1199,9 +1299,18 @@ fn main() -> anyhow::Result<()> {
     let fs_clear = Arc::clone(&forward_selected);
     let weak_clear = weak.clone();
     app.on_clear_reply(move || {
-        *rt_clear.lock().unwrap() = None;
-        let editing = et_clear.lock().unwrap().take().is_some();
-        fs_clear.lock().unwrap().clear();
+        *rt_clear
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let editing = et_clear
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some();
+        fs_clear
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         if let Some(app) = weak_clear.upgrade() {
             app.set_reply_text(SharedString::from(""));
             app.set_is_editing(false);
@@ -1220,7 +1329,9 @@ fn main() -> anyhow::Result<()> {
     app.on_toggle_forward_select(move |msg_id| {
         let id = msg_id.to_string();
         let (count, snapshot) = {
-            let mut sel = fs_tog.lock().unwrap();
+            let mut sel = fs_tog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(pos) = sel.iter().position(|x| x == &id) {
                 sel.remove(pos);
             } else {
@@ -1240,22 +1351,23 @@ fn main() -> anyhow::Result<()> {
     let store_fwo = Arc::clone(&store);
     let weak_fwo = weak.clone();
     app.on_open_forward_modal(move || {
-        let ids = fs_open.lock().unwrap().clone();
+        let ids = fs_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if ids.is_empty() {
             return;
         }
         let preview = if ids.len() == 1 {
-            store_fwo
-                .message_by_id(&ids[0])
-                .ok()
-                .flatten()
-                .map(|m| {
+            store_fwo.message_by_id(&ids[0]).ok().flatten().map_or_else(
+                || "1 mensagem selecionada".into(),
+                |m| {
                     preview_text(&m.kind, m.body.as_deref())
                         .chars()
                         .take(80)
                         .collect::<String>()
-                })
-                .unwrap_or_else(|| "1 mensagem selecionada".into())
+                },
+            )
         } else {
             format!("{} mensagens selecionadas", ids.len())
         };
@@ -1273,7 +1385,7 @@ fn main() -> anyhow::Result<()> {
     app.on_play_media(move |msg_id, path| {
         let now_playing = mp_play
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .toggle(msg_id.as_str(), path.as_str());
         if let Some(app) = weak_play.upgrade() {
             app.set_playing_msg_id(SharedString::from(now_playing.as_str()));
@@ -1301,7 +1413,10 @@ fn main() -> anyhow::Result<()> {
         }
         let msg_id = msg_id.to_string();
         let acc = Arc::clone(&acc_doc_open);
-        let (cur_acc_open, _) = cc_doc_open.lock().unwrap().clone();
+        let (cur_acc_open, _) = cc_doc_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let notice = notice_doc_open.clone();
         let cc = Arc::clone(&cc_doc_open);
         let weak = weak_doc_open.clone();
@@ -1320,7 +1435,10 @@ fn main() -> anyhow::Result<()> {
                         .arg("--")
                         .arg(&local_path)
                         .spawn();
-                    let (cur_acc, cur) = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let (cur_acc, cur) = cc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
                     let acc_ui = Arc::clone(&acc);
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(app) = weak.upgrade() {
@@ -1353,7 +1471,10 @@ fn main() -> anyhow::Result<()> {
         let path_str = path.to_string();
         let suggested = suggested_name.to_string();
         let acc = Arc::clone(&acc_doc_save);
-        let (cur_acc_save, _) = cc_doc_save.lock().unwrap().clone();
+        let (cur_acc_save, _) = cc_doc_save
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let notice = notice_doc_save.clone();
         let cc = Arc::clone(&cc_doc_save);
         let weak = weak_doc_save.clone();
@@ -1379,7 +1500,10 @@ fn main() -> anyhow::Result<()> {
                     }
                 };
             if need_download {
-                let (cur_acc, cur) = cc.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let (cur_acc, cur) = cc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let acc_ui = Arc::clone(&acc);
                 let weak_ui = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
@@ -1416,11 +1540,10 @@ fn main() -> anyhow::Result<()> {
                         .unwrap_or("arquivo");
                     let _ = notice.send(format!("Salvo: {fname}"));
                 }
-                Ok(Ok(None)) => {}
+                Ok(Ok(None)) | Err(_) => {}
                 Ok(Err(e)) => {
                     let _ = notice.send(format!("Erro ao salvar: {e}"));
                 }
-                Err(_) => {}
             }
         });
     });
@@ -1434,10 +1557,17 @@ fn main() -> anyhow::Result<()> {
     let cc_rec = Arc::clone(&current_chat);
     let md_vs = media_dir.clone();
     app.on_voice_start(move || {
-        if cc_rec.lock().unwrap().1.is_empty() {
+        if cc_rec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .is_empty()
+        {
             return;
         }
-        let mut slot = rec_start.lock().unwrap();
+        let mut slot = rec_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.is_some() {
             return;
         }
@@ -1459,7 +1589,11 @@ fn main() -> anyhow::Result<()> {
     let rec_cancel = Arc::clone(&recorder);
     let weak_rc = weak.clone();
     app.on_voice_cancel(move || {
-        if let Some(r) = rec_cancel.lock().unwrap().take() {
+        let taken_r = rec_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(r) = taken_r {
             r.cancel();
         }
         if let Some(app) = weak_rc.upgrade() {
@@ -1475,14 +1609,21 @@ fn main() -> anyhow::Result<()> {
     let rt_rs = rt_handle.clone();
     let notice_rs = notice_tx.clone();
     app.on_voice_stop_send(move || {
-        let Some(r) = rec_send.lock().unwrap().take() else {
+        let Some(r) = rec_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
             return;
         };
         if let Some(app) = weak_rs.upgrade() {
             app.set_recording_audio(false);
             app.set_recording_duration(SharedString::from("00:00"));
         }
-        let (cur_acc, jid) = cc_rs.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_rs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             r.cancel();
             return;
@@ -1560,13 +1701,14 @@ fn main() -> anyhow::Result<()> {
             };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+                .map_or(0, |d| d.as_secs() as i64);
             let Some(store) = acc2.store(&account) else {
                 return;
             };
             let _ = store.upsert_chat(&chat, None, now);
-            *cc2.lock().unwrap() = (account.clone(), chat.clone());
+            *cc2.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                (account.clone(), chat.clone());
             let md = acc2.media_dir(&account).unwrap_or_default();
             let acc3 = Arc::clone(&acc2);
             let _ = slint::invoke_from_event_loop(move || {
@@ -1592,7 +1734,10 @@ fn main() -> anyhow::Result<()> {
     let acc_s = Arc::clone(&accounts);
     app.on_search_changed(move |text| {
         let q = text.to_string();
-        *SEARCH_FILTER.lock().unwrap() = q.clone();
+        (*SEARCH_FILTER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .clone_from(&q);
         if let Some(app) = weak_s.upgrade() {
             let active = app.get_active_account().to_string();
             reload_chats(&app, &acc_s, &active, &q);
@@ -1609,7 +1754,7 @@ fn main() -> anyhow::Result<()> {
         let jid = if raw.contains('@') {
             raw.to_string()
         } else {
-            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
             if digits.len() < 6 {
                 return;
             }
@@ -1635,12 +1780,15 @@ fn main() -> anyhow::Result<()> {
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs() as i64);
         let name_opt = (!display_name.trim().is_empty()).then(|| display_name.trim());
         let _ = store.upsert_chat(&jid, name_opt, now);
-        *cc_oc.lock().unwrap() = (account.clone(), jid.clone());
-        *SEARCH_FILTER.lock().unwrap() = String::new();
+        *cc_oc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (account.clone(), jid.clone());
+        *SEARCH_FILTER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
         let md = acc_oc.media_dir(&account).unwrap_or_default();
         let acc2 = Arc::clone(&acc_oc);
         app.set_active_tab(0);
@@ -1672,7 +1820,9 @@ fn main() -> anyhow::Result<()> {
             return;
         };
         let md = acc_osm.media_dir(&account).unwrap_or_default();
-        *cc_osm.lock().unwrap() = (account.clone(), jid.clone());
+        *cc_osm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (account.clone(), jid.clone());
         if let Some(app) = weak_osm.upgrade() {
             app.set_active_tab(0);
             load_messages_into(&app, &store, &md, &jid);
@@ -1698,12 +1848,17 @@ fn main() -> anyhow::Result<()> {
     let weak_cs = weak.clone();
     app.on_chat_search_changed(move |query| {
         let q = query.trim().to_string();
-        let (cur_acc, jid) = cc_cs.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_cs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let Some(store_cs) = acc_cs.store(&cur_acc) else {
             return;
         };
         if jid.is_empty() || q.is_empty() {
-            *icm_cs.lock().unwrap() = (Vec::new(), 0);
+            *icm_cs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (Vec::new(), 0);
             if let Some(app) = weak_cs.upgrade() {
                 app.set_chat_search_count(SharedString::from(""));
                 app.set_highlighted_msg_id(SharedString::from(""));
@@ -1720,7 +1875,9 @@ fn main() -> anyhow::Result<()> {
         let count = ids.len();
         let active_idx = count.saturating_sub(1);
         let active_id = ids.get(active_idx).cloned().unwrap_or_default();
-        *icm_cs.lock().unwrap() = (ids.clone(), active_idx);
+        *icm_cs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (ids.clone(), active_idx);
         if let Some(app) = weak_cs.upgrade() {
             let label = if count == 0 {
                 "0".to_string()
@@ -1737,7 +1894,9 @@ fn main() -> anyhow::Result<()> {
     let weak_step = weak.clone();
     app.on_chat_search_step(move |delta| {
         let (active_id, label) = {
-            let mut guard = icm_step.lock().unwrap();
+            let mut guard = icm_step
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let len = guard.0.len();
             if len == 0 {
                 return;
@@ -1763,7 +1922,9 @@ fn main() -> anyhow::Result<()> {
     let icm_cls = Arc::clone(&in_chat_matches);
     let weak_cls = weak.clone();
     app.on_chat_search_close(move || {
-        *icm_cls.lock().unwrap() = (Vec::new(), 0);
+        *icm_cls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (Vec::new(), 0);
         if let Some(app) = weak_cls.upgrade() {
             app.set_chat_search_open(false);
             app.set_chat_search_query(SharedString::from(""));
@@ -1799,7 +1960,10 @@ fn main() -> anyhow::Result<()> {
     let rt_sc = rt_handle.clone();
     let notice_sc = notice_tx.clone();
     app.on_send_contact(move |name, phone| {
-        let (cur_acc, jid_s) = cc_sc.lock().unwrap().clone();
+        let (cur_acc, jid_s) = cc_sc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid_s.is_empty() {
             return;
         }
@@ -1836,7 +2000,9 @@ fn main() -> anyhow::Result<()> {
     let weak_f = weak.clone();
     let acc_f = Arc::clone(&accounts);
     app.on_filter_changed(move |filter| {
-        *CHAT_FILTER.lock().unwrap() = filter;
+        *CHAT_FILTER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = filter;
         if let Some(app) = weak_f.upgrade() {
             let active = app.get_active_account().to_string();
             reload_chats(&app, &acc_f, &active, &ui_filter());
@@ -1849,7 +2015,7 @@ fn main() -> anyhow::Result<()> {
     app.on_setting_bool_changed(move |key, val| {
         cfg_bool
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_bool_key(&store_cfg, key.as_str(), val);
     });
 
@@ -1858,7 +2024,7 @@ fn main() -> anyhow::Result<()> {
     app.on_setting_font_size_changed(move |level| {
         cfg_font
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_font_size_level(&store_font, level);
     });
 
@@ -1866,7 +2032,10 @@ fn main() -> anyhow::Result<()> {
     let cfg_lang = Arc::clone(&settings);
     let tray_lang = tray_handle.clone();
     app.on_setting_language_changed(move |lang| {
-        cfg_lang.lock().unwrap().set_language(&store_lang, lang);
+        cfg_lang
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_language(&store_lang, lang);
         tray_lang.set_language(lang);
     });
 
@@ -1881,7 +2050,9 @@ fn main() -> anyhow::Result<()> {
         rt_handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             if let Ok(Some(rel)) = updater::check_latest_release().await {
-                *pr_init.lock().unwrap() = Some(rel);
+                *pr_init
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rel);
                 let _ = notice_init.send("update-found".to_string());
             }
         });
@@ -1901,7 +2072,7 @@ fn main() -> anyhow::Result<()> {
         rt_upd.spawn(async move {
             match updater::check_latest_release().await {
                 Ok(Some(rel)) => {
-                    *pr.lock().unwrap() = Some(rel);
+                    *pr.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rel);
                     let _ = notice.send("update-found".to_string());
                 }
                 Ok(None) => {
@@ -1922,7 +2093,7 @@ fn main() -> anyhow::Result<()> {
     let weak_inst = weak.clone();
     let notice_inst = notice_tx.clone();
     app.on_update_install(move || {
-        let Some(rel) = pr_inst.lock().unwrap().clone() else {
+        let Some(rel) = pr_inst.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else {
             return;
         };
         if let Some(app) = weak_inst.upgrade() {
@@ -1953,7 +2124,7 @@ fn main() -> anyhow::Result<()> {
     app.on_update_open_release(move || {
         let url = pr_open
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|r| r.html_url.clone())
             .filter(|u| u.starts_with("https://"))
@@ -1982,7 +2153,10 @@ fn main() -> anyhow::Result<()> {
     let acc_av = Arc::clone(&accounts);
     let rt_av = rt_handle.clone();
     app.on_refresh_contact_avatar(move || {
-        let (cur_acc, jid) = cc_av.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_av
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             return;
         }
@@ -2191,7 +2365,10 @@ fn main() -> anyhow::Result<()> {
     let acc_unp = Arc::clone(&accounts);
     let weak_unp = weak.clone();
     app.on_unpin_message(move || {
-        let (cur_acc, chat) = cc_unp.lock().unwrap().clone();
+        let (cur_acc, chat) = cc_unp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if !chat.is_empty() {
             if let Some(store_unp) = acc_unp.store(&cur_acc) {
                 let _ = store_unp.kv_delete(&format!("pin:{chat}"));
@@ -2215,7 +2392,10 @@ fn main() -> anyhow::Result<()> {
     let notice_fw = notice_tx.clone();
     let cc_fw = Arc::clone(&current_chat);
     app.on_forward_to_chat(move |target_key| {
-        let ids = fs_send.lock().unwrap().clone();
+        let ids = fs_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if ids.is_empty() {
             return;
         }
@@ -2225,11 +2405,17 @@ fn main() -> anyhow::Result<()> {
             (Some(a), Some(j)) if !j.is_empty() => (a.to_string(), j.to_string()),
             _ => {
                 // formato legado sem conta: usa a conta da conversa aberta
-                let (cur_acc, _) = cc_fw.lock().unwrap().clone();
+                let (cur_acc, _) = cc_fw
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 (cur_acc, target_str.clone())
             }
         };
-        let (cur_acc, _) = cc_fw.lock().unwrap().clone();
+        let (cur_acc, _) = cc_fw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let from_account = cur_acc;
         let Some(store_src) = acc_fw.store(&from_account) else {
             return;
@@ -2244,8 +2430,7 @@ fn main() -> anyhow::Result<()> {
         msgs.sort_by_key(|m| m.ts);
         let target_name = acc_fw
             .store(&to_account)
-            .map(|st| chat_display_name(&st, &to_chat))
-            .unwrap_or_else(|| to_chat.clone());
+            .map_or_else(|| to_chat.clone(), |st| chat_display_name(&st, &to_chat));
         let total = msgs.len();
         if let Some(app) = weak_fw.upgrade() {
             app.set_forward_status(SharedString::from(format!(
@@ -2302,7 +2487,10 @@ fn main() -> anyhow::Result<()> {
     let weak_rg = weak.clone();
     let notice_rg = notice_tx.clone();
     app.on_rename_group(move |new_name| {
-        let (cur_acc, jid_s) = cc_rg.lock().unwrap().clone();
+        let (cur_acc, jid_s) = cc_rg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let trimmed = new_name.trim().to_string();
         if jid_s.is_empty() || trimmed.is_empty() {
             return;
@@ -2333,7 +2521,10 @@ fn main() -> anyhow::Result<()> {
     let rt_attach = rt_handle.clone();
     let notice_attach = notice_tx.clone();
     app.on_attach_typed(move |kind| {
-        let (cur_acc, jid) = cc3.lock().unwrap().clone();
+        let (cur_acc, jid) = cc3
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             return;
         }
@@ -2363,8 +2554,7 @@ fn main() -> anyhow::Result<()> {
             };
             let filename = path
                 .file_name()
-                .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "arquivo".into());
+                .map_or_else(|| "arquivo".into(), |f| f.to_string_lossy().into_owned());
             let ext = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
@@ -2441,12 +2631,17 @@ fn main() -> anyhow::Result<()> {
         let notice = notice_co.clone();
         let md_co_inner = md_co2.clone();
         std::thread::spawn(move || {
-            if let Some(old) = cam.lock().unwrap().take() {
+            let taken_old = cam
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(old) = taken_old {
                 old.stop();
             }
             match media_io::CameraStream::start(&md_co_inner) {
                 Ok(stream) => {
-                    *cam.lock().unwrap() = Some(stream);
+                    *cam.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
                 }
                 Err(e) => {
                     tracing::warn!("falha ao abrir câmera: {e}");
@@ -2462,7 +2657,10 @@ fn main() -> anyhow::Result<()> {
     let weak_snap = weak.clone();
     let notice_snap = notice_tx.clone();
     app.on_camera_snap(move || {
-        let taken = cam_snap.lock().unwrap().take();
+        let taken = cam_snap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let Some(stream) = taken else {
             return;
         };
@@ -2470,7 +2668,11 @@ fn main() -> anyhow::Result<()> {
         stream.stop();
         match res {
             Ok(path) => {
-                if let Some(old) = pp_snap.lock().unwrap().replace(path.clone()) {
+                let taken_old = pp_snap
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .replace(path.clone());
+                if let Some(old) = taken_old {
                     let _ = std::fs::remove_file(old);
                 }
                 if let Some(app) = weak_snap.upgrade() {
@@ -2494,7 +2696,11 @@ fn main() -> anyhow::Result<()> {
     let notice_rt = notice_tx.clone();
     let md_rt2 = media_dir.clone();
     app.on_camera_retake(move || {
-        if let Some(old) = pp_retake.lock().unwrap().take() {
+        let taken_old = pp_retake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(old) = taken_old {
             let _ = std::fs::remove_file(old);
         }
         if let Some(app) = weak_rt.upgrade() {
@@ -2505,12 +2711,17 @@ fn main() -> anyhow::Result<()> {
         let notice = notice_rt.clone();
         let md_rt_inner = md_rt2.clone();
         std::thread::spawn(move || {
-            if let Some(old) = cam.lock().unwrap().take() {
+            let taken_old = cam
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(old) = taken_old {
                 old.stop();
             }
             match media_io::CameraStream::start(&md_rt_inner) {
                 Ok(stream) => {
-                    *cam.lock().unwrap() = Some(stream);
+                    *cam.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
                 }
                 Err(e) => {
                     let _ = notice.send(format!("câmera: {e}"));
@@ -2524,10 +2735,18 @@ fn main() -> anyhow::Result<()> {
     let pp_cancel = Arc::clone(&pending_photo);
     let weak_cc = weak.clone();
     app.on_camera_cancel(move || {
-        if let Some(stream) = cam_cancel.lock().unwrap().take() {
+        let taken_stream = cam_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(stream) = taken_stream {
             std::thread::spawn(move || stream.stop());
         }
-        if let Some(p) = pp_cancel.lock().unwrap().take() {
+        let taken_p = pp_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(p) = taken_p {
             let _ = std::fs::remove_file(p);
         }
         if let Some(app) = weak_cc.upgrade() {
@@ -2545,10 +2764,18 @@ fn main() -> anyhow::Result<()> {
     let rt_cam = rt_handle.clone();
     let notice_cam = notice_tx.clone();
     app.on_camera_send(move || {
-        if let Some(stream) = cam_send.lock().unwrap().take() {
+        let taken_stream = cam_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(stream) = taken_stream {
             std::thread::spawn(move || stream.stop());
         }
-        let Some(path) = pp_send.lock().unwrap().take() else {
+        let Some(path) = pp_send
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
             return;
         };
         if let Some(app) = weak_cs.upgrade() {
@@ -2556,7 +2783,10 @@ fn main() -> anyhow::Result<()> {
             app.set_camera_captured(false);
             app.set_camera_has_frame(false);
         }
-        let (cur_acc, jid) = cc_cam.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_cam
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             let _ = std::fs::remove_file(path);
             return;
@@ -2778,8 +3008,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     // busca e envio de GIFs (provider aberto Tenor)
-    let pending_gifs: Arc<std::sync::Mutex<Option<Result<Vec<media_io::GifResult>, String>>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let pending_gifs: PendingGifs = Arc::new(std::sync::Mutex::new(None));
     let pg_search = Arc::clone(&pending_gifs);
     let weak_gs = weak.clone();
     let rt_gs = rt_handle.clone();
@@ -2794,7 +3023,7 @@ fn main() -> anyhow::Result<()> {
         let notice = notice_gs.clone();
         rt_gs.spawn(async move {
             let res = media_io::search_gifs(&q).await;
-            *pg.lock().unwrap() = Some(res);
+            *pg.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
             let _ = notice.send("gif-results".to_string());
         });
     });
@@ -2804,7 +3033,10 @@ fn main() -> anyhow::Result<()> {
     let rt_gif = rt_handle.clone();
     let notice_gif = notice_tx.clone();
     app.on_gif_send(move |mp4_url| {
-        let (cur_acc, jid) = cc_gif.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_gif
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             return;
         }
@@ -2878,7 +3110,10 @@ fn main() -> anyhow::Result<()> {
     let notice_st = notice_tx.clone();
     let md_ss = media_dir.clone();
     app.on_sticker_send(move |path| {
-        let (cur_acc, jid) = cc_st.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_st
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             return;
         }
@@ -2930,9 +3165,12 @@ fn main() -> anyhow::Result<()> {
     let acc_st2 = Arc::clone(&accounts);
     let rt_st2 = rt_handle.clone();
     let notice_st2 = notice_tx.clone();
-    let md_sp = media_dir.clone();
+    let md_sp = media_dir;
     app.on_sticker_pick_new(move || {
-        let (cur_acc, jid) = cc_st2.lock().unwrap().clone();
+        let (cur_acc, jid) = cc_st2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if jid.is_empty() {
             return;
         }
@@ -2999,9 +3237,15 @@ fn main() -> anyhow::Result<()> {
             // a conversa aberta some ao trocar de conta — reabrir é um clique.
             // na visão "Todas" ela continua válida porque a lista a mostra
             if !account.is_empty() {
-                let (cur_acc, _) = cc_tab.lock().unwrap().clone();
+                let (cur_acc, _) = cc_tab
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 if cur_acc != account {
-                    *cc_tab.lock().unwrap() = (String::new(), String::new());
+                    *cc_tab
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        (String::new(), String::new());
                     app.set_current_chat_name(SharedString::from(""));
                     app.set_current_chat_jid(SharedString::from(""));
                     app.set_current_chat_account(SharedString::from(""));
@@ -3034,7 +3278,7 @@ fn main() -> anyhow::Result<()> {
             .count();
         let label = match parsed {
             rz_hub::Platform::Telegram => format!("Telegram {}", count + 1),
-            _ => format!("WhatsApp {}", count + 1),
+            rz_hub::Platform::WhatsApp => format!("WhatsApp {}", count + 1),
         };
         let tg_creds = if parsed == rz_hub::Platform::Telegram {
             let id = std::env::var("PULSO_TG_API_ID")
@@ -3062,7 +3306,7 @@ fn main() -> anyhow::Result<()> {
                 return;
             }
         };
-        *pending_add_cb.lock().unwrap() = Some((entry.id.clone(), platform_str.clone()));
+        *pending_add_cb.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entry.id.clone(), platform_str.clone()));
         if let Some(app) = weak_add.upgrade() {
             app.set_add_platform(SharedString::from(platform_str.as_str()));
             app.set_add_status(SharedString::from(""));
@@ -3075,7 +3319,7 @@ fn main() -> anyhow::Result<()> {
             }));
         }
         let hub2 = Arc::clone(&hub_add);
-        let id = entry.id.clone();
+        let id = entry.id;
         rt_add.spawn(async move {
             if let Err(e) = hub2.connect_account(Some(&id)).await {
                 tracing::warn!("conectar conta nova {id}: {e}");
@@ -3088,7 +3332,9 @@ fn main() -> anyhow::Result<()> {
     let pending_close = Arc::clone(&pending_add);
     let weak_close = weak.clone();
     app.on_add_account_close(move || {
-        *pending_close.lock().unwrap() = None;
+        *pending_close
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if let Some(app) = weak_close.upgrade() {
             app.set_add_account_open(false);
             app.set_add_state(SharedString::from("pick"));
@@ -3104,7 +3350,11 @@ fn main() -> anyhow::Result<()> {
     let rt_ph = rt_handle.clone();
     let weak_ph = weak.clone();
     app.on_add_auth_phone(move |phone| {
-        let Some((account, _)) = pending_ph.lock().unwrap().clone() else {
+        let Some((account, _)) = pending_ph
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
             return;
         };
         let Some(backend) = acc_ph.backend(&account) else {
@@ -3139,7 +3389,11 @@ fn main() -> anyhow::Result<()> {
     let rt_cd = rt_handle.clone();
     let weak_cd = weak.clone();
     app.on_add_auth_code(move |code| {
-        let Some((account, _)) = pending_cd.lock().unwrap().clone() else {
+        let Some((account, _)) = pending_cd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
             return;
         };
         let Some(backend) = acc_cd.backend(&account) else {
@@ -3187,7 +3441,11 @@ fn main() -> anyhow::Result<()> {
     let rt_pw = rt_handle.clone();
     let weak_pw = weak.clone();
     app.on_add_auth_password(move |password| {
-        let Some((account, _)) = pending_pw.lock().unwrap().clone() else {
+        let Some((account, _)) = pending_pw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
             return;
         };
         let Some(backend) = acc_pw.backend(&account) else {
@@ -3213,7 +3471,11 @@ fn main() -> anyhow::Result<()> {
     let rt_bt = rt_handle.clone();
     let weak_bt = weak.clone();
     app.on_add_auth_bot(move |token| {
-        let Some((account, _)) = pending_bt.lock().unwrap().clone() else {
+        let Some((account, _)) = pending_bt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
             return;
         };
         let Some(backend) = acc_bt.backend(&account) else {
@@ -3238,7 +3500,11 @@ fn main() -> anyhow::Result<()> {
     let rt_qr = rt_handle.clone();
     let weak_qr = weak.clone();
     app.on_add_auth_qr(move || {
-        let Some((account, _)) = pending_qr.lock().unwrap().clone() else {
+        let Some((account, _)) = pending_qr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
             return;
         };
         let Some(backend) = acc_qr.backend(&account) else {
@@ -3318,7 +3584,10 @@ fn main() -> anyhow::Result<()> {
     app.on_account_remove(move |id| {
         // remover a conta da conversa aberta fecha a conversa — a chave
         // composta deixaria de resolver
-        let (cur_acc, _) = cc_rm.lock().unwrap().clone();
+        let (cur_acc, _) = cc_rm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let closing = cur_acc == id.as_str();
         let id = id.to_string();
         let hub2 = Arc::clone(&hub_rm);
@@ -3380,7 +3649,7 @@ fn main() -> anyhow::Result<()> {
     let acc_timer = Arc::clone(&accounts);
     let bridged_timer = Arc::clone(&bridged);
     let hub_timer = Arc::clone(&hub);
-    let ev_tx_timer = ev_tx.clone();
+    let ev_tx_timer = ev_tx;
     let rt_timer = rt_handle.clone();
     let cfg_timer = Arc::clone(&settings);
     let mp_timer = Arc::clone(&media_player);
@@ -3389,14 +3658,14 @@ fn main() -> anyhow::Result<()> {
     let pg_timer = Arc::clone(&pending_gifs);
     let gm_timer = Arc::clone(&group_members_cache);
     let pr_timer = Arc::clone(&pending_release);
-    let tray_timer = tray_handle.clone();
+    let tray_timer = tray_handle;
     let timer = slint::Timer::default();
     let fast_timer = slint::Timer::default();
     let cc_init = Arc::clone(&current_chat);
     let mut is_connected = false;
 
     // Timer rápido (~15 fps): atualiza viewfinder da câmera ao vivo e animação da onda de áudio
-    let weak_fast = weak.clone();
+    let weak_fast = weak;
     fast_timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(66),
@@ -3414,16 +3683,13 @@ fn main() -> anyhow::Result<()> {
             }
             if let Ok(mut mp) = mp_timer.lock() {
                 if mp.is_playing() {
-                    match mp.poll_state() {
-                        Some((progress, label)) => {
-                            app.set_playing_progress(progress);
-                            app.set_playing_time(SharedString::from(label));
-                        }
-                        None => {
-                            app.set_playing_msg_id(SharedString::from(""));
-                            app.set_playing_progress(0.0);
-                            app.set_playing_time(SharedString::from(""));
-                        }
+                    if let Some((progress, label)) = mp.poll_state() {
+                        app.set_playing_progress(progress);
+                        app.set_playing_time(SharedString::from(label));
+                    } else {
+                        app.set_playing_msg_id(SharedString::from(""));
+                        app.set_playing_progress(0.0);
+                        app.set_playing_time(SharedString::from(""));
                     }
                 }
             }
@@ -3450,7 +3716,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            if let Some(r) = rec_timer.lock().unwrap().as_ref() {
+            if let Some(r) = rec_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
                 let s = r.elapsed_secs();
                 app.set_recording_duration(SharedString::from(format!(
                     "{:02}:{:02}",
@@ -3474,7 +3740,7 @@ fn main() -> anyhow::Result<()> {
                 if note == "reload-chat" {
                     // envio confirmado: mostra a mensagem na hora em vez de
                     // esperar a cópia DSM voltar do servidor
-                    let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                    let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                     if !cur.is_empty() {
                         if let (Some(st), Some(md)) =
                             (acc_timer.store(&cur_acc), acc_timer.media_dir(&cur_acc))
@@ -3489,7 +3755,8 @@ fn main() -> anyhow::Result<()> {
                     app.set_camera_has_frame(false);
                 } else if note == "gif-results" {
                     app.set_gif_loading(false);
-                    if let Some(res) = pg_timer.lock().unwrap().take() {
+                    let taken_res = pg_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                    if let Some(res) = taken_res {
                         match res {
                             Ok(list) => {
                                 let items: Vec<GifItem> = list
@@ -3527,10 +3794,10 @@ fn main() -> anyhow::Result<()> {
                 } else if let Some(msg) = note.strip_prefix("group-feedback:") {
                     app.set_group_feedback(SharedString::from(msg));
                 } else if note == "group-members" {
-                    let (_, cur) = current_chat.lock().unwrap().clone();
+                    let (_, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                     apply_group_members_to_ui(&app, &gm_timer, &cur);
                 } else if note == "group-renamed" {
-                    let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                    let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                     if !cur.is_empty() {
                         if let Some(st) = acc_timer.store(&cur_acc) {
                             set_current_chat_header(&app, &st, &cur);
@@ -3544,7 +3811,8 @@ fn main() -> anyhow::Result<()> {
                     }
                 } else if note == "update-found" {
                     app.set_update_busy(false);
-                    if let Some(rel) = pr_timer.lock().unwrap().clone() {
+                    let rel_cloned = pr_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                    if let Some(rel) = rel_cloned {
                         app.set_update_available(true);
                         app.set_update_version(SharedString::from(rel.version.as_str()));
                         app.set_update_notes(SharedString::from(rel.notes.as_str()));
@@ -3579,7 +3847,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             // pontes de contas novas (adicionadas pelo modal ou pelo CLI)
-            spawn_account_bridges(&hub_timer, &bridged_timer, ev_tx_timer.clone());
+            spawn_account_bridges(&hub_timer, &bridged_timer, &ev_tx_timer);
             while let Ok(ev) = ev_rx.try_recv() {
                 match ev {
                     UiEvent::Tg(account, tg_ev) => {
@@ -3593,8 +3861,8 @@ fn main() -> anyhow::Result<()> {
                                 dirty_chats = true;
                                 let Some(st) = acc_timer.store(&account) else { continue };
                                 let md = acc_timer.media_dir(&account).unwrap_or_default();
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
-                                let cfg_snap = cfg_timer.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                                let cfg_snap = cfg_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && cur == msg.chat {
                                     load_messages_into(&app, &st, &md, &cur);
                                     if !msg.from_me {
@@ -3626,7 +3894,7 @@ fn main() -> anyhow::Result<()> {
                                 dirty_chats = true;
                             }
                             T::MessagesDeleted { .. } | T::AvatarReady { .. } => {
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && !cur.is_empty() {
                                     if let (Some(st), Some(md)) =
                                         (acc_timer.store(&account), acc_timer.media_dir(&account))
@@ -3679,7 +3947,7 @@ fn main() -> anyhow::Result<()> {
                                             .parse::<rz_client::Jid>()
                                             .map(|p| p.to_non_ad().to_string())
                                             .unwrap_or(own_jid);
-                                        let c = client.clone();
+                                        let c = client;
                                         rt_timer.spawn(async move {
                                             rz_client::avatar::fetch_profile_picture_bg(&c, &own);
                                         });
@@ -3700,8 +3968,8 @@ fn main() -> anyhow::Result<()> {
                             }
                             Event::Message(msg) => {
                                 dirty_chats = true;
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
-                                let cfg_snap = cfg_timer.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                                let cfg_snap = cfg_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 let open_here = cur_acc == account && cur == msg.chat;
                                 if open_here {
                                     load_messages_into(&app, &store_ev, &md_ev, &cur);
@@ -3710,7 +3978,7 @@ fn main() -> anyhow::Result<()> {
                                         let _ = store_ev.chat_set_unread(&cur, 0);
                                         if cfg_snap.send_read_receipts {
                                             if let Some(client) = acc_timer.wa(&account) {
-                                                let chat = cur.clone();
+                                                let chat = cur;
                                                 let mid = msg.id.clone();
                                                 rt_timer.spawn(async move {
                                                     if let Ok(j) = chat.parse() {
@@ -3749,21 +4017,21 @@ fn main() -> anyhow::Result<()> {
                                 dirty_chats = true;
                             }
                             Event::MediaReady { chat, .. } => {
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && cur == chat {
                                     load_messages_into(&app, &store_ev, &md_ev, &cur);
                                 }
                             }
                             Event::AvatarReady { chat, .. } => {
                                 dirty_chats = true;
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && cur == chat {
                                     set_current_chat_header(&app, &store_ev, &cur);
                                 }
                             }
                             Event::IdentityChanged { address } => {
                                 tracing::warn!("código de segurança mudou para {address}");
-                                if cfg_timer.lock().unwrap().notifications_enabled {
+                                if cfg_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notifications_enabled {
                                     let _ = notify_rust::Notification::new()
                                         .summary("Pulso — Segurança")
                                         .body(&format!(
@@ -3774,13 +4042,13 @@ fn main() -> anyhow::Result<()> {
                             }
                             Event::AppStateSynced => {
                                 dirty_chats = true;
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && !cur.is_empty() {
                                     load_messages_into(&app, &store_ev, &md_ev, &cur);
                                 }
                             }
                             Event::Presence { chat, state, .. } => {
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && cur == chat {
                                     let (label, timeout) = match state.as_str() {
                                         "composing" => ("digitando…", true),
@@ -3803,7 +4071,7 @@ fn main() -> anyhow::Result<()> {
                             | Event::Reaction { chat, .. }
                             | Event::MessageRevoked { chat, .. }
                             | Event::MessageEdited { chat, .. } => {
-                                let (cur_acc, cur) = current_chat.lock().unwrap().clone();
+                                let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && cur == chat {
                                     load_messages_into(&app, &store_ev, &md_ev, &cur);
                                 }
@@ -3853,7 +4121,10 @@ fn main() -> anyhow::Result<()> {
         load_my_profile(&app, &cl, &st);
         reload_stories(&app, &cl, &st, None);
     }
-    let reopen_last = settings.lock().unwrap().reopen_last_chat;
+    let reopen_last = settings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reopen_last_chat;
     reload_chats(&app, &accounts, "", "");
     reload_account_tabs(&app, &accounts);
     if reopen_last {
@@ -3872,7 +4143,10 @@ fn main() -> anyhow::Result<()> {
                             let acc_store =
                                 accounts.store(&acc).unwrap_or_else(|| Arc::clone(&store));
                             let md = accounts.media_dir(&acc).unwrap_or_default();
-                            *cc_init.lock().unwrap() = (acc.clone(), jid.clone());
+                            *cc_init
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                (acc.clone(), jid.clone());
                             load_messages_into(&app, &acc_store, &md, &jid);
                             set_current_chat_header(&app, &acc_store, &jid);
                             app.set_current_chat_account(SharedString::from(acc.as_str()));
@@ -3883,15 +4157,19 @@ fn main() -> anyhow::Result<()> {
                                 if let Some(c) = accounts.wa(&acc) {
                                     let s2 = Arc::clone(&acc_store);
                                     let gm = Arc::clone(&group_members_cache);
-                                    let n = notice_tx.clone();
-                                    let l = jid.clone();
+                                    let n = notice_tx;
+                                    let l = jid;
                                     rt_handle.spawn(async move {
                                         if let Ok(gjid) = l.parse::<rz_client::Jid>() {
                                             if let Ok(members) =
                                                 rz_client::group_members(&c, &gjid).await
                                             {
                                                 let names = resolve_member_names(&c, &s2, &members);
-                                                gm.lock().unwrap().insert(l, names);
+                                                gm.lock()
+                                                    .unwrap_or_else(
+                                                        std::sync::PoisonError::into_inner,
+                                                    )
+                                                    .insert(l, names);
                                                 let _ = n.send("group-members".to_string());
                                             }
                                         }
@@ -3931,7 +4209,7 @@ fn copy_to_clipboard(text: &str) {
                     return false;
                 }
             }
-            child.wait().map(|s| s.success()).unwrap_or(false)
+            child.wait().is_ok_and(|s| s.success())
         };
         if !try_one("wl-copy", &[])
             && !try_one("xclip", &["-selection", "clipboard"])
@@ -4027,7 +4305,7 @@ fn split_jid_base(jid: &str) -> (&str, &str) {
 
 /// Formata dígitos de um telefone (E.164) para exibição legível.
 fn format_phone_number(raw: &str) -> String {
-    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
     if digits.starts_with("55") && digits.len() == 13 {
         return format!("+55 {} {}-{}", &digits[2..4], &digits[4..9], &digits[9..13]);
     }
@@ -4129,8 +4407,7 @@ fn load_my_profile(app: &AppWindow, client: &Client, store: &Store) {
         .as_deref()
         .map(|j| {
             j.parse::<rz_client::Jid>()
-                .map(|p| p.to_non_ad().to_string())
-                .unwrap_or_else(|_| j.to_string())
+                .map_or_else(|_| j.to_string(), |p| p.to_non_ad().to_string())
         })
         .unwrap_or_default();
     let own_user = own_jid.split('@').next().unwrap_or("");
@@ -4293,7 +4570,7 @@ fn apply_group_members_to_ui(
     }
     let list = cache
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(chat_jid)
         .cloned()
         .unwrap_or_default();
@@ -4314,7 +4591,7 @@ fn apply_group_members_to_ui(
 
 const STORY_TTL_SECS: i64 = 24 * 60 * 60;
 
-/// Status (Stories) do WhatsApp expiram em 24 horas e ignoram entradas revogadas/ocultas.
+/// Status (Stories) do `WhatsApp` expiram em 24 horas e ignoram entradas revogadas/ocultas.
 fn is_story_active(ts: i64, kind: &str, now_ts: i64) -> bool {
     if kind == "revoked" || kind == "hidden" || ts <= 0 {
         return false;
@@ -4326,17 +4603,15 @@ fn is_story_active(ts: i64, kind: &str, now_ts: i64) -> bool {
 fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_author: Option<&str>) {
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let own_jid = client
-        .device()
-        .jid
-        .map(|j| {
+        .map_or(0, |d| d.as_secs() as i64);
+    let own_jid = client.device().jid.map_or_else(
+        || "me@s.whatsapp.net".into(),
+        |j| {
             j.parse::<rz_client::Jid>()
                 .map(|p| p.to_non_ad().to_string())
                 .unwrap_or(j)
-        })
-        .unwrap_or_else(|| "me@s.whatsapp.net".into());
+        },
+    );
     app.set_my_story_jid(SharedString::from(own_jid.as_str()));
 
     let msgs = store
@@ -4365,7 +4640,7 @@ fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_auth
     }
 
     // "Meu status" fica separado no topo da sidebar
-    let my_count = grouped.get(&own_jid).map(|v| v.len() as i32).unwrap_or(0);
+    let my_count = grouped.get(&own_jid).map_or(0, |v| v.len() as i32);
     let my_time = latest_ts
         .get(&own_jid)
         .copied()
@@ -4400,7 +4675,7 @@ fn reload_stories(app: &AppWindow, client: &Client, store: &Store, selected_auth
     let authors: Vec<StoryAuthor> = authors_vec.into_iter().map(|(_, a)| a).collect();
 
     let chosen = selected_author
-        .map(|s| s.to_string())
+        .map(std::string::ToString::to_string)
         .or_else(|| {
             let cur = app.get_selected_story_author().to_string();
             if !cur.is_empty() && grouped.contains_key(&cur) {
@@ -4530,13 +4805,12 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
         let unread = accounts
             .store(&e.id)
             .and_then(|st| st.chats().ok())
-            .map(|chats| {
+            .map_or(0, |chats| {
                 chats
                     .iter()
                     .map(|(_, _, _, u)| *u as i32)
                     .fold(0i32, i32::saturating_add)
-            })
-            .unwrap_or(0);
+            });
         let state = states.get(&e.id);
         let connected = matches!(state, Some(rz_hub::AccountState::Connected));
         AccountTabItem {
@@ -4548,11 +4822,7 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
             }),
             unread,
             connected,
-            state: SharedString::from(
-                state
-                    .map(rz_hub::AccountState::name)
-                    .unwrap_or("disconnected"),
-            ),
+            state: SharedString::from(state.map_or("disconnected", rz_hub::AccountState::name)),
             is_default: accounts.default_id().as_deref() == Some(e.id.as_str()),
         }
     }));
@@ -4560,7 +4830,7 @@ fn reload_account_tabs(app: &AppWindow, accounts: &Accounts) {
 }
 
 /// Agrega o mapa remetente→emoji para exibição: emojis únicos, com
-/// contador quando mais de uma pessoa usou o mesmo (estilo WhatsApp).
+/// contador quando mais de uma pessoa usou o mesmo (estilo `WhatsApp`).
 /// Linhas antigas guardavam o emoji cru — tratadas como reação única.
 fn aggregate_reactions(raw: Option<&str>) -> String {
     let Some(raw) = raw else { return String::new() };
@@ -4634,8 +4904,9 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             let (user_part, server) = m
                 .sender
                 .split_once('@')
-                .map(|(u, s)| (u.split(':').next().unwrap_or(u), s))
-                .unwrap_or((m.sender.as_str(), ""));
+                .map_or((m.sender.as_str(), ""), |(u, s)| {
+                    (u.split(':').next().unwrap_or(u), s)
+                });
             let pn;
             let lookup = if server == "lid" {
                 pn = store.pn_for_lid(user_part).ok().flatten();
@@ -4983,6 +5254,9 @@ fn suggest_document_filename(suggested: &str, local_path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

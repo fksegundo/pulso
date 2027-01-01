@@ -1,7 +1,8 @@
-//! Codificação XML binária do WhatsApp Web: nós, JIDs e a tabela de tokens.
+//! Codificação XML binária do `WhatsApp` Web: nós, JIDs e a tabela de tokens.
 //!
 //! Este crate é sans-io: apenas transformações de bytes, sem relógio nem rede.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod decoder;
 mod encoder;
 mod error;
@@ -62,6 +63,9 @@ pub fn unmarshal(data: &[u8]) -> Result<Node> {
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     fn roundtrip(node: &Node) -> Node {
@@ -118,7 +122,7 @@ mod tests {
     #[test]
     fn roundtrip_bytes_grandes() {
         let payload = vec![0xABu8; 300_000];
-        let node = Node::new("enc").bytes(payload.clone());
+        let node = Node::new("enc").bytes(payload);
         let out = roundtrip(&node);
         assert_eq!(out.content_bytes().unwrap().len(), 300_000);
     }

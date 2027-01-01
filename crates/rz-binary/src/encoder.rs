@@ -53,7 +53,7 @@ impl<'a> Encoder<'a> {
         }
         if let Some(content) = &node.content {
             match content {
-                NodeContent::Bytes(b) => self.write_bytes_raw(b)?,
+                NodeContent::Bytes(b) => self.write_bytes_raw(b),
                 NodeContent::Nodes(nodes) => {
                     self.write_list_start(nodes.len());
                     for child in nodes {
@@ -88,15 +88,14 @@ impl<'a> Encoder<'a> {
         } else if validate_hex(s) {
             self.write_packed(s, token::HEX_8)?;
         } else {
-            self.write_bytes_raw(s.as_bytes())?;
+            self.write_bytes_raw(s.as_bytes());
         }
         Ok(())
     }
 
-    fn write_bytes_raw(&mut self, bytes: &[u8]) -> Result<()> {
+    fn write_bytes_raw(&mut self, bytes: &[u8]) {
         self.write_byte_length(bytes.len());
         self.push_bytes(bytes);
-        Ok(())
     }
 
     fn write_byte_length(&mut self, len: usize) {
@@ -163,7 +162,7 @@ impl<'a> Encoder<'a> {
             pack_hex
         };
         let bytes = value.as_bytes();
-        for pair in bytes.chunks_exact(2) {
+        for pair in bytes.as_chunks::<2>().0 {
             self.push((packer(pair[0])? << 4) | packer(pair[1])?);
         }
         if value.len() % 2 != 0 {

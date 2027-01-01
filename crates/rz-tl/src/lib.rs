@@ -6,6 +6,7 @@
 //! pequeno sem abrir mão de serialização fiel de flags, condicionais e
 //! vetores.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod decoder;
 mod encoder;
 mod error;

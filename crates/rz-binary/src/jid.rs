@@ -15,13 +15,13 @@ pub const SERVER_HOSTED: &str = "hosted";
 pub const SERVER_HOSTED_LID: &str = "hosted.lid";
 pub const SERVER_BOT: &str = "bot";
 
-/// Domínio principal do WhatsApp no byte de agente de um AD-JID.
+/// Domínio principal do `WhatsApp` no byte de agente de um AD-JID.
 pub const DOMAIN_WHATSAPP: u8 = 0;
 pub const DOMAIN_LID: u8 = 1;
 pub const DOMAIN_HOSTED: u8 = 128;
 pub const DOMAIN_HOSTED_LID: u8 = 129;
 
-/// JID (identificador de entidade) do WhatsApp.
+/// JID (identificador de entidade) do `WhatsApp`.
 ///
 /// Um par `user@server`, opcionalmente com agente e dispositivo no formato
 /// `user[.agent][:device]@server`.
@@ -87,6 +87,7 @@ impl Jid {
     }
 
     /// Sem agente nem dispositivo — a identidade "da conta".
+    #[must_use]
     pub fn to_non_ad(&self) -> Self {
         Self {
             user: self.user.clone(),
@@ -125,6 +126,7 @@ impl Jid {
     }
 
     /// Cópia com outro número de dispositivo.
+    #[must_use]
     pub fn with_device(&self, device: u16) -> Self {
         let mut out = self.clone();
         out.device = device;
@@ -170,7 +172,7 @@ impl FromStr for Jid {
             if ad.contains('.') {
                 return Err(invalid("excesso de pontos"));
             }
-            jid.user = u.to_owned();
+            u.clone_into(&mut jid.user);
             let (agent, device) = match ad.split_once(':') {
                 Some((a, d)) => (a, Some(d)),
                 None => (ad, None),
@@ -184,10 +186,10 @@ impl FromStr for Jid {
             if d.contains(':') {
                 return Err(invalid("excesso de dois-pontos"));
             }
-            jid.user = u.to_owned();
+            u.clone_into(&mut jid.user);
             jid.device = d.parse().map_err(|_| invalid("device não numérico"))?;
         } else {
-            jid.user = user.to_owned();
+            user.clone_into(&mut jid.user);
         }
         Ok(jid)
     }
@@ -205,6 +207,9 @@ pub fn status_broadcast_jid() -> Jid {
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

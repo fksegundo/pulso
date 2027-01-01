@@ -161,11 +161,12 @@ async fn comando_desconhecido_e_json_invalido_respondem_erro() {
 
 #[tokio::test]
 async fn envio_com_account_no_envelope() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
     let (_hub, sock, dir) = spawn_hub("env");
 
-    let mut c = ControlClient::connect(&sock).await.expect("connect");
+    let c = ControlClient::connect(&sock).await.expect("connect");
     // requisição crua com account inexistente deve falhar com erro, não panic
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let stream = tokio::net::UnixStream::connect(&sock)
         .await
         .expect("connect2");

@@ -1,5 +1,6 @@
-//! Servidor de controle: executa `Command`s contra um `AccountHub` e
-//! transmite eventos unificados. Compartilhado pelo desktop e pelo daemon
+//! Servidor de controle: executa `Command`s contra um `AccountHub`.
+//!
+//! Transmite eventos unificados. Compartilhado pelo desktop e pelo daemon
 //! do `pulso-cli` — cada requisição escolhe a conta por id/apelido ou cai
 //! na conta padrão.
 
@@ -66,7 +67,10 @@ impl ControlServer {
             } else if (meta.mode() & 0o1000) == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!("diretório pai {parent:?} não pertence ao usuário atual"),
+                    format!(
+                        "diretório pai {} não pertence ao usuário atual",
+                        parent.display()
+                    ),
                 ));
             }
         }
@@ -74,8 +78,8 @@ impl ControlServer {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
                 format!(
-                    "já existe um servidor de controle ativo em {:?}",
-                    self.socket_path
+                    "já existe um servidor de controle ativo em {}",
+                    self.socket_path.display()
                 ),
             ));
         }
@@ -175,12 +179,9 @@ async fn handle_conn(stream: UnixStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
             .await?;
             return Ok(());
         }
-        let line = match std::str::from_utf8(&buf) {
-            Ok(s) => s,
-            Err(_) => {
-                write_json(&mut write, &Response::failure(None, "UTF-8 inválido")).await?;
-                continue;
-            }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            write_json(&mut write, &Response::failure(None, "UTF-8 inválido")).await?;
+            continue;
         };
         if line.trim().is_empty() {
             continue;
@@ -520,31 +521,28 @@ async fn execute(ctx: &Ctx, account: Option<&str>, cmd: Command) -> Result<Value
         }
         Command::Backfill { chat } => {
             let backend = hub.backend(account).map_err(err)?;
-            match backend.as_whatsapp() {
-                Some(c) => {
-                    let msgs = backend
-                        .store()
-                        .messages_for_chat(&chat, 40, None)
-                        .map_err(|e| e.to_string())?;
-                    let oldest = msgs
-                        .last()
-                        .ok_or("chat sem mensagem âncora para backfill")?;
-                    rz_client::history::request_history_on_demand(
-                        c,
-                        &chat,
-                        &oldest.msg_id,
-                        oldest.from_me,
-                        oldest.ts,
-                        50,
-                    )
-                    .await
+            if let Some(c) = backend.as_whatsapp() {
+                let msgs = backend
+                    .store()
+                    .messages_for_chat(&chat, 40, None)
                     .map_err(|e| e.to_string())?;
-                    Ok(json!({ "requested": true }))
-                }
-                None => {
-                    let n = backend.backfill(&chat, 50).await.map_err(err)?;
-                    Ok(json!({ "imported": n }))
-                }
+                let oldest = msgs
+                    .last()
+                    .ok_or("chat sem mensagem âncora para backfill")?;
+                rz_client::history::request_history_on_demand(
+                    c,
+                    &chat,
+                    &oldest.msg_id,
+                    oldest.from_me,
+                    oldest.ts,
+                    50,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                Ok(json!({ "requested": true }))
+            } else {
+                let n = backend.backfill(&chat, 50).await.map_err(err)?;
+                Ok(json!({ "imported": n }))
             }
         }
         Command::Forward {
@@ -602,7 +600,13 @@ async fn execute(ctx: &Ctx, account: Option<&str>, cmd: Command) -> Result<Value
             let out: Vec<Value> = bundles
                 .into_iter()
                 .map(|(j, b)| {
-                    let hex: String = b.identity.iter().map(|x| format!("{x:02x}")).collect();
+                    let hex: String = {
+                        use std::fmt::Write as _;
+                        b.identity.iter().fold(String::new(), |mut acc, x| {
+                            let _ = write!(acc, "{x:02x}");
+                            acc
+                        })
+                    };
                     json!({ "jid": j.to_string(), "identity": hex })
                 })
                 .collect();

@@ -25,7 +25,7 @@ pub enum InstallKind {
     Binary,
 }
 
-/// Modo de execução atual: AppImage (via `$APPIMAGE`) ou binário direto.
+/// Modo de execução atual: `AppImage` (via `$APPIMAGE`) ou binário direto.
 pub fn current_install_kind() -> InstallKind {
     if std::env::var_os("APPIMAGE").is_some() {
         InstallKind::AppImage
@@ -83,11 +83,10 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
         return Ok(None);
     }
 
-    let html_url = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases/latest"));
+    let html_url = json.get("html_url").and_then(|v| v.as_str()).map_or_else(
+        || format!("https://github.com/{GITHUB_REPO}/releases/latest"),
+        String::from,
+    );
     let notes = json
         .get("body")
         .and_then(|v| v.as_str())
@@ -133,7 +132,7 @@ pub async fn check_latest_release() -> Result<Option<ReleaseInfo>, String> {
     }))
 }
 
-/// Baixa e substitui o AppImage ou binário atual. Só deve ser chamado após confirmação do usuário.
+/// Baixa e substitui o `AppImage` ou binário atual. Só deve ser chamado após confirmação do usuário.
 pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String> {
     let dl_url = info
         .download_url
@@ -228,7 +227,7 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
     std::fs::write(&downloaded, &bytes)
         .map_err(|e| format!("erro gravando arquivo baixado: {e}"))?;
 
-    let new_binary = if asset_name.ends_with(".tar.gz") || asset_name.ends_with(".tgz") {
+    let new_binary = if ends_with_ci(asset_name, ".tar.gz") || ends_with_ci(asset_name, ".tgz") {
         extract_binary_from_tar_gz(&downloaded, tmp_dir.path())?
     } else {
         downloaded
@@ -245,10 +244,20 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
     Ok(target)
 }
 
+/// Sufixo com comparação case-insensitive — assets de release variam a
+/// capitalização da extensão (`.AppImage`, `.tar.gz` vs `.TGZ`).
+fn ends_with_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
     let digest = Sha256::digest(data);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    digest.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
 }
 
 pub fn parse_expected_sha256(content: &str, asset_name: &str) -> Option<String> {
@@ -350,19 +359,19 @@ pub fn select_asset(
     match kind {
         InstallKind::AppImage => assets
             .iter()
-            .find(|(n, _)| n.ends_with(".AppImage") && matches_arch(n))
-            .or_else(|| assets.iter().find(|(n, _)| n.ends_with(".AppImage")))
+            .find(|(n, _)| ends_with_ci(n, ".appimage") && matches_arch(n))
+            .or_else(|| assets.iter().find(|(n, _)| ends_with_ci(n, ".appimage")))
             .cloned(),
         InstallKind::Binary => assets
             .iter()
             .find(|(n, _)| {
-                (n.ends_with(".tar.gz") || n.ends_with(".tgz"))
+                (ends_with_ci(n, ".tar.gz") || ends_with_ci(n, ".tgz"))
                     && n.to_lowercase().contains("linux")
                     && matches_arch(n)
             })
             .or_else(|| {
                 assets.iter().find(|(n, _)| {
-                    !n.ends_with(".AppImage") && !n.ends_with(".sha256") && matches_arch(n)
+                    !ends_with_ci(n, ".appimage") && !ends_with_ci(n, ".sha256") && matches_arch(n)
                 })
             })
             .cloned(),

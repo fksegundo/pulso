@@ -112,17 +112,19 @@ impl AccountRegistry {
     /// Resolve `id`, apelido ou `None` (padrão) para a entrada da conta.
     #[must_use]
     pub fn resolve(&self, id_or_label: Option<&str>) -> Option<&AccountEntry> {
-        match id_or_label {
-            None => self
-                .default_id
-                .as_ref()
-                .and_then(|id| self.entries.iter().find(|e| &e.id == id))
-                .or(self.entries.first()),
-            Some(needle) => self
-                .entries
-                .iter()
-                .find(|e| e.id == needle || e.label.eq_ignore_ascii_case(needle)),
-        }
+        id_or_label.map_or_else(
+            || {
+                self.default_id
+                    .as_ref()
+                    .and_then(|id| self.entries.iter().find(|e| &e.id == id))
+                    .or_else(|| self.entries.first())
+            },
+            |needle| {
+                self.entries
+                    .iter()
+                    .find(|e| e.id == needle || e.label.eq_ignore_ascii_case(needle))
+            },
+        )
     }
 
     /// Registra nova conta. Para telegram exige credenciais de API.
@@ -176,13 +178,12 @@ impl AccountRegistry {
         tg_api_hash: Option<String>,
     ) -> Result<AccountEntry> {
         if self.entries.iter().any(|e| e.db_path == db_path) {
-            return Err(HubError::AccountExists(format!("{db_path:?}")));
+            return Err(HubError::AccountExists(db_path.display().to_string()));
         }
         let id = generate_id();
         let media_dir = db_path
             .parent()
-            .map(|p| p.join("media"))
-            .unwrap_or_else(|| PathBuf::from("media"));
+            .map_or_else(|| PathBuf::from("media"), |p| p.join("media"));
         let entry = AccountEntry {
             id: id.clone(),
             label: label.to_string(),
@@ -249,7 +250,11 @@ fn generate_id() -> String {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    })
 }
 
 fn now() -> i64 {

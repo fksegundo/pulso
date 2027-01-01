@@ -1,6 +1,6 @@
-//! Sessão Double Ratchet 1:1: X3DH, envio, recebimento e chaves puladas.
+//! Sessão `Double Ratchet` 1:1: `X3DH`, envio, recebimento e chaves puladas.
 //!
-//! Limites do perfil WhatsApp: até 2000 chaves puladas por cadeia, 5 cadeias
+//! Limites do perfil `WhatsApp`: até 2000 chaves puladas por cadeia, 5 cadeias
 //! receptoras, limite de 2000 mensagens futuras (25000 para o próprio usuário).
 
 use prost::Message;
@@ -189,7 +189,7 @@ pub struct DecryptOutcome {
 }
 
 impl SessionState {
-    /// X3DH lado do iniciador (Alice), versão clássica curve25519.
+    /// `X3DH` lado do iniciador (Alice), versão clássica curve25519.
     ///
     /// Verifica a assinatura do prekey assinado antes de derivar qualquer coisa.
     #[allow(clippy::too_many_arguments)]
@@ -245,7 +245,7 @@ impl SessionState {
         })
     }
 
-    /// X3DH lado do respondedor (Bob), a partir de um PreKeySignalMessage.
+    /// `X3DH` lado do respondedor (Bob), a partir de um `PreKeySignalMessage`.
     #[allow(clippy::too_many_arguments)]
     pub fn initialize_responder(
         local_identity: &KeyPair,
@@ -287,7 +287,7 @@ impl SessionState {
     }
 
     /// Criptografa `plaintext`. Se houver prekey pendente, embala como
-    /// PreKeySignalMessage. Retorna os bytes e se é mensagem de prekey.
+    /// `PreKeySignalMessage`. Retorna os bytes e se é mensagem de prekey.
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<(Vec<u8>, bool)> {
         let sender = self.sender_chain.as_mut().ok_or(SignalError::MissingKey)?;
         let (index, seed) = sender.step()?;
@@ -329,7 +329,7 @@ impl SessionState {
         }
     }
 
-    /// Descriptografa um SignalMessage (sem envelope de prekey).
+    /// Descriptografa um `SignalMessage` (sem envelope de prekey).
     pub fn decrypt(&mut self, input: &[u8]) -> Result<Vec<u8>> {
         let (message, unsigned) = SignalMessage::decode(input)?;
         self.decrypt_message(&message, unsigned)
@@ -394,7 +394,7 @@ impl SessionState {
         })
     }
 
-    /// Descriptografa um PreKeySignalMessage, criando a sessão se necessário.
+    /// Descriptografa um `PreKeySignalMessage`, criando a sessão se necessário.
     ///
     /// `lookup` resolve os prekeys locais pelos IDs do envelope.
     pub fn decrypt_pre_key(
@@ -452,7 +452,7 @@ impl SessionState {
         }
 
         let mut candidate = record.clone();
-        let state = SessionState::initialize_responder(
+        let state = Self::initialize_responder(
             local_identity,
             local_registration,
             signed_pre_key,
@@ -667,7 +667,7 @@ fn chain_from_proto(p: pb::ChainState) -> Result<Chain> {
     })
 }
 
-/// Segredos iniciais X3DH: HKDF zero-salt sobre F || DH1..DH4, info WhisperText.
+/// Segredos iniciais `X3DH`: `HKDF` zero-salt sobre F || DH1..DH4, info `WhisperText`.
 fn x3dh_secrets(
     dh1: &[u8; 32],
     dh2: &[u8; 32],

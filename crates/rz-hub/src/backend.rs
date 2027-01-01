@@ -1,9 +1,9 @@
-//! `AccountBackend`: interface única sobre `rz_client::Client` (WhatsApp)
+//! `AccountBackend`: interface única sobre `rz_client::Client` (`WhatsApp`)
 //! e `rz_telegram::TgClient` (Telegram).
 //!
 //! Dispatch por enum em vez de trait objects: são exatamente duas
 //! plataformas e o compilador força cobertura exaustiva de cada operação.
-//! Identidades são strings opacas — JID no WhatsApp, `peer_key` no Telegram
+//! Identidades são strings opacas — JID no `WhatsApp`, `peer_key` no Telegram
 //! — e ids de mensagem serializam como texto em ambas.
 
 use rz_client::{Client as WaClient, Jid};
@@ -18,7 +18,7 @@ pub enum MediaKind {
     Image,
     Video,
     Audio,
-    /// Nota de voz (PTT no WhatsApp, voice no Telegram).
+    /// Nota de voz (PTT no `WhatsApp`, voice no Telegram).
     Voice,
     Document,
     Sticker,
@@ -89,19 +89,19 @@ impl AccountBackend {
 
     pub async fn disconnect(&self) {
         match self {
-            Self::WhatsApp(c) => c.disconnect().await,
+            Self::WhatsApp(c) => c.disconnect(),
             Self::Telegram(c) => c.disconnect().await,
         }
     }
 
     /// Logout: Telegram revoga a sessão no servidor (`auth.logOut`).
-    /// WhatsApp ainda não implementa o IQ de unpair no rz-client — aqui o
+    /// `WhatsApp` ainda não implementa o IQ de unpair no rz-client — aqui o
     /// logout local desconecta e limpa as credenciais, o que força novo
     /// pareamento na próxima conexão.
     pub async fn logout(&self) -> Result<()> {
         match self {
             Self::WhatsApp(c) => {
-                c.disconnect().await;
+                c.disconnect();
                 c.store().wipe_account()?;
             }
             Self::Telegram(c) => c.logout().await?,
@@ -322,7 +322,7 @@ impl AccountBackend {
         }
     }
 
-    /// Baixa a mídia de uma mensagem para o media_dir da conta.
+    /// Baixa a mídia de uma mensagem para o `media_dir` da conta.
     pub async fn download_media(&self, chat: &str, msg_id: &str) -> Result<String> {
         match self {
             Self::WhatsApp(c) => {
@@ -347,7 +347,7 @@ impl AccountBackend {
     // Busca/backfill e contatos
     // ------------------------------------------------------------------
 
-    /// Backfill sob demanda da nuvem — WhatsApp usa a âncora no chat;
+    /// Backfill sob demanda da nuvem — `WhatsApp` usa a âncora no chat;
     /// Telegram pagina `messages.getHistory`. Devolve mensagens novas.
     pub async fn backfill(&self, chat: &str, count: u32) -> Result<u32> {
         match self {
@@ -378,7 +378,7 @@ impl AccountBackend {
                 if digits.len() < 8 {
                     return Err(HubError::InvalidInput("número curto demais".into()));
                 }
-                let results = rz_client::check_numbers(c, &[digits.clone()]).await?;
+                let results = rz_client::check_numbers(c, std::slice::from_ref(&digits)).await?;
                 let found = results
                     .first()
                     .and_then(|r| r.jid.clone())
@@ -503,7 +503,7 @@ impl AccountBackend {
     // Eventos brutos por plataforma — o hub traduz para AccountEvent
     // ------------------------------------------------------------------
 
-    /// Receiver de eventos do WhatsApp (apenas plataforma whatsapp).
+    /// Receiver de eventos do `WhatsApp` (apenas plataforma whatsapp).
     #[must_use]
     pub fn wa_events(&self) -> Option<tokio::sync::broadcast::Receiver<rz_client::Event>> {
         match self {
@@ -521,7 +521,7 @@ impl AccountBackend {
         }
     }
 
-    /// Cliente WhatsApp subjacente — uso restrito a código de migração.
+    /// Cliente `WhatsApp` subjacente — uso restrito a código de migração.
     #[must_use]
     pub fn as_whatsapp(&self) -> Option<&WaClient> {
         match self {

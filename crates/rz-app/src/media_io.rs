@@ -17,8 +17,7 @@ pub const WAVEFORM_BARS: usize = 20;
 fn unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis())
 }
 
 pub fn fmt_mmss(secs: f64) -> String {
@@ -173,7 +172,7 @@ impl CameraStream {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(&bytes);
         }
-        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        let ok = child.wait().is_ok_and(|s| s.success());
         if ok && out.exists() {
             restrict_file_0600(&out);
             Ok(out)
@@ -269,7 +268,9 @@ fn extract_waveform(path: &str) -> Option<Vec<f32>> {
         return None;
     }
     let samples: Vec<f32> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
         .collect();
     let chunk_size = (samples.len() / WAVEFORM_BARS).max(1);
@@ -360,11 +361,7 @@ impl AudioRecorder {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if self.path.exists()
-            && std::fs::metadata(&self.path)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false)
-        {
+        if self.path.exists() && std::fs::metadata(&self.path).is_ok_and(|m| m.len() > 0) {
             Ok(self.path)
         } else {
             let _ = std::fs::remove_file(&self.path);
@@ -395,18 +392,25 @@ impl MediaPlayer {
         if same {
             return String::new();
         }
-        let is_video = path.ends_with(".mp4") || path.ends_with(".mov") || path.ends_with(".mkv");
-        let meta = if !is_video {
-            Some(probe_audio_meta(path))
-        } else {
+        let is_video = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ["mp4", "mov", "mkv"]
+                    .iter()
+                    .any(|x| ext.eq_ignore_ascii_case(x))
+            });
+        let meta = if is_video {
             None
+        } else {
+            Some(probe_audio_meta(path))
         };
         let mut cmd = Command::new("ffplay");
         cmd.args(["-autoexit", "-loglevel", "quiet"]);
         if !is_video {
             cmd.arg("-nodisp");
         }
-        match cmd
+        if let Ok(child) = cmd
             .arg("--")
             .arg(path)
             .stdin(Stdio::null())
@@ -414,17 +418,14 @@ impl MediaPlayer {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(child) => {
-                self.child = Some(child);
-                self.current_id = Some(msg_id.to_string());
-                self.started_at = Some(Instant::now());
-                self.duration_secs = meta.map(|m| m.duration_secs).unwrap_or(0.0);
-                msg_id.to_string()
-            }
-            Err(_) => {
-                let _ = Command::new("xdg-open").arg("--").arg(path).spawn();
-                String::new()
-            }
+            self.child = Some(child);
+            self.current_id = Some(msg_id.to_string());
+            self.started_at = Some(Instant::now());
+            self.duration_secs = meta.map_or(0.0, |m| m.duration_secs);
+            msg_id.to_string()
+        } else {
+            let _ = Command::new("xdg-open").arg("--").arg(path).spawn();
+            String::new()
         }
     }
 
@@ -514,12 +515,13 @@ fn restrict_file_0600(path: &Path) {
 }
 
 fn gif_cache_dir() -> PathBuf {
-    let base = std::env::var("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+    let base = std::env::var("XDG_CACHE_HOME").map_or_else(
+        |_| {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
             PathBuf::from(home).join(".cache")
-        });
+        },
+        PathBuf::from,
+    );
     let dir = base.join("pulso").join("gifs");
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
@@ -567,7 +569,7 @@ pub async fn search_gifs(query: &str) -> Result<Vec<GifResult>, String> {
 
     for part in html.split("https://media.tenor.com/").skip(1) {
         let end = part
-            .find(|c: char| matches!(c, '"' | '\'' | '\\' | '<' | '>' | ' ' | '\n' | '\r'))
+            .find(['"', '\'', '\\', '<', '>', ' ', '\n', '\r'])
             .unwrap_or(part.len());
         let rel = &part[..end];
         if !rel.contains('/') {
@@ -619,7 +621,7 @@ pub async fn search_gifs(query: &str) -> Result<Vec<GifResult>, String> {
     Ok(results)
 }
 
-/// Baixa os bytes MP4 de um GIF selecionado para envio via WhatsApp.
+/// Baixa os bytes MP4 de um GIF selecionado para envio via `WhatsApp`.
 pub async fn download_gif_mp4(url: &str) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (X11; Linux x86_64)")
@@ -643,7 +645,7 @@ pub fn list_local_stickers(media_dir: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut items: Vec<(SystemTime, PathBuf)> = entries
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .map(|e| e.path())
         .filter(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -652,15 +654,15 @@ pub fn list_local_stickers(media_dir: &Path) -> Vec<PathBuf> {
             }
             matches!(p.extension().and_then(|e| e.to_str()), Some("png" | "webp"))
         })
-        .filter_map(|p| {
+        .map(|p| {
             let mtime = std::fs::metadata(&p)
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(UNIX_EPOCH);
-            Some((mtime, p))
+            (mtime, p)
         })
         .collect();
-    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
     items.into_iter().take(24).map(|(_, p)| p).collect()
 }
 
@@ -690,8 +692,7 @@ pub fn image_to_webp_sticker(media_dir: &Path, path: &Path) -> Result<Vec<u8>, S
         ])
         .arg(&out)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     if !ok || !out.exists() {
         return Err("falha ao converter imagem para figurinha WebP".into());
     }
@@ -714,8 +715,7 @@ pub fn image_to_avatar_jpeg(media_dir: &Path, path: &Path) -> Result<Vec<u8>, St
         ])
         .arg(&out)
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     if !ok || !out.exists() {
         return Err("falha ao processar imagem de perfil".into());
     }
@@ -732,7 +732,7 @@ pub enum ClipboardImageSource {
     FilePath(PathBuf),
 }
 
-/// Imagem colada pronta para pré-visualização no Slint e envio via WhatsApp.
+/// Imagem colada pronta para pré-visualização no Slint e envio via `WhatsApp`.
 #[derive(Clone, Debug)]
 pub struct PastedImage {
     pub path: PathBuf,
@@ -760,15 +760,12 @@ fn pick_image_mime(types: &[&str]) -> Option<String> {
 }
 
 fn is_supported_image_ext(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif"
-            )
-        })
-        .unwrap_or(false)
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif"
+        )
+    })
 }
 
 fn percent_decode(input: &str) -> String {
@@ -919,9 +916,7 @@ fn detect_from_backend(use_wayland: bool) -> Option<ClipboardImageSource> {
 
 /// Verifica rapidamente se a área de transferência contém uma imagem (ou arquivo de imagem).
 pub fn detect_clipboard_image_source() -> Option<ClipboardImageSource> {
-    let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
+    let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let order = if prefer_wayland {
         [true, false]
     } else {
@@ -937,7 +932,6 @@ pub fn detect_clipboard_image_source() -> Option<ClipboardImageSource> {
 
 fn mime_for_ext(ext: &str) -> &'static str {
     match ext {
-        "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
@@ -966,8 +960,7 @@ fn transcode_bytes_to_png(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|o| o.status.success());
     let _ = std::fs::remove_file(&tmp);
     if ok && out.exists() {
         restrict_file_0600(&out);
@@ -1068,6 +1061,9 @@ pub fn read_clipboard_image(
 
 #[cfg(test)]
 mod tests {
+    // testes podem panicar — unwrap/expect são a forma idiomática de falhar
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use super::*;
 
     #[test]

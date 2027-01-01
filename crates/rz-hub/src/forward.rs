@@ -2,7 +2,7 @@
 //!
 //! Não existe "forward nativo" entre plataformas: a mídia mora na nuvem da
 //! conta de origem e precisa ser baixada e reenviada pela conta de destino.
-//! Texto é trivial; mídia usa o media_dir da conta de origem como staging.
+//! Texto é trivial; mídia usa o `media_dir` da conta de origem como staging.
 
 use crate::backend::MediaKind;
 use crate::error::{HubError, Result};
@@ -21,7 +21,7 @@ impl AccountHub {
     /// Encaminha mensagens de `(from_account, ids)` para `(to_account, to_chat)`.
     ///
     /// Funciona dentro da mesma conta, entre contas da mesma plataforma e
-    /// entre WhatsApp ↔ Telegram. Falhas individuais não abortam o lote —
+    /// entre `WhatsApp` ↔ Telegram. Falhas individuais não abortam o lote —
     /// cada mensagem reporta seu próprio resultado.
     pub async fn forward(
         &self,

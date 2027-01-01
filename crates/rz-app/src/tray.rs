@@ -1,4 +1,4 @@
-//! Ícone na bandeja do sistema (StatusNotifierItem / DBus via `ksni`).
+//! Ícone na bandeja do sistema (`StatusNotifierItem` / `DBus` via `ksni`).
 //! Permite fechar a janela para o segundo plano mantendo a sincronização e
 //! notificações ativas, com menu para reabrir ou sair completamente.
 
@@ -81,7 +81,6 @@ impl ksni::Tray for PulsoTray {
         use ksni::menu::StandardItem;
         let open_label = match self.lang {
             1 => "Open Pulso",
-            2 => "Abrir Pulso",
             _ => "Abrir Pulso",
         };
         let quit_label = match self.lang {
@@ -154,12 +153,12 @@ fn build_pulso_icon_argb32() -> Vec<u8> {
         for x in 0..W {
             let dx = x as f32 - 15.5;
             let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
+            let dist = dx.hypot(dy);
             if dist <= 14.5 {
                 let t = (y as f32 / 31.0).clamp(0.0, 1.0);
-                let r = (189.0 * (1.0 - t) + 105.0 * t) as u8;
-                let g = (147.0 * (1.0 - t) + 84.0 * t) as u8;
-                let b = (249.0 * (1.0 - t) + 184.0 * t) as u8;
+                let r = 105.0f32.mul_add(t, 189.0 * (1.0 - t)) as u8;
+                let g = 84.0f32.mul_add(t, 147.0 * (1.0 - t)) as u8;
+                let b = 184.0f32.mul_add(t, 249.0 * (1.0 - t)) as u8;
                 put(&mut data, x, y, 255, r, g, b);
             }
         }
