@@ -18,6 +18,8 @@ use crate::{AccountState, Platform};
 
 /// Conta viva: backend + estado observado + apelido.
 struct LiveAccount {
+    id: String,
+    platform: Platform,
     backend: AccountBackend,
     state: StdRwLock<AccountState>,
     label: String,
@@ -165,6 +167,9 @@ impl AccountHub {
     /// Instancia (ou reutiliza) o backend da conta e conecta.
     pub async fn connect_account(&self, id_or_label: Option<&str>) -> Result<()> {
         let live = self.ensure_live(id_or_label)?;
+        // a ponte de eventos exige contexto tokio e aqui sempre há um —
+        // cobre o caso da instanciação ter acontecido na thread da UI
+        self.ensure_bridge(&live);
         live.backend.connect().await
     }
 
@@ -402,20 +407,39 @@ impl AccountHub {
             }
         };
         let live = Arc::new(LiveAccount {
+            id: entry.id.clone(),
+            platform: entry.platform,
             backend,
             state: StdRwLock::new(AccountState::Disconnected),
             label: entry.label.clone(),
             cancel: StdRwLock::new(None),
         });
-        // task de tradução de eventos plataforma → unificados
-        let task = spawn_event_bridge(self.clone(), &entry, live.clone());
-        if let Ok(mut c) = live.cancel.write() {
-            *c = Some(task);
+        // a ponte de eventos usa tokio::spawn e por isso exige contexto de
+        // runtime: dentro de um (daemon, pulso-api) nasce na hora; fora
+        // (arranque na thread do Slint) fica pendente e connect_account a
+        // cria no primeiro connect — antes disso não há eventos a traduzir
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.ensure_bridge(&live);
         }
         if let Ok(mut live_map) = self.inner.live.write() {
             live_map.insert(entry.id, live.clone());
         }
         Ok(live)
+    }
+
+    /// Sobe a ponte de eventos da conta se ainda não existe ou morreu.
+    /// Requer contexto de runtime tokio no chamador.
+    fn ensure_bridge(&self, live: &Arc<LiveAccount>) {
+        let precisa = live.cancel.read().map_or(true, |c| {
+            c.as_ref().is_none_or(tokio::task::JoinHandle::is_finished)
+        });
+        if !precisa {
+            return;
+        }
+        let task = spawn_event_bridge(self.clone(), &live.id, live.platform, live.clone());
+        if let Ok(mut c) = live.cancel.write() {
+            *c = Some(task);
+        }
     }
 
     fn set_state(live: &Arc<LiveAccount>, state: AccountState) {
@@ -466,11 +490,11 @@ impl AccountHub {
 /// Atualiza o estado corrente da conta como efeito colateral.
 fn spawn_event_bridge(
     hub: AccountHub,
-    entry: &AccountEntry,
+    entry_id: &str,
+    platform: Platform,
     live: Arc<LiveAccount>,
 ) -> tokio::task::JoinHandle<()> {
-    let account = entry.id.clone();
-    let platform = entry.platform;
+    let account = entry_id.to_string();
     match platform {
         Platform::WhatsApp => {
             let Some(mut rx) = live.backend.wa_events() else {
