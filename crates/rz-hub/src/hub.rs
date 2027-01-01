@@ -371,7 +371,7 @@ impl AccountHub {
         }
         // abre o store dedicado da conta — flock exclusivo impede duas
         // instâncias na mesma conta, como mandam as regras de operação
-        let store = Arc::new(rz_store::Store::open(&entry.db_path)?);
+        let store = Arc::new(rz_store::Store::open_locked(&entry.db_path)?);
         std::fs::create_dir_all(&entry.media_dir)?;
         let backend = match entry.platform {
             Platform::WhatsApp => {
@@ -493,7 +493,7 @@ fn spawn_event_bridge(
                                     state: st,
                                 });
                             }
-                            if let Some(ev) = translate_wa(&account, platform, event) {
+                            if let Some(ev) = translate_wa_event(&account, platform, event) {
                                 hub.emit(ev);
                             }
                         }
@@ -546,7 +546,7 @@ fn spawn_event_bridge(
                                     state: st,
                                 });
                             }
-                            if let Some(ev) = translate_tg(&account, platform, event) {
+                            if let Some(ev) = translate_tg_event(&account, platform, event) {
                                 hub.emit(ev);
                             }
                         }

@@ -19,7 +19,7 @@ mod registry;
 pub use backend::{AccountBackend, BackendKind, MediaKind};
 pub use error::{HubError, Result};
 pub use event::{AccountEvent, UnifiedChat, UnifiedMessage};
-pub use hub::AccountHub;
+pub use hub::{translate_tg_event, translate_wa_event, AccountHub};
 pub use registry::{AccountEntry, AccountRegistry};
 
 /// Plataforma de uma conta/instância.

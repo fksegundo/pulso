@@ -329,29 +329,39 @@ fn main() -> anyhow::Result<()> {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(db_path);
-    // trava de instância única: flock sobrevive a kill -9 (o kernel solta
-    // quando o processo morre) — duas instâncias no mesmo banco corrompem
-    // o ratchet das sessões signal e nada mais descriptografa
-    let store = match Store::open_locked(&path) {
-        Ok(s) => Arc::new(s),
-        Err(rz_store::StoreError::Locked(lock_path)) => {
+    // o hub é o dono das contas: migra o banco legado in-place (sem copiar
+    // `.db` separado do `-wal`) e instancia o backend com flock exclusivo.
+    // Duas instâncias no mesmo banco corrompem o ratchet das sessões signal
+    // — o flock sobrevive a kill -9 porque o kernel solta a trava na morte.
+    let accounts_dir = path
+        .parent()
+        .map(|d| d.join("accounts"))
+        .unwrap_or_else(|| PathBuf::from("accounts"));
+    let hub = match rz_hub::AccountHub::open(&accounts_dir, Some(&path)) {
+        Ok(h) => std::sync::Arc::new(h),
+        Err(e) => return Err(anyhow::anyhow!("abrir registro de contas: {e}")),
+    };
+    let backend = match hub.backend(None) {
+        Ok(b) => b,
+        Err(rz_hub::HubError::Store(rz_store::StoreError::Locked(lock_path))) => {
             eprintln!(
                 "Pulso já está rodando com este banco ({lock_path:?}).\n\
                  Feche a outra instância primeiro — duas instâncias corrompem a sessão."
             );
             std::process::exit(1);
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(anyhow::anyhow!("instanciar conta padrão: {e}")),
     };
+    // a UI ainda é mono-conta nesta etapa: opera sobre o backend padrão,
+    // que para instalações existentes é a conta migrada in-place
+    let Some(client) = backend.as_whatsapp().cloned() else {
+        return Err(anyhow::anyhow!(
+            "conta padrão não é WhatsApp — a UI multi-conta chega na próxima etapa"
+        ));
+    };
+    let store = std::sync::Arc::clone(client.store());
+    let media_dir = client.media_dir().to_path_buf();
     let settings = Arc::new(std::sync::Mutex::new(AppSettings::load(&store)));
-    // mídia explicitamente por conta: <dir do banco>/media — para a instalação
-    // padrão é o mesmo caminho de antes (~/.local/share/rustzap/media), então
-    // arquivos já baixados continuam válidos sem cópia.
-    let media_dir = path
-        .parent()
-        .map(|d| d.join("media"))
-        .unwrap_or_else(|| PathBuf::from("media"));
-    let client = Client::new(Arc::clone(&store), media_dir.clone())?;
     client.set_auto_download_media(
         settings
             .lock()
@@ -539,7 +549,7 @@ fn main() -> anyhow::Result<()> {
                 let _ = notice_tx2.send(what.to_string());
             }),
         );
-        match server.spawn(client.clone()) {
+        match server.spawn(std::sync::Arc::clone(&hub)) {
             Ok(_) => tracing::info!("controle NDJSON ativo"),
             Err(e) => tracing::warn!("controle NDJSON indisponível: {e}"),
         }
@@ -1605,6 +1615,7 @@ fn main() -> anyhow::Result<()> {
         let client = client_mp.clone();
         let rt = rt_mp.clone();
         let notice = notice_mp.clone();
+        let md_ma_inner = md_ma.clone();
         std::thread::spawn(move || {
             let Some(path) = rfd::FileDialog::new()
                 .set_title("Escolher foto de perfil")
@@ -1613,7 +1624,7 @@ fn main() -> anyhow::Result<()> {
             else {
                 return;
             };
-            match media_io::image_to_avatar_jpeg(&md_ma, &path) {
+            match media_io::image_to_avatar_jpeg(&md_ma_inner, &path) {
                 Ok(jpeg) => {
                     rt.spawn(async move {
                         match rz_client::avatar::set_profile_picture(&client, &jpeg).await {
@@ -2473,6 +2484,7 @@ fn main() -> anyhow::Result<()> {
         let client = client_st2.clone();
         let rt = rt_st2.clone();
         let notice = notice_st2.clone();
+        let md_sp_inner = md_sp.clone();
         std::thread::spawn(move || {
             let Some(path) = rfd::FileDialog::new()
                 .set_title("Escolher imagem para figurinha")
@@ -2481,7 +2493,7 @@ fn main() -> anyhow::Result<()> {
             else {
                 return;
             };
-            match media_io::image_to_webp_sticker(&md_sp, &path) {
+            match media_io::image_to_webp_sticker(&md_sp_inner, &path) {
                 Ok(webp) => {
                     rt.spawn(async move {
                         let Ok(jid) = jid.parse() else { return };
