@@ -1331,7 +1331,7 @@ fn main() -> anyhow::Result<()> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        MSG_PAGE_LIMIT.store(80, std::sync::atomic::Ordering::Relaxed);
+        MSG_PAGE_LIMIT.store(35, std::sync::atomic::Ordering::Relaxed);
         if let Some(app) = weak2.upgrade() {
             app.set_chat_loading_older(false);
             app.set_reply_text(SharedString::from(""));
@@ -1343,6 +1343,16 @@ fn main() -> anyhow::Result<()> {
             app.set_chat_search_count(SharedString::from(""));
             app.set_highlighted_msg_id(SharedString::from(""));
             app.set_group_feedback(SharedString::from(""));
+            // Limpa resultado de IA da conversa anterior para não ficar preso ao trocar de chat
+            app.set_ai_panel_open(false);
+            app.set_ai_loading(false);
+            app.set_ai_result_text(SharedString::from(""));
+            app.set_ai_result_has_image(false);
+            app.set_ai_result_error(SharedString::from(""));
+            app.set_ai_security_warning(SharedString::from(""));
+            app.set_ai_assistant_prompt(SharedString::from(""));
+            app.set_ai_assistant_caption(SharedString::from(""));
+            app.set_ai_provider_label(SharedString::from(""));
         }
         let account = account.to_string();
         let jid_string = jid.to_string();
@@ -1366,14 +1376,26 @@ fn main() -> anyhow::Result<()> {
             app.set_current_chat_read_only(store.chat_is_read_only(&jid_string));
             app.set_slash_palette_open(false);
         }
-        // marca como lida: zera contador e atualiza lista + abas de conta imediatamente
-        let _ = store.chat_set_unread(&jid_string, 0);
+        // só recarrega lista de conversas/abas se havia não-lidas nesta conversa
+        let had_unread = store
+            .chats_with_meta()
+            .ok()
+            .and_then(|list| list.into_iter().find(|c| c.jid == jid_string))
+            .is_some_and(|c| c.unread > 0);
+        if had_unread {
+            let _ = store.chat_set_unread(&jid_string, 0);
+            if let Some(app) = weak2.upgrade() {
+                let active = app.get_active_account().to_string();
+                reload_chats(&app, &acc_sel, &active, &ui_filter());
+                reload_account_tabs(&app, &acc_sel);
+            }
+        }
+        // só calcula cruzamento com outras contas se o painel lateral de perfil estiver aberto
         if let Some(app) = weak2.upgrade() {
-            let active = app.get_active_account().to_string();
-            reload_chats(&app, &acc_sel, &active, &ui_filter());
-            reload_account_tabs(&app, &acc_sel);
-            let cur_name = chat_display_name(&store, &jid);
-            populate_profile_other_accounts(&app, &acc_sel, &account, &jid, &cur_name);
+            if app.get_profile_panel_open() {
+                let cur_name = chat_display_name(&store, &jid);
+                populate_profile_other_accounts(&app, &acc_sel, &account, &jid, &cur_name);
+            }
         }
         let send_receipts = settings::AppSettings::load(&store).send_read_receipts;
         let backend = acc_sel.backend(&account);
@@ -2129,6 +2151,34 @@ fn main() -> anyhow::Result<()> {
         if let Some(app) = weak_aic.upgrade() {
             app.set_ai_loading(false);
             app.set_ai_result_error(SharedString::from("Consulta cancelada."));
+        }
+    });
+
+    // Limpar completamente o estado do Modal/Painel Assistente de IA
+    let weak_aiclr = weak.clone();
+    let ai_sess_clr = Arc::clone(&ai_session);
+    app.on_ai_clear(move || {
+        {
+            let mut s = ai_sess_clr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.cancel_request();
+            s.turns.clear();
+            s.last_prompt.clear();
+            s.last_text.clear();
+            s.last_image_path = None;
+            s.chat_context.clear();
+        }
+        if let Some(app) = weak_aiclr.upgrade() {
+            app.set_ai_loading(false);
+            app.set_ai_assistant_prompt(SharedString::from(""));
+            app.set_ai_assistant_caption(SharedString::from(""));
+            app.set_ai_result_text(SharedString::from(""));
+            app.set_ai_result_has_image(false);
+            app.set_ai_result_error(SharedString::from(""));
+            app.set_ai_security_warning(SharedString::from(""));
+            app.set_ai_provider_label(SharedString::from(""));
+            app.set_ai_panel_open(false);
         }
     });
 
@@ -4369,6 +4419,7 @@ fn main() -> anyhow::Result<()> {
     let cc_av = Arc::clone(&current_chat);
     let acc_av = Arc::clone(&accounts);
     let rt_av = rt_handle.clone();
+    let weak_av = weak.clone();
     app.on_refresh_contact_avatar(move || {
         let (cur_acc, jid) = cc_av
             .lock()
@@ -4376,6 +4427,10 @@ fn main() -> anyhow::Result<()> {
             .clone();
         if jid.is_empty() {
             return;
+        }
+        if let (Some(app), Some(st)) = (weak_av.upgrade(), acc_av.store(&cur_acc)) {
+            let cur_name = chat_display_name(&st, &jid);
+            populate_profile_other_accounts(&app, &acc_av, &cur_acc, &jid, &cur_name);
         }
         if let Some(client) = acc_av.wa(&cur_acc) {
             rt_av.spawn(async move {
@@ -6638,8 +6693,10 @@ fn main() -> anyhow::Result<()> {
                                 let items: Vec<GifItem> = list
                                     .into_iter()
                                     .filter_map(|g| {
-                                        let thumb =
-                                            slint::Image::load_from_path(&g.thumb_path).ok()?;
+                                        let thumb = load_cached_image(
+                                            &g.thumb_path.to_string_lossy(),
+                                            160,
+                                        )?;
                                         Some(GifItem {
                                             mp4_url: SharedString::from(g.mp4_url),
                                             thumb,
@@ -7291,7 +7348,7 @@ fn decode_downscaled_image(path: &std::path::Path, max_dim: u32) -> Option<slint
     let img = image::load_from_memory(&bytes).ok()?;
     let (w, h) = (img.width(), img.height());
     let rgba = if max_dim > 0 && (w > max_dim || h > max_dim) {
-        let resized = img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle);
+        let resized = img.resize(max_dim, max_dim, image::imageops::FilterType::Nearest);
         resized.to_rgba8()
     } else {
         img.to_rgba8()
@@ -8769,7 +8826,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
         .clear();
     let limit = MSG_PAGE_LIMIT
         .load(std::sync::atomic::Ordering::Relaxed)
-        .max(80) as u32;
+        .max(35) as u32;
     let mut msgs = store
         .messages_for_chat(chat_jid, limit, None)
         .unwrap_or_default();

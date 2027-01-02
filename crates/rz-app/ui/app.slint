@@ -2437,6 +2437,7 @@ export component AppWindow inherits Window {
     callback ai-test-connection(string, string, string, string, string, string, string, string);
     callback ai-assistant-run(int, bool, string);
     callback ai-cancel();
+    callback ai-clear();
     callback ai-insert-composer();
     callback ai-retry();
     callback ai-refine(string);
@@ -11535,6 +11536,26 @@ export component AppWindow inherits Window {
                                     color: Theme.fg-muted;
                                     font-size: 11.5px;
                                     overflow: elide;
+                                }
+                            }
+                            if root.ai-assistant-prompt != "" || root.ai-result-text != "" || root.ai-result-has-image || root.ai-result-error != "": Rectangle {
+                                height: 28px;
+                                width: aam-clr-t.preferred-width + 18px;
+                                border-radius: 8px;
+                                background: aam-clr.has-hover ? Theme.elevated : Theme.canvas;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                aam-clr := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.ai-clear(); }
+                                }
+                                aam-clr-t := Text {
+                                    text: "Limpar";
+                                    color: Theme.fg-secondary;
+                                    font-size: 11.5px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
                                 }
                             }
                             Rectangle {
