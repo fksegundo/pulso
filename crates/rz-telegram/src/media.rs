@@ -226,7 +226,7 @@ impl TgClient {
     pub async fn send_photo(&self, chat: &str, data: &[u8], caption: &str) -> Result<i32> {
         let file = self.upload_file(data, "photo.jpg").await?;
         let media = Object::new("inputMediaUploadedPhoto").field("file", file);
-        self.send_media(chat, media, caption).await
+        self.send_media(chat, "image", media, caption).await
     }
 
     /// Envia documento/arquivo genérico com nome e mime.
@@ -246,7 +246,7 @@ impl TgClient {
             .field("file", file)
             .field("mime_type", mime)
             .field("attributes", attrs);
-        self.send_media(chat, media, caption).await
+        self.send_media(chat, "document", media, caption).await
     }
 
     /// Envia vídeo MP4 com metadados — sem eles o cliente do destinatário
@@ -275,7 +275,7 @@ impl TgClient {
             .field("file", file)
             .field("mime_type", "video/mp4")
             .field("attributes", attrs);
-        self.send_media(chat, media, caption).await
+        self.send_media(chat, "video", media, caption).await
     }
 
     /// Envia áudio/voz. `voice` usa o flag do atributo para nota de voz.
@@ -302,7 +302,8 @@ impl TgClient {
             .field("file", file)
             .field("mime_type", if voice { "audio/ogg" } else { "audio/mpeg" })
             .field("attributes", attrs);
-        self.send_media(chat, media, caption).await
+        let kind = if voice { "voice" } else { "audio" };
+        self.send_media(chat, kind, media, caption).await
     }
 
     /// Envia sticker webp.
@@ -322,7 +323,7 @@ impl TgClient {
             .field("file", file)
             .field("mime_type", "image/webp")
             .field("attributes", attrs);
-        self.send_media(chat, media, "").await
+        self.send_media(chat, "sticker", media, "").await
     }
 
     /// Envia GIF: MP4 com atributo animated, espelhando o truque do `WhatsApp`.
@@ -338,10 +339,16 @@ impl TgClient {
             .field("file", file)
             .field("mime_type", "video/mp4")
             .field("attributes", attrs);
-        self.send_media(chat, media, caption).await
+        self.send_media(chat, "gif", media, caption).await
     }
 
-    async fn send_media(&self, chat: &str, media: Object, caption: &str) -> Result<i32> {
+    async fn send_media(
+        &self,
+        chat: &str,
+        kind: &str,
+        media: Object,
+        caption: &str,
+    ) -> Result<i32> {
         let peer = self.input_peer(chat)?;
         let random = {
             let mut b = [0u8; 8];
@@ -351,6 +358,45 @@ impl TgClient {
         let query = api::messages_send_media(peer, media, caption, random);
         let result = self.invoke(&query).await?;
         let msg_id = crate::messages::extract_sent_id_pub(&result).unwrap_or(0);
+        let mut ingested = false;
+        if let Some(updates) = result.get_vector("updates") {
+            for u in updates {
+                if let Value::Object(obj) = u {
+                    if obj.name == "updateNewMessage" || obj.name == "updateNewChannelMessage" {
+                        if let Some(Value::Object(msg)) = obj.get("message") {
+                            crate::updates::ingest_message_pub(self, msg, chat);
+                            ingested = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !ingested && msg_id > 0 {
+            let me = self
+                .store()
+                .tg_session()
+                .ok()
+                .flatten()
+                .and_then(|s| s.user_id)
+                .map(|id| rz_store::tg_peer_key("user", id))
+                .unwrap_or_default();
+            let stored = rz_store::StoredMessage {
+                chat_jid: chat.to_string(),
+                msg_id: msg_id.to_string(),
+                sender: me,
+                ts: now_unix(),
+                from_me: true,
+                kind: kind.to_string(),
+                body: (!caption.is_empty()).then(|| caption.to_string()),
+                raw: None,
+                media_path: None,
+                status: "sent".into(),
+                quoted_id: None,
+                quoted_body: None,
+                reactions: None,
+            };
+            let _ = self.store().insert_message(&stored);
+        }
         let _ = self.store().upsert_chat(chat, None, now_unix());
         Ok(msg_id)
     }

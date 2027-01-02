@@ -20,7 +20,7 @@ mod registry;
 pub use backend::{AccountBackend, BackendKind, MediaKind};
 pub use error::{HubError, Result};
 pub use event::{AccountEvent, UnifiedChat, UnifiedMessage};
-pub use forward::{forward_between, ForwardOutcome};
+pub use forward::{forward_between, forward_between_in_chat, ForwardOutcome};
 pub use hub::{translate_tg_event, translate_wa_event, AccountHub};
 pub use registry::{suggest_color, AccountEntry, AccountRegistry};
 

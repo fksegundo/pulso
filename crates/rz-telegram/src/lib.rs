@@ -65,6 +65,8 @@ pub struct TgMessageEvent {
     pub ts: i64,
     pub from_me: bool,
     pub text: Option<String>,
+    /// Tipo normalizado da mensagem (`text`, `image`, `video`, `audio`, `sticker`, `document`, `media`).
+    pub kind: String,
     /// Mensagem tem mídia — download sob demanda.
     pub has_media: bool,
 }
@@ -76,6 +78,12 @@ pub enum TgEvent {
     /// Token de login por QR — renderizar `tg://login?token=...`.
     QrToken(String),
     Message(TgMessageEvent),
+    /// Mensagem editada em um chat.
+    MessageEdited {
+        chat: String,
+        msg_id: i32,
+        body: String,
+    },
     /// Mensagens apagadas em um chat.
     MessagesDeleted {
         chat: String,

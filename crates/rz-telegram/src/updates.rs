@@ -272,6 +272,7 @@ fn process_short_message(client: &TgClient, obj: &Object) {
         ts: obj.get_i64("date").unwrap_or(0),
         from_me: obj.bool_field("out"),
         text: obj.get_str("message").map(str::to_string),
+        kind: "text".into(),
         has_media: false,
     };
     persist_message_event(client, &event, "text");
@@ -311,6 +312,7 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
         ts: msg.get_i64("date").unwrap_or(0),
         from_me: msg.bool_field("out"),
         text: msg.get_str("message").map(str::to_string),
+        kind: media_kind.to_string(),
         has_media: media_kind != "text",
     };
     if let Some(media) = media_obj {
@@ -318,6 +320,7 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
     }
     capture_tg_mentions(client, &event.chat, event.msg_id, msg);
     if edited {
+        let body = event.text.clone().unwrap_or_default();
         if let Some(text) = &event.text {
             let _ = client.store().message_edit_body_in_chat(
                 &event.chat,
@@ -325,10 +328,15 @@ fn ingest_message_impl(client: &TgClient, msg: &Object, edited: bool, chat_hint:
                 text,
             );
         }
+        client.emit(TgEvent::MessageEdited {
+            chat: event.chat,
+            msg_id: event.msg_id,
+            body,
+        });
     } else {
         persist_message_event(client, &event, media_kind);
+        client.emit(TgEvent::Message(event));
     }
-    client.emit(TgEvent::Message(event));
 }
 
 /// peer key canônico de um objeto peerUser/peerChat/peerChannel.

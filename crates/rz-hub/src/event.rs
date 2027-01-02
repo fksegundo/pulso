@@ -105,6 +105,28 @@ pub enum AccountEvent {
         msg_id: String,
         emoji: String,
     },
+    /// Recibo de entrega/leitura recebido.
+    Receipt {
+        account: String,
+        platform: Platform,
+        chat: String,
+        msg_id: String,
+        receipt_type: String,
+    },
+    /// Indicador de presença (online/digitando/gravando).
+    Presence {
+        account: String,
+        platform: Platform,
+        chat: String,
+        sender: String,
+        state: String,
+    },
+    /// Erro durante pareamento.
+    PairError {
+        account: String,
+        platform: Platform,
+        reason: String,
+    },
     ChatInvalidated {
         account: String,
         platform: Platform,

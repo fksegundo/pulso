@@ -6267,7 +6267,9 @@ fn main() -> anyhow::Result<()> {
                             T::ChatInvalidated => {
                                 dirty_chats = true;
                             }
-                            T::MessagesDeleted { .. } | T::AvatarReady { .. } => {
+                            T::MessageEdited { .. }
+                            | T::MessagesDeleted { .. }
+                            | T::AvatarReady { .. } => {
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && !cur.is_empty() {
                                     if let (Some(st), Some(md)) =
