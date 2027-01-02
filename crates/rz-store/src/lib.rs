@@ -160,6 +160,13 @@ CREATE TABLE IF NOT EXISTS tg_peers (
 );
 CREATE INDEX IF NOT EXISTS idx_tg_peers_username ON tg_peers(username COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_tg_peers_phone ON tg_peers(phone);
+CREATE TABLE IF NOT EXISTS message_transcriptions (
+    chat_jid TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    transcript TEXT NOT NULL,
+    updated_ts INTEGER NOT NULL,
+    PRIMARY KEY (chat_jid, msg_id)
+);
 UPDATE chats
    SET last_ts = COALESCE((SELECT MAX(ts) FROM messages WHERE messages.chat_jid = chats.jid), 0)
  WHERE last_ts = 0
@@ -246,31 +253,19 @@ pub struct Store {
 
 impl Store {
     /// Abre o banco com trava exclusiva: duas instâncias no mesmo banco
-    /// corrompem o ratchet Signal. O `flock` é do inode e o kernel o solta
-    /// mesmo com `kill -9`. Nunca apague `<db>.lock` com instância viva.
+    /// corrompem o ratchet Signal. O `flock` (Unix) / `LockFileEx` (Windows)
+    /// é liberado automaticamente pelo kernel quando o processo morre.
+    /// Nunca apague `<db>.lock` com instância viva.
     #[allow(unsafe_code)]
     #[allow(clippy::used_underscore_binding)] // _lock é guard RAII: escrito uma vez, segurado pela vida do Store
     pub fn open_locked(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 ensure_private_dir(parent)?;
             }
         }
         let lock_path = path.with_extension("lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(StoreError::Io)?;
-        restrict_file_0600(&lock_path);
-        // SAFETY: fd válido enquanto `lock_file` vive
-        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(StoreError::Locked(lock_path));
-        }
+        let lock_file = acquire_exclusive_lock(&lock_path)?;
         let mut store = Self::open(path)?;
         store._lock = Some(lock_file);
         Ok(store)
@@ -893,6 +888,90 @@ impl Store {
             "INSERT INTO chats (jid, pinned, last_ts) VALUES (?1, ?2, 0)
              ON CONFLICT(jid) DO UPDATE SET pinned = ?2",
             params![jid, pinned as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Lista conversas com metadados de fixação e silenciamento, ordenadas
+    /// por `pinned DESC, last_ts DESC`.
+    pub fn chats_with_meta(&self) -> Result<Vec<ChatMetaRow>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT jid, name, last_ts, unread, pinned, mute_until FROM chats
+             ORDER BY pinned DESC, last_ts DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ChatMetaRow {
+                jid: row.get(0)?,
+                name: row.get(1)?,
+                last_ts: row.get(2)?,
+                unread: row.get(3)?,
+                pinned: row.get::<_, i64>(4)? != 0,
+                mute_until: row.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(std::result::Result::ok).collect())
+    }
+
+    /// Retorna `(pinned, mute_until)` da conversa (ou `(false, 0)` se ausente).
+    pub fn chat_meta(&self, jid: &str) -> Result<(bool, i64)> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = conn
+            .query_row(
+                "SELECT pinned, mute_until FROM chats WHERE jid = ?1",
+                params![jid],
+                |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or((false, 0)))
+    }
+
+    /// Indica se as notificações da conversa estão silenciadas no instante `now_ts`.
+    pub fn chat_is_muted(&self, jid: &str, now_ts: i64) -> bool {
+        self.chat_meta(jid)
+            .is_ok_and(|(_, mute_until)| mute_until > now_ts)
+    }
+
+    /// Recupera transcrição em cache de uma mensagem de áudio.
+    pub fn get_transcription(&self, chat_jid: &str, msg_id: &str) -> Result<Option<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(conn
+            .query_row(
+                "SELECT transcript FROM message_transcriptions WHERE chat_jid = ?1 AND msg_id = ?2",
+                params![chat_jid, msg_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Persiste a transcrição em cache de uma mensagem de áudio.
+    pub fn save_transcription(
+        &self,
+        chat_jid: &str,
+        msg_id: &str,
+        transcript: &str,
+        updated_ts: i64,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO message_transcriptions (chat_jid, msg_id, transcript, updated_ts)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(chat_jid, msg_id) DO UPDATE SET
+                 transcript = excluded.transcript,
+                 updated_ts = excluded.updated_ts",
+            params![chat_jid, msg_id, transcript, updated_ts],
         )?;
         Ok(())
     }
@@ -1832,6 +1911,17 @@ pub struct ChatSummary {
 /// Linha agregada de conversa: (jid, nome, ts da última, não-lidas).
 pub type ChatRow = (String, Option<String>, i64, u32);
 
+/// Linha de conversa com metadados de fixação e silenciamento.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ChatMetaRow {
+    pub jid: String,
+    pub name: Option<String>,
+    pub last_ts: i64,
+    pub unread: u32,
+    pub pinned: bool,
+    pub mute_until: i64,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StoredMessage {
     pub chat_jid: String,
@@ -1899,6 +1989,70 @@ fn build_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn acquire_exclusive_lock(lock_path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(StoreError::Io)?;
+    restrict_file_0600(lock_path);
+    // SAFETY: fd válido enquanto `lock_file` vive
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(StoreError::Locked(lock_path.to_path_buf()));
+    }
+    Ok(lock_file)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn acquire_exclusive_lock(lock_path: &Path) -> Result<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(StoreError::Io)?;
+    // SAFETY: OVERLAPPED é POD zerado e o handle pertence a `lock_file` vivo
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            lock_file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &raw mut overlapped,
+        )
+    };
+    if ok == 0 {
+        return Err(StoreError::Locked(lock_path.to_path_buf()));
+    }
+    Ok(lock_file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn acquire_exclusive_lock(lock_path: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock_path)
+        .map_err(StoreError::Io)
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(StoreError::Io)?;
     #[cfg(unix)]
@@ -1917,6 +2071,8 @@ fn restrict_file_0600(path: &Path) {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn restrict_sqlite_files(db_path: &Path) {
@@ -2117,5 +2273,57 @@ mod tests {
             updated: 0,
         };
         assert_eq!(channel.display_name().as_deref(), Some("Canal Teste"));
+    }
+
+    #[test]
+    fn chats_with_meta_ordena_fixados_primeiro_e_respeita_mute() {
+        let store = Store::open_memory().unwrap();
+        store
+            .upsert_chat("a@s.whatsapp.net", Some("Antiga"), 100)
+            .unwrap();
+        store
+            .upsert_chat("b@s.whatsapp.net", Some("Recente"), 500)
+            .unwrap();
+        store.chat_set_pinned("a@s.whatsapp.net", true).unwrap();
+        store.chat_set_mute("b@s.whatsapp.net", 1000).unwrap();
+
+        let rows = store.chats_with_meta().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].jid, "a@s.whatsapp.net");
+        assert!(rows[0].pinned);
+        assert_eq!(rows[1].jid, "b@s.whatsapp.net");
+        assert_eq!(rows[1].mute_until, 1000);
+        assert!(store.chat_is_muted("b@s.whatsapp.net", 999));
+        assert!(!store.chat_is_muted("b@s.whatsapp.net", 1000));
+        assert!(!store.chat_is_muted("a@s.whatsapp.net", 500));
+    }
+
+    #[test]
+    fn transcription_cache_roundtrip() {
+        let store = Store::open_memory().unwrap();
+        assert_eq!(
+            store.get_transcription("c@s.whatsapp.net", "m1").unwrap(),
+            None
+        );
+        store
+            .save_transcription("c@s.whatsapp.net", "m1", "olá mundo", 1234)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_transcription("c@s.whatsapp.net", "m1")
+                .unwrap()
+                .as_deref(),
+            Some("olá mundo")
+        );
+        store
+            .save_transcription("c@s.whatsapp.net", "m1", "olá atualizado", 1235)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_transcription("c@s.whatsapp.net", "m1")
+                .unwrap()
+                .as_deref(),
+            Some("olá atualizado")
+        );
     }
 }

@@ -154,6 +154,30 @@ pub fn messages_get_dialogs(offset_peer: Object, limit: i32) -> Object {
 }
 
 #[must_use]
+pub fn messages_toggle_dialog_pin(peer: Object, pinned: bool) -> Object {
+    let dialog_peer = Object::new("inputDialogPeer").field("peer", peer);
+    Object::new("messages.toggleDialogPin")
+        .flag("pinned", pinned)
+        .field("peer", dialog_peer)
+}
+
+#[must_use]
+pub fn account_update_notify_settings(peer: Object, mute_until: i32) -> Object {
+    let notify_peer = Object::new("inputNotifyPeer").field("peer", peer);
+    let settings = Object::new("inputPeerNotifySettings").field("mute_until", mute_until);
+    Object::new("account.updateNotifySettings")
+        .field("peer", notify_peer)
+        .field("settings", settings)
+}
+
+#[must_use]
+pub fn messages_transcribe_audio(peer: Object, msg_id: i32) -> Object {
+    Object::new("messages.transcribeAudio")
+        .field("peer", peer)
+        .field("msg_id", msg_id)
+}
+
+#[must_use]
 pub fn messages_get_history(peer: Object, offset_id: i32, limit: i32) -> Object {
     Object::new("messages.getHistory")
         .field("peer", peer)

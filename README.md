@@ -5,7 +5,7 @@
 <h1 align="center">Pulso</h1>
 
 <p align="center">
-  <strong>Native Linux WhatsApp &amp; Telegram desktop client built with Rust &amp; Slint.</strong><br/>
+  <strong>Native WhatsApp &amp; Telegram desktop client for Linux, Windows &amp; macOS built with Rust &amp; Slint.</strong><br/>
   Zero Electron. Pure native performance. Dracula-inspired UI.
 </p>
 
@@ -57,14 +57,16 @@
 - **Native & Lightweight**: Written in Rust with a hardware-accelerated [Slint](https://slint.dev/) UI (Skia) and local SQLite + FTS5 storage — no Electron, no Chromium.
 - **End-to-End Encryption**: Custom sans-IO implementation of the Noise handshake, X3DH, Double Ratchet, and Group Sender Keys.
 - **Full Messaging Experience**:
-  - 1:1 chats and groups with delivery/read ticks (`✓` / `✓✓`), typing indicators, and online presence
+  - 1:1 chats and groups with delivery/read ticks (`✓` / `✓✓`), typing indicators, online presence, and **`@` mentions resolved to user names with clickable profile links**
+  - **Pin chats to the top** (including across the unified *All* inbox, with Telegram remote sync) and **mute notifications per chat** (8 hours, 1 week, or always) via context menu or chat header
   - Reply, edit, react, pin, multi-message forward, copy (full or partial text selection), delete for me, and delete for everyone
-  - Rich media: images, videos, documents, stickers, GIFs, inline voice notes with waveform playback, and microphone/camera capture
-  - WhatsApp Status (Stories) viewer and publisher
+  - **Rich media**: larger media previews with inline video player, documents, GIFs, microphone/camera capture, **animated stickers (WebP/WebM)**, and **stickers with audio** (inline unmute button)
+  - **On-Demand Audio Transcription (Hybrid)**: click *✦ Transcribe* without playing the voice note — with configurable language (Auto, PT, EN, ES, or ISO code), SQLite cache, native Telegram RPC, **OpenRouter** (`:free` or custom models), Groq/OpenAI API, and pure-Rust **offline local Whisper** (`candle`)
+  - Larger WhatsApp Status (Stories) viewer and publisher with *Unseen* filtering and continuous next-unseen navigation
 - **Multilingual Interface**: Instant live switching between **English**, **Português**, and **Español** in Settings.
-- **System Tray & Background Sync**: Close to the Linux system tray while keeping sync and desktop notifications running in the background.
+- **System Tray & Clickable Notifications**: Close to the system tray (Linux DBus/SNI & Windows) while keeping sync and desktop notifications running — clicking a notification on KDE Plasma/Linux brings Pulso to focus and jumps straight to the message.
 - **Search & Contact Sharing**: Global message search, in-chat search, WhatsApp contact lookup by name or number, and clickable vCard contact sharing.
-- **Safe Built-in Updater**: Checks [GitHub Releases](https://github.com/fksegundo/pulso/releases) for new versions and **always asks for your permission** before downloading and updating your AppImage or standalone binary.
+- **Safe Built-in Updater**: Checks [GitHub Releases](https://github.com/fksegundo/pulso/releases) for new versions and **always asks for your permission** before downloading and updating (AppImage/tar.gz on Linux, `.exe` on Windows, `.dmg` on macOS).
 - **Multi-Account & Multi-Messenger**: Connect several WhatsApp **and Telegram** accounts at the same time — each with its own database, session, and media storage. Per-account sidebar tabs plus a unified "All" inbox with platform badges, `Ctrl+0..9` tab switching, cross-account forwarding (including WhatsApp ↔ Telegram), aggregated global search, and a full account manager in Settings → Accounts.
 - **Native Telegram Protocol**: Custom sans-IO implementation of MTProto 2.0 (`rz-tl` + `rz-mtproto`: Type Language codec, AES-256-IGE, 2048-bit Diffie-Hellman, SRP 2FA) with QR, phone+code, cloud-password and bot-token login — no Telegram SDK or TDLib.
 - **Command-Line Interface (`pulso-cli`)**: Run a lightweight headless daemon (zero GUI dependencies) or control a running Pulso Desktop instance via Unix socket, with `--json` output and real-time NDJSON event streaming (`listen`) for scripts and local AI agents.
@@ -85,9 +87,22 @@ chmod +x Pulso-*-x86_64.AppImage
 
 Download `pulso-*-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/fksegundo/pulso/releases/latest), extract, and run `./pulso`.
 
+### Windows (`.exe` Installer or Portable `.zip`)
+
+Download `Pulso-*-x86_64-setup.exe` (per-user installer, no admin UAC required, includes `pulso.exe` and `pulso-cli.exe`) or the portable `pulso-*-windows-x86_64.zip` from [GitHub Releases](https://github.com/fksegundo/pulso/releases/latest).
+
+### macOS (Apple Silicon `.dmg` or `.tar.gz`)
+
+Download `Pulso-*-macos-arm64.dmg` from [GitHub Releases](https://github.com/fksegundo/pulso/releases/latest), open the disk image, and drag **Pulso.app** to **Applications** (or extract `pulso-*-macos-arm64.tar.gz`). On first launch (unsigned open-source build), clear Gatekeeper quarantine:
+
+```bash
+xattr -cr /Applications/Pulso.app
+open /Applications/Pulso.app
+```
+
 ### Build from Source
 
-Requires Rust (`rust-toolchain.toml` specifies the toolchain) and standard Linux graphics/audio development libraries (Skia/Wayland/X11/OpenGL). Optional runtime tools: `ffmpeg` / `ffplay` (video thumbnails & audio playback), `wl-copy` or `xclip` (clipboard).
+Requires Rust (`rust-toolchain.toml` specifies the toolchain), `protoc`, and platform graphics development libraries (Skia/Wayland/X11/OpenGL on Linux; MSVC on Windows; Xcode Command Line Tools on macOS). Optional runtime tools: `ffmpeg` / `ffplay` (video thumbnails, audio playback, and local voice transcription decoding).
 
 ```bash
 git clone https://github.com/fksegundo/pulso.git
@@ -150,9 +165,9 @@ Then add the account from the **+** tab button in the sidebar, `pulso-cli accoun
 | `crates/rz-mtproto` | MTProto 2.0: AES-256-IGE, DH-2048 auth key, SRP 2FA, session framing (sans-IO) |
 | `crates/rz-client` | WhatsApp connection, QR pairing, messaging, app state sync, media |
 | `crates/rz-telegram` | Async Telegram client: auth (QR/phone/2FA/bot), updates, media, groups |
-| `crates/rz-store` | SQLite persistence for keys, chats, messages, Telegram sessions/peers, FTS5 search, and `flock` lock |
-| `crates/rz-hub` | Multi-account unification: `AccountBackend`, registry, cross-platform forwarding |
-| `crates/rz-control` | NDJSON control protocol (server & client) over Unix domain socket |
+| `crates/rz-store` | SQLite persistence for keys, chats, messages, transcripts, Telegram sessions/peers, FTS5 search, and exclusive lock (`flock` / `LockFileEx`) |
+| `crates/rz-hub` | Multi-account unification: `AccountBackend`, registry, pin/mute, and cross-platform forwarding |
+| `crates/rz-control` | NDJSON control protocol (server & client) over Unix domain socket / Windows Named Pipe |
 | `crates/pulso-cli` | Headless daemon and command-line interface for automation & local agents |
 | `crates/rz-app` | Slint desktop UI, i18n, account tabs, settings, media I/O, and updater |
 

@@ -14,6 +14,37 @@ pub const CAM_H: u32 = 480;
 const CAM_FRAME_BYTES: usize = (CAM_W as usize) * (CAM_H as usize) * 4;
 pub const WAVEFORM_BARS: usize = 20;
 
+/// Cria um `Command` que no Windows não abre janela preta de console (`CREATE_NO_WINDOW`).
+pub fn hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Abre um arquivo local ou URL no aplicativo padrão do sistema operacional.
+pub fn open_with_os(target: &str) {
+    #[cfg(windows)]
+    {
+        let _ = hidden_command("cmd")
+            .args(["/C", "start", "", target])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(target).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
 fn unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -311,26 +342,18 @@ pub struct AudioRecorder {
 impl AudioRecorder {
     pub fn start(media_dir: &Path) -> Result<Self, String> {
         let path = private_outgoing_dir(media_dir).join(format!("pulso-voice-{}.ogg", unix_ms()));
-        let child = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-loglevel",
-                "quiet",
-                "-f",
-                "pulse",
-                "-i",
-                "default",
-                "-ac",
-                "1",
-                "-ar",
-                "48000",
-                "-c:a",
-                "libopus",
-                "-b:a",
-                "32k",
-            ])
+        let mut cmd = hidden_command("ffmpeg");
+        cmd.args(["-y", "-loglevel", "quiet"]);
+        #[cfg(windows)]
+        cmd.args(["-f", "dshow", "-i", "audio=default"]);
+        #[cfg(target_os = "macos")]
+        cmd.args(["-f", "avfoundation", "-i", ":0"]);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        cmd.args(["-f", "pulse", "-i", "default"]);
+        let child = cmd
+            .args(["-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k"])
             .arg(&path)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -348,10 +371,11 @@ impl AudioRecorder {
     }
 
     pub fn stop(mut self) -> Result<PathBuf, String> {
-        let pid = self.child.id() as libc::pid_t;
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::kill(pid, libc::SIGINT);
+        // Envia 'q' pelo stdin para o ffmpeg encerrar e gravar o trailer OGG
+        // de forma limpa tanto no Linux quanto no Windows (sem SIGINT).
+        if let Some(mut stdin) = self.child.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
         }
         for _ in 0..30 {
             match self.child.try_wait() {
@@ -424,7 +448,7 @@ impl MediaPlayer {
             self.duration_secs = meta.map_or(0.0, |m| m.duration_secs);
             msg_id.to_string()
         } else {
-            let _ = Command::new("xdg-open").arg("--").arg(path).spawn();
+            open_with_os(path);
             String::new()
         }
     }
@@ -512,6 +536,8 @@ fn restrict_file_0600(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn gif_cache_dir() -> PathBuf {

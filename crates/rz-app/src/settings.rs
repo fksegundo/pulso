@@ -29,6 +29,16 @@ pub struct AppSettings {
     pub language: i32,
     /// Baixa mídias recebidas automaticamente em segundo plano.
     pub auto_download_media: bool,
+    /// Modo de transcrição de áudio: 0 = Híbrido, 1 = Local Offline, 2 = API Externa.
+    pub stt_mode: i32,
+    /// Endpoint compatível com OpenAI/Groq `/v1/audio/transcriptions`.
+    pub stt_api_url: String,
+    /// Chave da API de transcrição (armazenada localmente em `kv`).
+    pub stt_api_key: String,
+    /// Modelo da API de transcrição (ex.: `whisper-large-v3-turbo` ou `whisper-1`).
+    pub stt_api_model: String,
+    /// Idioma preferencial da transcrição (`pt`, `en`, `es` ou vazio para automático).
+    pub stt_language: String,
 }
 
 impl Default for AppSettings {
@@ -46,6 +56,11 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             language: detect_system_language(),
             auto_download_media: true,
+            stt_mode: 0,
+            stt_api_url: "https://api.groq.com/openai/v1/audio/transcriptions".into(),
+            stt_api_key: String::new(),
+            stt_api_model: "whisper-large-v3-turbo".into(),
+            stt_language: "pt".into(),
         }
     }
 }
@@ -105,6 +120,25 @@ impl AppSettings {
         if let Some(v) = get_bool(store, "cfg:auto_download_media") {
             s.auto_download_media = v;
         }
+        if let Some(v) = get_i32(store, "cfg:stt_mode") {
+            s.stt_mode = v.clamp(0, 2);
+        }
+        if let Some(v) = get_str(store, "cfg:stt_api_url") {
+            if !v.is_empty() {
+                s.stt_api_url = v;
+            }
+        }
+        if let Some(v) = get_str(store, "cfg:stt_api_key") {
+            s.stt_api_key = v;
+        }
+        if let Some(v) = get_str(store, "cfg:stt_api_model") {
+            if !v.is_empty() {
+                s.stt_api_model = v;
+            }
+        }
+        if let Some(v) = get_str(store, "cfg:stt_language") {
+            s.stt_language = v;
+        }
         s
     }
 
@@ -137,6 +171,62 @@ impl AppSettings {
         self.language = lang.clamp(0, 2);
         set_i32(store, "cfg:language", self.language);
     }
+
+    /// Atualiza o modo de transcrição de áudio (0 = Híbrido, 1 = Local, 2 = API).
+    pub fn set_stt_mode(&mut self, store: &Store, mode: i32) {
+        self.stt_mode = mode.clamp(0, 2);
+        set_i32(store, "cfg:stt_mode", self.stt_mode);
+    }
+
+    /// Atualiza apenas o idioma da transcrição (valendo para Whisper local e APIs).
+    pub fn set_stt_language(&mut self, store: &Store, language: &str) {
+        self.stt_language = language.trim().to_ascii_lowercase();
+        set_str(store, "cfg:stt_language", &self.stt_language);
+    }
+
+    /// Atualiza os parâmetros da API de transcrição (URL, chave, modelo, idioma).
+    pub fn set_stt_api_config(
+        &mut self,
+        store: &Store,
+        url: &str,
+        key: &str,
+        model: &str,
+        language: &str,
+    ) {
+        let u = url.trim();
+        if !u.is_empty() {
+            self.stt_api_url = u.to_string();
+            set_str(store, "cfg:stt_api_url", &self.stt_api_url);
+        }
+        self.stt_api_key = key.trim().to_string();
+        set_str(store, "cfg:stt_api_key", &self.stt_api_key);
+        let m = model.trim();
+        if !m.is_empty() {
+            self.stt_api_model = m.to_string();
+            set_str(store, "cfg:stt_api_model", &self.stt_api_model);
+        }
+        self.stt_language = language.trim().to_string();
+        set_str(store, "cfg:stt_language", &self.stt_language);
+    }
+
+    pub fn transcribe_config(&self) -> crate::transcribe::TranscribeConfig {
+        crate::transcribe::TranscribeConfig {
+            mode: self.stt_mode,
+            api_url: self.stt_api_url.clone(),
+            api_key: self.stt_api_key.clone(),
+            api_model: self.stt_api_model.clone(),
+            language: self.stt_language.clone(),
+        }
+    }
+}
+
+fn get_str(store: &Store, key: &str) -> Option<String> {
+    let bytes = store.kv_get(key).ok().flatten()?;
+    String::from_utf8(bytes).ok()
+}
+
+fn set_str(store: &Store, key: &str, value: &str) {
+    let _ = store.kv_set(key, value.as_bytes());
 }
 
 fn get_bool(store: &Store, key: &str) -> Option<bool> {

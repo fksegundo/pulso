@@ -1,7 +1,11 @@
-//! Pulso — cliente `WhatsApp` desktop nativo em Rust + Slint.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Pulso — cliente `WhatsApp` & Telegram desktop nativo em Rust + Slint.
 
 mod media_io;
+mod notifications;
 mod settings;
+mod sticker_anim;
+mod transcribe;
 mod tray;
 mod updater;
 mod video_player;
@@ -37,6 +41,8 @@ struct UiChat {
     preview: String,
     ts: i64,
     unread: i32,
+    pinned: bool,
+    muted: bool,
     last_from_me: bool,
     last_status: String,
 }
@@ -100,52 +106,60 @@ impl Accounts {
 }
 
 /// Garante ícone e entrada `.desktop` em `~/.local/share` para que o Wayland/KDE
-/// exiba o ícone do Pulso na barra de tarefas (casando por `xdg_app_id = "pulso"`).
+/// exiba o ícone do Pulso na barra de tarefas e associe cliques em notificações.
 fn ensure_desktop_integration() {
-    let data_home = std::env::var("XDG_DATA_HOME").map_or_else(
-        |_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-            PathBuf::from(home).join(".local/share")
-        },
-        PathBuf::from,
-    );
-    let icon_dir = data_home.join("icons/hicolor/scalable/apps");
-    let app_dir = data_home.join("applications");
-    let _ = std::fs::create_dir_all(&icon_dir);
-    let _ = std::fs::create_dir_all(&app_dir);
-
-    let icon_path = icon_dir.join("pulso.svg");
-    let _ = std::fs::write(&icon_path, include_bytes!("../assets/pulso-icon.svg"));
-
-    let exe = std::env::current_exe()
-        .map_or_else(|_| "rz-app".into(), |p| p.to_string_lossy().into_owned());
-    let desktop = format!(
-        "[Desktop Entry]\n\
-         Type=Application\n\
-         Name=Pulso\n\
-         Comment=Cliente WhatsApp desktop nativo\n\
-         Exec={exe}\n\
-         Icon={}\n\
-         Terminal=false\n\
-         Categories=Network;InstantMessaging;\n\
-         StartupWMClass=pulso\n",
-        icon_path.to_string_lossy()
-    );
-    let _ = std::fs::write(app_dir.join("pulso.desktop"), desktop);
-}
-
-fn db_path() -> PathBuf {
-    let dirs = std::env::var("XDG_DATA_HOME")
-        .map_or_else(
+    #[cfg(target_os = "linux")]
+    {
+        let data_home = std::env::var("XDG_DATA_HOME").map_or_else(
             |_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let home = std::env::var("HOME")
+                    .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
                 PathBuf::from(home).join(".local/share")
             },
             PathBuf::from,
-        )
-        .join("rustzap");
-    let _ = std::fs::create_dir_all(&dirs);
-    dirs.join("rustzap.db")
+        );
+        let icon_dir = data_home.join("icons/hicolor/scalable/apps");
+        let app_dir = data_home.join("applications");
+        let _ = std::fs::create_dir_all(&icon_dir);
+        let _ = std::fs::create_dir_all(&app_dir);
+
+        let icon_path = icon_dir.join("pulso.svg");
+        let _ = std::fs::write(&icon_path, include_bytes!("../assets/pulso-icon.svg"));
+
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "rz-app".into(), |p| p.to_string_lossy().into_owned());
+        let desktop = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=Pulso\n\
+             Comment=Cliente WhatsApp e Telegram desktop nativo\n\
+             Exec={exe}\n\
+             Icon={}\n\
+             Terminal=false\n\
+             Categories=Network;InstantMessaging;\n\
+             StartupWMClass=pulso\n",
+            icon_path.to_string_lossy()
+        );
+        let _ = std::fs::write(app_dir.join("pulso.desktop"), desktop);
+    }
+}
+
+fn db_path() -> PathBuf {
+    let p = rz_control::default_db_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    p
+}
+
+fn models_dir() -> PathBuf {
+    let p = db_path();
+    let dir = p
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("models");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 fn now_ts() -> i64 {
@@ -154,16 +168,77 @@ fn now_ts() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// `tm` local do timestamp — `localtime_r` é thread-safe ao contrário de
-/// localtime, que compartilha buffer estático entre threads
+#[derive(Clone, Copy)]
+struct LocalTm {
+    tm_year: i32,
+    tm_mon: i32,
+    tm_mday: i32,
+    tm_yday: i32,
+    tm_hour: i32,
+    tm_min: i32,
+}
+
+#[cfg(unix)]
 #[allow(unsafe_code)]
-fn local_tm(ts: i64) -> libc::tm {
+fn local_tm(ts: i64) -> LocalTm {
     let t = ts as libc::time_t;
     // SAFETY: libc::tm é POD e será totalmente preenchido por localtime_r.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: ponteiros válidos e thread-safe (localtime_r).
     unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
-    tm
+    LocalTm {
+        tm_year: tm.tm_year,
+        tm_mon: tm.tm_mon,
+        tm_mday: tm.tm_mday,
+        tm_yday: tm.tm_yday,
+        tm_hour: tm.tm_hour,
+        tm_min: tm.tm_min,
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn local_tm(ts: i64) -> LocalTm {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    // Windows FILETIME: intervalos de 100ns desde 1601-01-01 (11644473600s antes de 1970-01-01)
+    let ticks = (ts.saturating_add(11_644_473_600)).max(0) as u64 * 10_000_000;
+    let utc = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe {
+        FileTimeToSystemTime(&raw const utc, &raw mut utc_st);
+        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &raw const utc_st, &raw mut st);
+    }
+    let year = i32::from(st.wYear);
+    let mon = i32::from(st.wMonth).saturating_sub(1);
+    let mday = i32::from(st.wDay);
+    LocalTm {
+        tm_year: year - 1900,
+        tm_mon: mon,
+        tm_mday: mday,
+        tm_yday: mon * 31 + mday,
+        tm_hour: i32::from(st.wHour),
+        tm_min: i32::from(st.wMinute),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_tm(ts: i64) -> LocalTm {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    LocalTm {
+        tm_year: 70 + (days / 365) as i32,
+        tm_mon: ((days % 365) / 30) as i32,
+        tm_mday: ((days % 30) + 1) as i32,
+        tm_yday: (days % 365) as i32,
+        tm_hour: (secs / 3600) as i32,
+        tm_min: ((secs % 3600) / 60) as i32,
+    }
 }
 
 fn same_local_day(a: i64, b: i64) -> bool {
@@ -337,42 +412,52 @@ fn load_chats_one(
     } else {
         MAX_SEARCH_CHATS
     };
-    if let Ok(chats) = store.chats() {
-        let mut candidates: Vec<(String, Option<String>, i64, u32)> = Vec::new();
-        for (jid, name, last_ts, unread) in chats {
-            if jid == "status@broadcast" {
+    let now = now_ts();
+    if let Ok(chats) = store.chats_with_meta() {
+        let mut candidates: Vec<rz_store::ChatMetaRow> = Vec::new();
+        for c in chats {
+            if c.jid == "status@broadcast" {
                 continue;
             }
-            if needle.is_empty() && chat_filter != 1 && last_ts == 0 {
+            if needle.is_empty() && chat_filter != 1 && c.last_ts == 0 && !c.pinned {
                 continue;
             }
-            if unread > 0 {
-                total_unread = total_unread.saturating_add(unread as i32);
+            if c.unread > 0 {
+                total_unread = total_unread.saturating_add(c.unread as i32);
             }
-            if chat_filter == 1 && unread == 0 {
+            if chat_filter == 1 && c.unread == 0 {
                 continue;
             }
-            let is_tg_megagroup = jid.starts_with("tg:channel:")
+            let is_tg_megagroup = c.jid.starts_with("tg:channel:")
                 && store
-                    .kv_get(&format!("tg:is_group:{jid}"))
+                    .kv_get(&format!("tg:is_group:{}", c.jid))
                     .ok()
                     .flatten()
                     .is_some_and(|v| v == b"1");
-            let is_group = jid.ends_with("@g.us") || jid.starts_with("tg:chat:") || is_tg_megagroup;
-            let is_channel = jid.ends_with("@newsletter")
-                || (jid.starts_with("tg:channel:") && !is_tg_megagroup);
+            let is_group =
+                c.jid.ends_with("@g.us") || c.jid.starts_with("tg:chat:") || is_tg_megagroup;
+            let is_channel = c.jid.ends_with("@newsletter")
+                || (c.jid.starts_with("tg:channel:") && !is_tg_megagroup);
             if chat_filter == 2 && !is_group {
                 continue;
             }
             if chat_filter == 3 && !is_channel {
                 continue;
             }
-            candidates.push((jid, name, last_ts, unread));
+            candidates.push(c);
         }
-        // ordena por recência antes de fazer queries de nome/preview
-        candidates.sort_by_key(|(_, _, ts, _)| std::cmp::Reverse(*ts));
+        // fixadas sempre no topo, depois por recência
+        candidates.sort_by_key(|c| (!c.pinned, std::cmp::Reverse(c.last_ts)));
         let mut added = 0usize;
-        for (jid, name, last_ts, unread) in candidates {
+        for c in candidates {
+            let rz_store::ChatMetaRow {
+                jid,
+                name,
+                last_ts,
+                unread,
+                pinned,
+                mute_until,
+            } = c;
             if added >= max_items {
                 has_more = true;
                 break;
@@ -422,6 +507,8 @@ fn load_chats_one(
                 preview: clean_preview,
                 ts: last_ts,
                 unread: unread as i32,
+                pinned,
+                muted: mute_until > now,
                 last_from_me,
                 last_status,
             });
@@ -477,7 +564,7 @@ fn load_chats(
         total_unread += acc_unread;
         has_more |= acc_more;
     }
-    out.sort_by_key(|c| -c.ts);
+    out.sort_by_key(|c| (!c.pinned, std::cmp::Reverse(c.ts)));
     if chat_filter != 1 && out.len() > page_limit {
         out.truncate(page_limit);
         has_more = true;
@@ -698,7 +785,11 @@ fn notify_tg(
     account: &str,
     accounts: &Accounts,
     show_preview: bool,
+    click_tx: &std_mpsc::Sender<notifications::NotificationTarget>,
 ) {
+    if store.chat_is_muted(&msg.chat, now_ts()) {
+        return;
+    }
     let label = accounts
         .entry(account)
         .map_or_else(|| account.to_string(), |e| e.label);
@@ -714,10 +805,16 @@ fn notify_tg(
     } else {
         "Nova mensagem".into()
     };
-    let _ = notify_rust::Notification::new()
-        .summary(&format!("[TG · {label}] {chat_name}"))
-        .body(&body)
-        .show();
+    notifications::show_message_notification(
+        &format!("[TG · {label}] {chat_name}"),
+        &body,
+        notifications::NotificationTarget {
+            account: account.to_string(),
+            chat_jid: msg.chat.clone(),
+            msg_id: msg.msg_id.to_string(),
+        },
+        click_tx.clone(),
+    );
 }
 
 /// Abre uma ponte de eventos para cada conta ainda sem ponte: whatsapp e
@@ -1017,8 +1114,15 @@ fn main() -> anyhow::Result<()> {
         app.set_cfg_reopen_last_chat(cfg.reopen_last_chat);
         app.set_cfg_minimize_to_tray(cfg.minimize_to_tray);
         app.set_cfg_language(cfg.language);
+        app.set_cfg_stt_mode(cfg.stt_mode);
+        app.set_cfg_stt_api_url(SharedString::from(cfg.stt_api_url.as_str()));
+        app.set_cfg_stt_api_key(SharedString::from(cfg.stt_api_key.as_str()));
+        app.set_cfg_stt_api_model(SharedString::from(cfg.stt_api_model.as_str()));
+        app.set_cfg_stt_language(SharedString::from(cfg.stt_language.as_str()));
         app.global::<I18n>().set_lang(cfg.language);
     }
+    // canal de cliques em notificações desktop (KDE Plasma / Linux)
+    let (notif_click_tx, notif_click_rx) = std_mpsc::channel::<notifications::NotificationTarget>();
     // primeiro uso abre no onboarding (idioma → plataforma) em vez de cair
     // direto no pareamento whatsapp em português
     app.set_onboarding_open(first_run);
@@ -1710,6 +1814,270 @@ fn main() -> anyhow::Result<()> {
     app.on_video_modal_close(move || {
         sv_vm_close.stop(Some(&weak_vm_close));
     });
+
+    // Áudio de figurinhas (botão unmute/mute): toca somente o áudio sem abrir modal de vídeo
+    let mp_sticker = Arc::clone(&media_player);
+    let weak_sticker = weak.clone();
+    app.on_play_sticker_audio(move |msg_id, path| {
+        let path_str = path.to_string();
+        if path_str.is_empty() || !std::path::Path::new(&path_str).exists() {
+            return;
+        }
+        let now_playing = mp_sticker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .toggle(msg_id.as_str(), path_str.as_str());
+        if let Some(app) = weak_sticker.upgrade() {
+            app.set_playing_msg_id(SharedString::from(now_playing.as_str()));
+            if now_playing.is_empty() {
+                app.set_playing_progress(0.0);
+                app.set_playing_time(SharedString::from(""));
+            }
+        }
+    });
+
+    // Fixar / desafixar conversa (topo da lista + sync remoto no Telegram)
+    let acc_pin = Arc::clone(&accounts);
+    let weak_pin = weak.clone();
+    let rt_pin = rt_handle.clone();
+    let notice_pin = notice_tx.clone();
+    app.on_chat_toggle_pin(move |account, jid| {
+        let acc = account.to_string();
+        let jid_s = jid.to_string();
+        if acc.is_empty() || jid_s.is_empty() {
+            return;
+        }
+        let Some(store_p) = acc_pin.store(&acc) else {
+            return;
+        };
+        let (was_pinned, _) = store_p.chat_meta(&jid_s).unwrap_or((false, 0));
+        let next = !was_pinned;
+        let _ = store_p.chat_set_pinned(&jid_s, next);
+        if let Some(app) = weak_pin.upgrade() {
+            if app.get_current_chat_account().as_str() == acc.as_str()
+                && app.get_current_chat_jid().as_str() == jid_s.as_str()
+            {
+                app.set_current_chat_pinned(next);
+            }
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_pin, &active, &ui_filter());
+        }
+        let hub_p = Arc::clone(&acc_pin.hub);
+        let notice = notice_pin.clone();
+        rt_pin.spawn(async move {
+            let _ = hub_p.set_chat_pinned(Some(&acc), &jid_s, next).await;
+            let _ = notice.send("reload-chats".to_string());
+        });
+    });
+
+    // Silenciar / ativar notificações de uma conversa (0 = ativar, >0 = segundos, -1 = sempre)
+    let acc_mute = Arc::clone(&accounts);
+    let weak_mute = weak.clone();
+    let rt_mute = rt_handle.clone();
+    let notice_mute = notice_tx.clone();
+    app.on_chat_set_mute(move |account, jid, secs| {
+        let acc = account.to_string();
+        let jid_s = jid.to_string();
+        if acc.is_empty() || jid_s.is_empty() {
+            return;
+        }
+        let Some(store_m) = acc_mute.store(&acc) else {
+            return;
+        };
+        let until = match secs.cmp(&0) {
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Less => i64::MAX,
+            std::cmp::Ordering::Greater => now_ts().saturating_add(i64::from(secs)),
+        };
+        let _ = store_m.chat_set_mute(&jid_s, until);
+        if let Some(app) = weak_mute.upgrade() {
+            if app.get_current_chat_account().as_str() == acc.as_str()
+                && app.get_current_chat_jid().as_str() == jid_s.as_str()
+            {
+                app.set_current_chat_muted(until > now_ts());
+            }
+            let active = app.get_active_account().to_string();
+            reload_chats(&app, &acc_mute, &active, &ui_filter());
+        }
+        let hub_m = Arc::clone(&acc_mute.hub);
+        let notice = notice_mute.clone();
+        rt_mute.spawn(async move {
+            let _ = hub_m.set_chat_mute(Some(&acc), &jid_s, until).await;
+            let _ = notice.send("reload-chats".to_string());
+        });
+    });
+
+    // Transcrição de áudio sob demanda (Híbrido: TG nativo -> API -> Whisper Local Offline)
+    let acc_tr = Arc::clone(&accounts);
+    let cc_tr = Arc::clone(&current_chat);
+    let cfg_tr = Arc::clone(&settings);
+    let rt_tr = rt_handle.clone();
+    let weak_tr = weak.clone();
+    let notice_tr = notice_tx.clone();
+    app.on_transcribe_audio(move |msg_id, path| {
+        let mid = msg_id.to_string();
+        let path_str = path.to_string();
+        let (acc, chat_jid) = cc_tr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if acc.is_empty() || chat_jid.is_empty() || mid.is_empty() {
+            return;
+        }
+        let Some(store_t) = acc_tr.store(&acc) else {
+            return;
+        };
+        // já existe em cache?
+        if let Ok(Some(_)) = store_t.get_transcription(&chat_jid, &mid) {
+            if let Some(app) = weak_tr.upgrade() {
+                let md = acc_tr.media_dir(&acc).unwrap_or_default();
+                load_messages_into(&app, &store_t, &md, &chat_jid);
+            }
+            return;
+        }
+        {
+            let mut set = TRANSCRIBING_MSGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !set.insert(mid.clone()) {
+                return;
+            }
+        }
+        if let Some(app) = weak_tr.upgrade() {
+            let md = acc_tr.media_dir(&acc).unwrap_or_default();
+            load_messages_into(&app, &store_t, &md, &chat_jid);
+        }
+
+        let stt_cfg = cfg_tr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transcribe_config();
+        let backend = acc_tr.backend(&acc);
+        let notice = notice_tr.clone();
+        rt_tr.spawn(async move {
+            let mut resolved: Option<String> = None;
+            let mut last_err: Option<String> = None;
+
+            // 1. Modo híbrido no Telegram: tenta RPC nativo `messages.transcribeAudio`
+            if stt_cfg.mode == 0 {
+                if let Some(AccountBackend::Telegram(ref tg)) = backend {
+                    if let Ok(num_id) = mid.parse::<i32>() {
+                        match tg.transcribe_audio(&chat_jid, num_id).await {
+                            Ok(Some(text)) => {
+                                if !text.trim().is_empty() {
+                                    resolved = Some(text);
+                                }
+                            }
+                            Ok(None) => {
+                                // pendente — aguarda breve updateTranscribedAudio
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                if let Ok(Some(t)) = store_t.get_transcription(&chat_jid, &mid) {
+                                    resolved = Some(t);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    "TG transcribeAudio indisponível, usando fallback: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Garante o arquivo de áudio em disco (baixando sob demanda sem reproduzir)
+            if resolved.is_none() {
+                let mut audio_path = PathBuf::from(&path_str);
+                if !audio_path.exists() {
+                    if let Some(ref b) = backend {
+                        if let Ok(downloaded) = b.download_media(&chat_jid, &mid).await {
+                            audio_path = PathBuf::from(downloaded);
+                        }
+                    }
+                }
+                if audio_path.exists() {
+                    let use_api = stt_cfg.mode == 2
+                        || (stt_cfg.mode == 0 && !stt_cfg.effective_api_key().is_empty());
+                    if use_api {
+                        match transcribe::transcribe_via_api(&audio_path, &stt_cfg).await {
+                            Ok(t) => resolved = Some(t),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if resolved.is_none() && stt_cfg.mode != 2 {
+                        let notice_s = notice.clone();
+                        match transcribe::transcribe_local_whisper(
+                            &audio_path,
+                            &models_dir(),
+                            &stt_cfg.language,
+                            move |status| {
+                                let _ = notice_s.send(format!("toast:{status}"));
+                            },
+                        )
+                        .await
+                        {
+                            Ok(t) => resolved = Some(t),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                } else {
+                    last_err = Some("arquivo de áudio ainda não baixado".into());
+                }
+            }
+
+            TRANSCRIBING_MSGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&mid);
+
+            if let Some(text) = resolved {
+                let _ = store_t.save_transcription(&chat_jid, &mid, &text, now_ts());
+                let _ = notice.send("reload-chat".to_string());
+            } else if let Some(err) = last_err {
+                let _ = notice.send(format!("toast:Transcrição: {err}"));
+                let _ = notice.send("reload-chat".to_string());
+            }
+        });
+    });
+
+    // Abrir modal de perfil ao clicar em uma menção (@Nome)
+    let acc_mp = Arc::clone(&accounts);
+    let cc_mp = Arc::clone(&current_chat);
+    let weak_mp = weak.clone();
+    app.on_open_mention_profile(move |target_jid| {
+        let jid = target_jid.to_string();
+        let (acc, _) = cc_mp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(store_mp) = acc_mp.store(&acc) else {
+            return;
+        };
+        let Some(app) = weak_mp.upgrade() else {
+            return;
+        };
+        let name = chat_display_name(&store_mp, &jid);
+        let phone = if jid.starts_with("tg:") {
+            store_mp
+                .tg_peer(&jid)
+                .ok()
+                .flatten()
+                .and_then(|p| p.username.map(|u| format!("@{u}")).or(p.phone))
+                .unwrap_or_default()
+        } else {
+            resolve_phone_display(&store_mp, &jid)
+        };
+        let (avatar, has_avatar) = avatar_image(&store_mp, &jid);
+        app.set_mention_profile_account(SharedString::from(acc.as_str()));
+        app.set_mention_profile_jid(SharedString::from(jid.as_str()));
+        app.set_mention_profile_name(SharedString::from(name.as_str()));
+        app.set_mention_profile_phone(SharedString::from(phone.as_str()));
+        app.set_mention_profile_initial(SharedString::from(initial_of(&name)));
+        app.set_mention_profile_color_index(avatar_color_index(&jid));
+        app.set_mention_profile_avatar(avatar);
+        app.set_mention_profile_has_avatar(has_avatar);
+        app.set_mention_profile_open(true);
+    });
     let sv_vm_mute = story_video.clone();
     let weak_vm_mute = weak.clone();
     app.on_video_modal_toggle_mute(move || {
@@ -1735,9 +2103,7 @@ fn main() -> anyhow::Result<()> {
     app.on_open_document(move |msg_id, path| {
         let path_str = path.to_string();
         if !path_str.is_empty() && std::path::Path::new(&path_str).exists() {
-            let _ = std::process::Command::new("xdg-open")
-                .arg(&path_str)
-                .spawn();
+            media_io::open_with_os(&path_str);
             return;
         }
         let msg_id = msg_id.to_string();
@@ -1760,9 +2126,7 @@ fn main() -> anyhow::Result<()> {
             };
             match ensure_local_media_backend(&backend, &store, &msg_id, &path_str).await {
                 Ok(local_path) => {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&local_path)
-                        .spawn();
+                    media_io::open_with_os(&local_path);
                     let (cur_acc, cur) = cc
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2169,7 +2533,8 @@ fn main() -> anyhow::Result<()> {
                 reload_chats(&app, &acc_osm, &active, "");
             }
             app.set_highlighted_msg_id(SharedString::from(mid.as_str()));
-            sync_search_match_flags(&app, &[mid]);
+            sync_search_match_flags(&app, std::slice::from_ref(&mid));
+            scroll_to_message(&app, &mid);
         }
     });
 
@@ -2371,6 +2736,41 @@ fn main() -> anyhow::Result<()> {
         tray_lang.set_language(lang);
     });
 
+    let store_stt_m = Arc::clone(&store);
+    let cfg_stt_m = Arc::clone(&settings);
+    app.on_setting_stt_mode_changed(move |mode| {
+        cfg_stt_m
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_stt_mode(&store_stt_m, mode);
+    });
+
+    let store_stt_l = Arc::clone(&store);
+    let cfg_stt_l = Arc::clone(&settings);
+    app.on_setting_stt_language_changed(move |lang| {
+        cfg_stt_l
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_stt_language(&store_stt_l, lang.as_str());
+    });
+
+    let store_stt_a = Arc::clone(&store);
+    let cfg_stt_a = Arc::clone(&settings);
+    let notice_stt = notice_tx.clone();
+    app.on_setting_stt_api_saved(move |url, key, model, lang| {
+        cfg_stt_a
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_stt_api_config(
+                &store_stt_a,
+                url.as_str(),
+                key.as_str(),
+                model.as_str(),
+                lang.as_str(),
+            );
+        let _ = notice_stt.send("toast:Configurações de transcrição salvas".to_string());
+    });
+
     // atualizador via GitHub Releases (sempre pede permissão antes de baixar/instalar)
     let pending_release: Arc<std::sync::Mutex<Option<updater::ReleaseInfo>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -2466,7 +2866,7 @@ fn main() -> anyhow::Result<()> {
                     updater::GITHUB_REPO
                 )
             });
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        media_io::open_with_os(&url);
     });
 
     let weak_dis = weak.clone();
@@ -2652,23 +3052,36 @@ fn main() -> anyhow::Result<()> {
             let entries = app.get_story_entries();
             let idx = app.get_story_index();
             let len = entries.row_count() as i32;
+            let story_filter = app.get_story_filter();
             if idx + 1 < len {
-                app.set_story_index(idx + 1);
-                mark_current_story_seen(&app, &acc_st_next);
-                let cur = app.get_selected_story_author().to_string();
-                let sel = (!cur.is_empty()).then_some(cur);
-                reload_stories(&app, &acc_st_next, sel.as_deref(), true);
-                sync_story_video_playback(&app, &sv_next, &weak_stories_next);
-                return;
+                // No filtro "Não vistos", pula direto para o próximo story ainda não visto
+                // do autor atual; se todos os restantes já foram vistos, vai para o próximo autor.
+                let next_idx = if story_filter == 1 {
+                    ((idx + 1)..len)
+                        .find(|&i| entries.row_data(i as usize).is_some_and(|e| !e.seen))
+                } else {
+                    Some(idx + 1)
+                };
+                if let Some(ni) = next_idx {
+                    app.set_story_index(ni);
+                    mark_current_story_seen(&app, &acc_st_next);
+                    let cur = app.get_selected_story_author().to_string();
+                    let sel = (!cur.is_empty()).then_some(cur);
+                    reload_stories(&app, &acc_st_next, sel.as_deref(), true);
+                    sync_story_video_playback(&app, &sv_next, &weak_stories_next);
+                    return;
+                }
             }
             // fim dos status deste contato — avança automaticamente para o próximo
             let authors = app.get_story_authors();
             let cur_author = app.get_selected_story_author().to_string();
             let mut next_author: Option<String> = None;
             let count = authors.row_count();
+            let mut found_cur = false;
             for i in 0..count {
                 if let Some(a) = authors.row_data(i) {
                     if a.jid.as_str() == cur_author.as_str() {
+                        found_cur = true;
                         if let Some(nxt) = authors.row_data(i + 1) {
                             next_author = Some(nxt.jid.to_string());
                         }
@@ -2676,9 +3089,18 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            if next_author.is_none() && cur_author == app.get_my_story_jid().as_str() {
+            // No filtro "Não vistos" (story_filter == 1), o autor atual já pode ter sido
+            // removido de `authors` assim que seu último story foi marcado como visto:
+            // nesse caso, o próximo não visto da lista é o primeiro restante (ou o próximo
+            // na ordem de recência).
+            if next_author.is_none()
+                && ((story_filter == 1 && !found_cur)
+                    || cur_author == app.get_my_story_jid().as_str())
+            {
                 if let Some(first) = authors.row_data(0) {
-                    next_author = Some(first.jid.to_string());
+                    if first.jid.as_str() != cur_author.as_str() {
+                        next_author = Some(first.jid.to_string());
+                    }
                 }
             }
             if let Some(next_jid) = next_author {
@@ -4467,6 +4889,10 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            // avança quadros de figurinhas animadas visíveis no chat ativo
+            if app.get_active_tab() == 0 {
+                tick_animated_stickers(&app);
+            }
         },
     );
 
@@ -4488,6 +4914,39 @@ fn main() -> anyhow::Result<()> {
                         let _ = slint::quit_event_loop();
                         return;
                     }
+                }
+            }
+            // Cliques em notificações desktop (KDE Plasma / Freedesktop):
+            // traz janela à frente, abre a conversa e rola direto até a mensagem
+            while let Ok(target) = notif_click_rx.try_recv() {
+                let _ = app.show();
+                app.window().with_winit_window(|w| {
+                    w.set_minimized(false);
+                    w.set_visible(true);
+                    w.focus_window();
+                });
+                if let Some(st) = acc_timer.store(&target.account) {
+                    let md = acc_timer.media_dir(&target.account).unwrap_or_default();
+                    *current_chat
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        (target.account.clone(), target.chat_jid.clone());
+                    app.set_active_tab(0);
+                    let active_now = app.get_active_account().to_string();
+                    if !active_now.is_empty() && active_now != target.account {
+                        app.set_active_account(SharedString::from(target.account.as_str()));
+                    }
+                    let _ = st.chat_set_unread(&target.chat_jid, 0);
+                    load_messages_into(&app, &st, &md, &target.chat_jid);
+                    set_current_chat_header(&app, &st, &target.chat_jid);
+                    app.set_current_chat_account(SharedString::from(target.account.as_str()));
+                    app.set_current_chat_via(SharedString::from(via_label(
+                        &acc_timer,
+                        &target.account,
+                    )));
+                    app.set_highlighted_msg_id(SharedString::from(target.msg_id.as_str()));
+                    scroll_to_message(&app, &target.msg_id);
+                    dirty_chats = true;
                 }
             }
             if let Some(r) = rec_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
@@ -4522,6 +4981,8 @@ fn main() -> anyhow::Result<()> {
                             load_messages_into(&app, &st, &md, &cur);
                         }
                     }
+                    dirty_chats = true;
+                } else if note == "reload-chats" {
                     dirty_chats = true;
                 } else if note == "camera-close" {
                     app.set_camera_preview_open(false);
@@ -4663,7 +5124,14 @@ fn main() -> anyhow::Result<()> {
                                 // notificação com prefixo da conta — em multi-conta
                                 // o usuário precisa saber onde caiu a mensagem
                                 if !msg.from_me && !open_here && cfg_snap.notifications_enabled {
-                                    notify_tg(&msg, &st, &account, &acc_timer, cfg_snap.notifications_preview);
+                                    notify_tg(
+                                        &msg,
+                                        &st,
+                                        &account,
+                                        &acc_timer,
+                                        cfg_snap.notifications_preview,
+                                        &notif_click_tx,
+                                    );
                                 }
                             }
                             T::Authorized { .. } => {
@@ -4793,8 +5261,10 @@ fn main() -> anyhow::Result<()> {
                                     notify(
                                         &msg,
                                         &store_ev,
+                                        &account,
                                         cfg_snap.notifications_preview,
                                         &label,
+                                        &notif_click_tx,
                                     );
                                 }
                             }
@@ -5014,6 +5484,19 @@ fn copy_to_clipboard(text: &str) {
             }
             child.wait().is_ok_and(|s| s.success())
         };
+        #[cfg(windows)]
+        {
+            if !try_one("clip", &[]) {
+                tracing::warn!("não foi possível copiar para a área de transferência (clip)");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if !try_one("pbcopy", &[]) {
+                tracing::warn!("não foi possível copiar para a área de transferência (pbcopy)");
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         if !try_one("wl-copy", &[])
             && !try_one("xclip", &["-selection", "clipboard"])
             && !try_one("xsel", &["--clipboard", "--input"])
@@ -5026,9 +5509,14 @@ fn copy_to_clipboard(text: &str) {
 fn notify(
     msg: &rz_client::IncomingMessage,
     store: &Store,
+    account: &str,
     show_preview: bool,
     account_label: &str,
+    click_tx: &std_mpsc::Sender<notifications::NotificationTarget>,
 ) {
+    if store.chat_is_muted(&msg.chat, now_ts()) {
+        return;
+    }
     let body = if show_preview {
         msg.text
             .clone()
@@ -5060,11 +5548,16 @@ fn notify(
     } else {
         format!("[WA · {account_label}] {summary}")
     };
-    let _ = notify_rust::Notification::new()
-        .summary(&summary)
-        .body(&body)
-        .appname("Pulso")
-        .show();
+    notifications::show_message_notification(
+        &summary,
+        &body,
+        notifications::NotificationTarget {
+            account: account.to_string(),
+            chat_jid: msg.chat.clone(),
+            msg_id: msg.id.clone(),
+        },
+        click_tx.clone(),
+    );
 }
 
 fn load_cached_avatar_path(path: &str) -> Option<slint::Image> {
@@ -5185,15 +5678,30 @@ async fn download_missing_wa_media(
             .as_deref()
             .filter(|p| !p.is_empty() && std::path::Path::new(p).exists())
         {
-            // repara stickers .webp antigos e vídeos sem thumbnail já em disco
-            if m.kind == "sticker" && is_webp_path(existing) {
-                let existing_owned = existing.to_string();
-                if let Ok(Some(png)) =
-                    tokio::task::spawn_blocking(move || ensure_webp_sticker_png(&existing_owned))
-                        .await
-                {
-                    let _ = store.message_set_media_path_in_chat(&m.chat_jid, &m.msg_id, &png);
-                    downloaded_any = true;
+            // repara stickers .webp antigos, áudio embutido de stickers e vídeos sem thumbnail já em disco
+            if m.kind == "sticker" {
+                if let Some(raw) = m.raw.as_deref() {
+                    if sticker_anim::resolve_sticker_audio(&media_dir, &m.msg_id, Some(existing))
+                        .is_none()
+                    {
+                        if let Ok(Some(_)) =
+                            rz_client::download_sticker_audio_if_present(client, raw, &m.msg_id)
+                                .await
+                        {
+                            downloaded_any = true;
+                        }
+                    }
+                }
+                if is_webp_path(existing) {
+                    let existing_owned = existing.to_string();
+                    if let Ok(Some(png)) = tokio::task::spawn_blocking(move || {
+                        ensure_webp_sticker_png(&existing_owned)
+                    })
+                    .await
+                    {
+                        let _ = store.message_set_media_path_in_chat(&m.chat_jid, &m.msg_id, &png);
+                        downloaded_any = true;
+                    }
                 }
             } else if m.kind == "video" {
                 let thumb = media_dir.join(format!("{}.thumb.jpg", m.msg_id));
@@ -5934,7 +6442,7 @@ fn reload_stories(
                 .get(&chosen)
                 .map_or_else(|| chosen.clone(), |s| chat_display_name(s, &chosen))
         };
-        for (m, _, media_dir) in list {
+        for (m, st_m, media_dir) in list {
             let img_path = if m.kind == "video" {
                 let tp = media_dir.join(format!("{}.thumb.jpg", m.msg_id));
                 tp.exists().then(|| tp.to_string_lossy().into_owned())
@@ -5948,6 +6456,7 @@ fn reload_stories(
                 .and_then(|p| slint::Image::load_from_path(std::path::Path::new(p)).ok())
                 .map(|i| (i, true))
                 .unwrap_or_default();
+            let is_seen = is_story_seen(&st_m, &m.msg_id);
             entries.push(StoryEntry {
                 msg_id: SharedString::from(m.msg_id.as_str()),
                 author_name: SharedString::from(author_name.as_str()),
@@ -5957,12 +6466,15 @@ fn reload_stories(
                 media,
                 has_media,
                 media_path: SharedString::from(m.media_path.unwrap_or_default()),
+                seen: is_seen,
             });
         }
     }
 
     let next_idx = if preserve_index && !entries.is_empty() {
         prev_index.clamp(0, (entries.len() as i32).saturating_sub(1))
+    } else if story_filter == 1 {
+        entries.iter().position(|e| !e.seen).map_or(0, |i| i as i32)
     } else {
         0
     };
@@ -5985,6 +6497,9 @@ fn set_current_chat_header(app: &AppWindow, store: &Store, jid: &str) {
     let (avatar, has_avatar) = avatar_image(store, jid);
     app.set_current_chat_avatar(avatar);
     app.set_current_chat_has_avatar(has_avatar);
+    let (pinned, mute_until) = store.chat_meta(jid).unwrap_or((false, 0));
+    app.set_current_chat_pinned(pinned);
+    app.set_current_chat_muted(mute_until > now_ts());
 
     // carrega mensagem fixada no topo desta conversa (se houver)
     if let Ok(Some(bytes)) = store.kv_get(&format!("pin:{jid}")) {
@@ -6075,6 +6590,8 @@ fn reload_chats(app: &AppWindow, accounts: &Accounts, active_account: &str, filt
             timestamp: SharedString::from(fmt_chat_ts(c.ts)),
             unread: c.unread,
             is_group,
+            pinned: c.pinned,
+            muted: c.muted,
             avatar,
             has_avatar,
             color_index: avatar_color_index(&c.jid),
@@ -6303,68 +6820,220 @@ fn build_status_tooltip(store: &Store, m: &rz_store::StoredMessage) -> String {
     lines.join("\n")
 }
 
-/// Verifica (com cache em memória) se um arquivo de mídia contém faixa de áudio
-/// reproduzível — usado para exibir botão de play em figurinhas com áudio.
-fn probe_has_audio(path: &str) -> bool {
-    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// Estado global de mensagens em transcrição no momento.
+static TRANSCRIBING_MSGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-    if path.is_empty() || !std::path::Path::new(path).exists() {
-        return false;
-    }
-    if let Some(&cached) = CACHE
+type AnimSlotList = Vec<(usize, Arc<sticker_anim::AnimatedSticker>)>;
+
+/// Slots de figurinhas animadas visíveis no chat aberto: `(row_index, anim)`.
+static ANIMATED_STICKER_SLOTS: std::sync::LazyLock<std::sync::Mutex<AnimSlotList>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+static ANIM_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+fn tick_animated_stickers(app: &AppWindow) {
+    let slots = ANIMATED_STICKER_SLOTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(path)
-    {
-        return cached;
+        .clone();
+    if slots.is_empty() {
+        return;
     }
-    let has = std::process::Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=codec_type",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            path,
-        ])
-        .output()
-        .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
-    CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path.to_string(), has);
-    has
+    let elapsed_ms = ANIM_EPOCH.elapsed().as_millis() as u64;
+    let model = app.get_messages();
+    for (row_idx, anim) in slots {
+        if let Some(mut item) = model.row_data(row_idx) {
+            if item.kind == "sticker" {
+                if let Some(img) = anim.image_at(elapsed_ms) {
+                    item.media = img;
+                    item.has_media = true;
+                    model.set_row_data(row_idx, item);
+                }
+            }
+        }
+    }
 }
 
-/// Se um sticker tiver faixa de áudio (no próprio arquivo ou em um irmão
-/// `.mp4`/`.webm`/`.ogg`), devolve o caminho reproduzível.
-fn sticker_audio_path(media_path: Option<&str>) -> Option<String> {
-    let p = media_path?;
-    if p.is_empty() {
-        return None;
-    }
-    let path = std::path::Path::new(p);
-    let mut candidates = vec![path.to_path_buf()];
-    for ext in ["mp4", "webm", "ogg", "opus", "m4a", "webp"] {
-        let alt = path.with_extension(ext);
-        if alt != path {
-            candidates.push(alt);
+/// Rola a lista de mensagens até `msg_id` (quando presente no modelo atual).
+fn scroll_to_message(app: &AppWindow, msg_id: &str) {
+    let model = app.get_messages();
+    for i in 0..model.row_count() {
+        if let Some(item) = model.row_data(i) {
+            if item.msg_id.as_str() == msg_id {
+                app.set_scroll_to_msg_index(i as i32);
+                app.set_scroll_to_msg_seq(app.get_scroll_to_msg_seq().wrapping_add(1));
+                return;
+            }
         }
     }
-    for cand in candidates {
-        let s = cand.to_string_lossy();
-        if probe_has_audio(&s) {
-            return Some(s.into_owned());
+    app.set_scroll_to_msg_index(-1);
+}
+
+/// Resolve menções (`@5511...`, `@12345@lid`, `@username` ou `tg:mentions`) no
+/// corpo da mensagem, substituindo identificadores numéricos por `@Nome` e
+/// devolvendo a lista de links clicáveis para o perfil do usuário mencionado.
+fn resolve_message_mentions(
+    store: &Store,
+    chat_jid: &str,
+    msg_id: &str,
+    raw_body: &str,
+    raw_proto: Option<&[u8]>,
+) -> (String, Vec<MentionItem>) {
+    if raw_body.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut text = raw_body.to_string();
+    let mut links: Vec<MentionItem> = Vec::new();
+    let mut seen_jids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. WhatsApp: ContextInfo.mentioned_jid vindo do protobuf cru
+    if let Some(raw) = raw_proto {
+        for jid in rz_client::extract_mentioned_jids(raw) {
+            let clean_jid = jid.split_once('@').map_or_else(
+                || jid.clone(),
+                |(u, s)| format!("{}@{s}", u.split(':').next().unwrap_or(u)),
+            );
+            let user_part = clean_jid.split('@').next().unwrap_or("");
+            if user_part.is_empty() {
+                continue;
+            }
+            let display = resolve_mention_display_wa(store, &clean_jid, user_part);
+            let at_raw = format!("@{user_part}");
+            let at_name = format!("@{display}");
+            if text.contains(&at_raw) {
+                text = text.replace(&at_raw, &at_name);
+            }
+            if seen_jids.insert(clean_jid.clone()) {
+                links.push(MentionItem {
+                    label: SharedString::from(at_name.as_str()),
+                    jid: SharedString::from(clean_jid.as_str()),
+                });
+            }
         }
     }
-    None
+
+    // 2. Telegram: menções por user_id (messageEntityMentionName) salvas em kv
+    if chat_jid.starts_with("tg:") {
+        let key = format!("tg:mentions:{chat_jid}:{msg_id}");
+        if let Ok(Some(bytes)) = store.kv_get(&key) {
+            if let Ok(entries) = serde_json::from_slice::<Vec<(i32, i32, String)>>(&bytes) {
+                for (_, _, peer_key) in entries {
+                    let display = chat_display_name(store, &peer_key);
+                    if seen_jids.insert(peer_key.clone()) {
+                        links.push(MentionItem {
+                            label: SharedString::from(format!("@{display}")),
+                            jid: SharedString::from(peer_key.as_str()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Varredura de tokens `@...` no texto (cobre menções WA sem raw ou @username TG)
+    for token in raw_body.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '_');
+        let Some(handle) = trimmed.strip_prefix('@') else {
+            continue;
+        };
+        if handle.len() < 3 {
+            continue;
+        }
+        if handle.chars().all(|c| c.is_ascii_digit()) && handle.len() >= 7 {
+            let candidate_lid = format!("{handle}@lid");
+            let candidate_pn = store.pn_for_lid(handle).ok().flatten().map_or_else(
+                || format!("{handle}@s.whatsapp.net"),
+                |pn| format!("{pn}@s.whatsapp.net"),
+            );
+            let target_jid = if store.pn_for_lid(handle).ok().flatten().is_some() {
+                candidate_pn
+            } else if store.chat_name(&candidate_lid).ok().flatten().is_some() {
+                candidate_lid
+            } else {
+                format!("{handle}@s.whatsapp.net")
+            };
+            let display = resolve_mention_display_wa(store, &target_jid, handle);
+            let at_raw = format!("@{handle}");
+            let at_name = format!("@{display}");
+            if text.contains(&at_raw) && display != handle {
+                text = text.replace(&at_raw, &at_name);
+            }
+            if seen_jids.insert(target_jid.clone()) {
+                links.push(MentionItem {
+                    label: SharedString::from(at_name.as_str()),
+                    jid: SharedString::from(target_jid.as_str()),
+                });
+            }
+        } else if chat_jid.starts_with("tg:") {
+            if let Ok(Some(peer)) = store.tg_resolve_peer(handle) {
+                let display = peer
+                    .display_name()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| handle.to_string());
+                if seen_jids.insert(peer.peer_key.clone()) {
+                    links.push(MentionItem {
+                        label: SharedString::from(format!("@{display}")),
+                        jid: SharedString::from(peer.peer_key.as_str()),
+                    });
+                }
+            }
+        }
+    }
+
+    (text, links)
+}
+
+fn resolve_mention_display_wa(store: &Store, jid: &str, user_part: &str) -> String {
+    let pn = if jid.ends_with("@lid") {
+        store.pn_for_lid(user_part).ok().flatten()
+    } else {
+        None
+    };
+    let lookup = pn.as_deref().unwrap_or(user_part);
+    store
+        .chat_name(&format!("{lookup}@s.whatsapp.net"))
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            store
+                .chat_name(jid)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            store
+                .pushname(lookup)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            store
+                .pushname(user_part)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            let phone = resolve_phone_display(store, jid);
+            if phone.is_empty() {
+                lookup.to_string()
+            } else {
+                phone
+            }
+        })
 }
 
 fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Path, chat_jid: &str) {
+    app.set_scroll_to_msg_index(-1);
+    ANIMATED_STICKER_SLOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     let limit = MSG_PAGE_LIMIT
         .load(std::sync::atomic::Ordering::Relaxed)
         .max(80) as u32;
@@ -6472,11 +7141,45 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
         } else {
             None
         };
-        let (media, has_media) = image_source
-            .as_ref()
-            .and_then(|p| slint::Image::load_from_path(std::path::Path::new(p)).ok())
-            .map(|img| (img, true))
-            .unwrap_or_default();
+        let load_static_img = || {
+            image_source
+                .as_ref()
+                .and_then(|p| slint::Image::load_from_path(std::path::Path::new(p)).ok())
+                .map(|img| (img, true))
+                .unwrap_or_default()
+        };
+        let (media, has_media) = if m.kind == "sticker" {
+            // Tenta primeiro decodificar sticker animado (.webp / .webm) e registrar no ticker;
+            // para .webp estático, decodifica direto em Rust puro sem precisar de .png/ffmpeg.
+            let anim_src = sticker_anim::find_animated_source(m.media_path.as_deref());
+            anim_src.as_ref().map_or_else(load_static_img, |src| {
+                sticker_anim::get_or_decode_animation(src).map_or_else(
+                    || {
+                        if src
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+                        {
+                            sticker_anim::load_webp_image(src)
+                                .map(|img| (img, true))
+                                .unwrap_or_default()
+                        } else {
+                            load_static_img()
+                        }
+                    },
+                    |anim| {
+                        let first = anim.image_at(ANIM_EPOCH.elapsed().as_millis() as u64);
+                        ANIMATED_STICKER_SLOTS
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((i, anim));
+                        first.map(|img| (img, true)).unwrap_or_default()
+                    },
+                )
+            })
+        } else {
+            load_static_img()
+        };
         let display_kind_label = if !has_media
             && (m.media_path.is_none()
                 || (m.kind == "sticker" && m.media_path.as_deref().is_some_and(is_webp_path)))
@@ -6493,7 +7196,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             kind_label(&m.kind).into_owned()
         };
         let sticker_audio = if m.kind == "sticker" {
-            sticker_audio_path(m.media_path.as_deref())
+            sticker_anim::resolve_sticker_audio(media_dir, &m.msg_id, m.media_path.as_deref())
         } else {
             None
         };
@@ -6509,6 +7212,20 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             } else {
                 (String::new(), Vec::new())
             };
+        let transcript = if m.kind == "audio" || m.kind == "ptt" {
+            store
+                .get_transcription(chat_jid, &m.msg_id)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let transcribing = (m.kind == "audio" || m.kind == "ptt")
+            && TRANSCRIBING_MSGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&m.msg_id);
         let quoted_text = match (&m.quoted_body, &m.quoted_id) {
             (Some(b), _) if !b.is_empty() => b.clone(),
             (None, Some(qid)) => store
@@ -6524,16 +7241,23 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
         } else {
             (String::new(), String::new())
         };
+        let (resolved_text, mention_links) = if m.kind == "revoked" {
+            ("🚫 mensagem apagada".to_string(), Vec::new())
+        } else {
+            resolve_message_mentions(
+                store,
+                chat_jid,
+                &m.msg_id,
+                m.body.as_deref().unwrap_or(""),
+                m.raw.as_deref(),
+            )
+        };
         MessageItem {
             msg_id: SharedString::from(&*m.msg_id),
             sender_name: SharedString::from(sender_display),
             quoted_text: SharedString::from(quoted_text),
             reaction: SharedString::from(aggregate_reactions(m.reactions.as_deref())),
-            text: SharedString::from(if m.kind == "revoked" {
-                "🚫 mensagem apagada".to_string()
-            } else {
-                m.body.clone().unwrap_or_default()
-            }),
+            text: SharedString::from(resolved_text),
             timestamp: SharedString::from(fmt_time(m.ts)),
             from_me: m.from_me,
             kind: SharedString::from(&*m.kind),
@@ -6552,6 +7276,9 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
             contact_name: SharedString::from(contact_name),
             contact_phone: SharedString::from(contact_phone),
             is_search_match: false,
+            transcript: SharedString::from(transcript),
+            transcribing,
+            mentions: ModelRc::new(VecModel::from(mention_links)),
         }
     }));
     app.set_messages(ModelRc::new(model));
@@ -7095,6 +7822,25 @@ mod tests {
             resolve_phone_display(&store, "120363000000@g.us"),
             "Grupo do WhatsApp"
         );
+    }
+
+    #[test]
+    fn resolve_mencoes_wa_e_telegram() {
+        let store = Store::open_memory().expect("store");
+        store
+            .upsert_chat("5511999998888@s.whatsapp.net", Some("Maria Silva"), 100)
+            .expect("chat");
+        let (txt, links) = resolve_message_mentions(
+            &store,
+            "120363000000@g.us",
+            "m1",
+            "Oi @5511999998888, tudo bem?",
+            None,
+        );
+        assert_eq!(txt, "Oi @Maria Silva, tudo bem?");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].label.as_str(), "@Maria Silva");
+        assert_eq!(links[0].jid.as_str(), "5511999998888@s.whatsapp.net");
     }
 
     #[test]

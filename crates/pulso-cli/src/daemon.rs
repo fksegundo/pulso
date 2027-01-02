@@ -8,14 +8,28 @@ use rz_control::ControlServer;
 use rz_hub::{AccountEvent, AccountHub, AccountState};
 
 fn cli_data_dir() -> PathBuf {
-    let base = std::env::var("XDG_DATA_HOME").map_or_else(
-        |_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+    #[cfg(windows)]
+    {
+        let base = std::env::var("LOCALAPPDATA")
+            .or_else(|_| std::env::var("APPDATA"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("Pulso").join("cli")
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var("XDG_DATA_HOME").map_or_else(
+            |_| {
+                PathBuf::from(
+                    std::env::var("HOME")
+                        .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned()),
+                )
                 .join(".local/share")
-        },
-        PathBuf::from,
-    );
-    base.join("pulso-cli")
+            },
+            PathBuf::from,
+        );
+        base.join("pulso-cli")
+    }
 }
 
 fn render_qr(code: &str) -> String {
@@ -126,15 +140,26 @@ pub async fn run(db: Option<PathBuf>, socket: PathBuf, json: bool) -> Result<()>
     // conecta o que já estiver registrado; contas novas entram pelo socket
     hub.connect_all().await;
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT recebido"),
-        _ = term.recv() => tracing::info!("SIGTERM recebido"),
-        () = shutdown.notified() => tracing::info!("shutdown solicitado pelo socket"),
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT recebido"),
+            _ = term.recv() => tracing::info!("SIGTERM recebido"),
+            () = shutdown.notified() => tracing::info!("shutdown solicitado pelo socket"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => tracing::info!("Ctrl+C recebido"),
+            () = shutdown.notified() => tracing::info!("shutdown solicitado pelo socket"),
+        }
     }
     for entry in hub.accounts() {
         let _ = hub.disconnect_account(Some(&entry.id)).await;
     }
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&socket);
     Ok(())
 }

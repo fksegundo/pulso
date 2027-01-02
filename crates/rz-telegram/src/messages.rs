@@ -225,6 +225,52 @@ impl TgClient {
         });
         Ok(inserted)
     }
+
+    /// Fixa ou desafixa a conversa no Telegram e atualiza o banco local.
+    pub async fn set_chat_pinned(&self, chat: &str, pinned: bool) -> Result<()> {
+        let _ = self.store().chat_set_pinned(chat, pinned);
+        let peer = self.input_peer(chat)?;
+        let query = api::messages_toggle_dialog_pin(peer, pinned);
+        self.invoke(&query).await?;
+        Ok(())
+    }
+
+    /// Silencia (ou reativa, se `mute_until <= 0`) notificações da conversa no Telegram.
+    pub async fn set_chat_mute(&self, chat: &str, mute_until: i64) -> Result<()> {
+        let _ = self.store().chat_set_mute(chat, mute_until);
+        let peer = self.input_peer(chat)?;
+        let tl_until = if mute_until <= 0 {
+            0
+        } else {
+            mute_until.min(i64::from(i32::MAX)) as i32
+        };
+        let query = api::account_update_notify_settings(peer, tl_until);
+        self.invoke(&query).await?;
+        Ok(())
+    }
+
+    /// Solicita transcrição nativa de áudio via `messages.transcribeAudio`.
+    /// Retorna `Ok(Some(text))` se o servidor já devolveu o texto, ou `Ok(None)`
+    /// se ainda está pendente (chegará por `updateTranscribedAudio`).
+    pub async fn transcribe_audio(&self, chat: &str, msg_id: i32) -> Result<Option<String>> {
+        let peer = self.input_peer(chat)?;
+        let query = api::messages_transcribe_audio(peer, msg_id);
+        let result = self.invoke(&query).await?;
+        let text = result
+            .get_str("text")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref t) = text {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let _ = self
+                .store()
+                .save_transcription(chat, &msg_id.to_string(), t, now);
+        }
+        Ok(text)
+    }
 }
 
 /// Id da mensagem enviada a partir de `updates`/`updateShortSentMessage`.

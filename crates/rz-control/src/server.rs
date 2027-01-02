@@ -9,8 +9,7 @@ use std::sync::Arc;
 
 use rz_hub::{AccountHub, Platform};
 use serde_json::{json, Value};
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 
 use crate::events::{event_chat, event_name, event_to_json};
@@ -53,11 +52,13 @@ impl ControlServer {
 
     /// Faz o bind e inicia o loop de aceitação numa task tokio, operando
     /// sobre o `AccountHub` (multi-conta, multi-plataforma).
-    /// O diretório pai fica em 0700, o socket em 0600 e cada cliente é validado
-    /// por `SO_PEERCRED` (`peer_uid == getuid()`).
+    /// No Unix: diretório pai em 0700, socket em 0600 e validação por `SO_PEERCRED`.
+    /// No Windows: Named Pipe exclusivo (`\\.\pipe\...`).
+    #[cfg(unix)]
     #[allow(unsafe_code)]
     pub fn spawn(self, hub: Arc<AccountHub>) -> std::io::Result<tokio::task::JoinHandle<()>> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use tokio::net::UnixListener;
         let my_uid = unsafe { libc::getuid() };
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -115,7 +116,8 @@ impl ControlServer {
                         }
                         let ctx = Arc::clone(&ctx);
                         tokio::spawn(async move {
-                            if let Err(e) = handle_conn(stream, ctx).await {
+                            let (r, w) = stream.into_split();
+                            if let Err(e) = handle_conn(r, w, ctx).await {
                                 tracing::debug!("controle: conexão encerrada: {e}");
                             }
                         });
@@ -127,6 +129,64 @@ impl ControlServer {
                 }
             }
         }))
+    }
+
+    #[cfg(windows)]
+    pub fn spawn(self, hub: Arc<AccountHub>) -> std::io::Result<tokio::task::JoinHandle<()>> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let pipe_name = windows_pipe_name(&self.socket_path);
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)?;
+        let ctx = Arc::new(Ctx {
+            hub,
+            shutdown: self.shutdown,
+            allow_shutdown: self.allow_shutdown,
+            notice: self.notice,
+        });
+        Ok(tokio::spawn(async move {
+            loop {
+                if let Err(e) = server.connect().await {
+                    tracing::warn!("controle: erro no connect do named pipe {pipe_name}: {e}");
+                    break;
+                }
+                let connected = server;
+                server = match ServerOptions::new().create(&pipe_name) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        tracing::warn!("controle: erro ao criar próxima instância do pipe: {e}");
+                        break;
+                    }
+                };
+                let ctx = Arc::clone(&ctx);
+                tokio::spawn(async move {
+                    let (r, w) = tokio::io::split(connected);
+                    if let Err(e) = handle_conn(r, w, ctx).await {
+                        tracing::debug!("controle: conexão encerrada: {e}");
+                    }
+                });
+            }
+        }))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_pipe_name(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\.\pipe\") {
+        raw.into_owned()
+    } else {
+        let sanitized: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!(r"\\.\pipe\pulso-{sanitized}")
     }
 }
 
@@ -145,8 +205,8 @@ impl Ctx {
     }
 }
 
-async fn write_json(
-    stream: &mut tokio::net::unix::OwnedWriteHalf,
+async fn write_json<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     v: &impl serde::Serialize,
 ) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
@@ -156,8 +216,11 @@ async fn write_json(
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
-async fn handle_conn(stream: UnixStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
-    let (read, mut write) = stream.into_split();
+async fn handle_conn<R, W>(read: R, mut write: W, ctx: Arc<Ctx>) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut reader = BufReader::new(read);
     let mut buf = Vec::new();
     loop {
@@ -214,8 +277,8 @@ async fn handle_conn(stream: UnixStream, ctx: Arc<Ctx>) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn stream_events(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+async fn stream_events<W: AsyncWrite + Unpin>(
+    write: &mut W,
     hub: &AccountHub,
     account: Option<String>,
     chat: Option<String>,

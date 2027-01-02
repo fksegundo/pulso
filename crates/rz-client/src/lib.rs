@@ -1416,13 +1416,13 @@ pub fn safety_number(local_identity: &[u8; 32], remote_identity: &[u8; 32]) -> S
 pub use media::{download_media, upload_media, MediaType, UploadResult};
 
 pub use message::{
-    check_numbers, create_group, debug_download_media, group_invite_code, group_leave,
-    group_members, group_revoke_invite, group_set_description, group_update_participants,
-    issue_privacy_token, issue_privacy_token_forced, post_image_status, post_text_status,
-    send_audio, send_contact, send_document, send_edit, send_gif, send_image, send_message,
-    send_reaction, send_read_receipt, send_revoke, send_sticker, send_text, send_text_reply,
-    send_typing, send_typing_state, send_video, set_group_subject, subscribe_presence,
-    CheckedNumber, IncomingMessage,
+    check_numbers, create_group, debug_download_media, download_sticker_audio_if_present,
+    extract_mentioned_jids, group_invite_code, group_leave, group_members, group_revoke_invite,
+    group_set_description, group_update_participants, issue_privacy_token,
+    issue_privacy_token_forced, post_image_status, post_text_status, send_audio, send_contact,
+    send_document, send_edit, send_gif, send_image, send_message, send_reaction, send_read_receipt,
+    send_revoke, send_sticker, send_text, send_text_reply, send_typing, send_typing_state,
+    send_video, set_group_subject, subscribe_presence, CheckedNumber, IncomingMessage,
 };
 
 #[cfg(test)]

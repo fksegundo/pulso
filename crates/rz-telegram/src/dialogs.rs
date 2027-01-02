@@ -60,8 +60,12 @@ impl TgClient {
                 let unread = dialog.get_i64("unread_count").unwrap_or(0).max(0) as u32;
                 let _ = self.store().upsert_chat(&key, None, 0);
                 let _ = self.store().chat_set_unread(&key, unread);
-                if dialog.bool_field("pinned") {
-                    let _ = self.store().chat_set_pinned(&key, true);
+                let _ = self
+                    .store()
+                    .chat_set_pinned(&key, dialog.bool_field("pinned"));
+                if let Some(ns) = dialog.get_object("notify_settings") {
+                    let mute_until = ns.get_i64("mute_until").unwrap_or(0);
+                    let _ = self.store().chat_set_mute(&key, mute_until);
                 }
                 count += 1;
             }

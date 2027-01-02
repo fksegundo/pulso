@@ -137,6 +137,7 @@ async fn gerenciamento_de_contas_pelo_socket() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn comando_desconhecido_e_json_invalido_respondem_erro() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -159,6 +160,7 @@ async fn comando_desconhecido_e_json_invalido_respondem_erro() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn envio_com_account_no_envelope() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

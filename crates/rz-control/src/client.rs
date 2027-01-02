@@ -3,9 +3,7 @@
 use std::path::Path;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::protocol::{Command, Request, Response};
 
@@ -23,23 +21,42 @@ pub enum ControlError {
     Remote(String),
 }
 
+type BoxedRead = Box<dyn AsyncRead + Unpin + Send>;
+type BoxedWrite = Box<dyn AsyncWrite + Unpin + Send>;
+
 pub struct ControlClient {
-    read: tokio::io::Lines<BufReader<OwnedReadHalf>>,
-    write: OwnedWriteHalf,
+    read: tokio::io::Lines<BufReader<BoxedRead>>,
+    write: BoxedWrite,
     next_id: u64,
     /// Conta alvo das requisições (id ou apelido); None = padrão do servidor.
     account: Option<String>,
 }
 
 impl ControlClient {
+    #[cfg(unix)]
     pub async fn connect(path: &Path) -> Result<Self, ControlError> {
-        let stream = UnixStream::connect(path)
+        let stream = tokio::net::UnixStream::connect(path)
             .await
             .map_err(|e| ControlError::Connect(path.to_path_buf(), e))?;
-        let (r, write) = stream.into_split();
+        let (r, w) = stream.into_split();
         Ok(Self {
-            read: BufReader::new(r).lines(),
-            write,
+            read: BufReader::new(Box::new(r) as BoxedRead).lines(),
+            write: Box::new(w),
+            next_id: 1,
+            account: None,
+        })
+    }
+
+    #[cfg(windows)]
+    pub async fn connect(path: &Path) -> Result<Self, ControlError> {
+        let pipe_name = crate::server::windows_pipe_name(path);
+        let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&pipe_name)
+            .map_err(|e| ControlError::Connect(path.to_path_buf(), e))?;
+        let (r, w) = tokio::io::split(stream);
+        Ok(Self {
+            read: BufReader::new(Box::new(r) as BoxedRead).lines(),
+            write: Box::new(w),
             next_id: 1,
             account: None,
         })

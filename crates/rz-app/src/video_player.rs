@@ -4,7 +4,7 @@
 //! instalados.
 
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,10 +14,10 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer, SharedString, Weak};
 use crate::AppWindow;
 
 const TARGET_FPS: f64 = 20.0;
-const STORY_MAX_W: u32 = 440;
-const STORY_MAX_H: u32 = 520;
-const MODAL_MAX_W: u32 = 720;
-const MODAL_MAX_H: u32 = 540;
+const STORY_MAX_W: u32 = 720;
+const STORY_MAX_H: u32 = 720;
+const MODAL_MAX_W: u32 = 960;
+const MODAL_MAX_H: u32 = 720;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum VideoTarget {
@@ -165,7 +165,7 @@ impl VideoPlayer {
         let player_clone = self.clone();
         std::thread::spawn(move || {
             if !muted {
-                if let Ok(ac) = Command::new("ffplay")
+                if let Ok(ac) = crate::media_io::hidden_command("ffplay")
                     .args([
                         "-nodisp",
                         "-autoexit",
@@ -186,7 +186,7 @@ impl VideoPlayer {
                 }
             }
 
-            let Ok(mut vc) = Command::new("ffmpeg")
+            let Ok(mut vc) = crate::media_io::hidden_command("ffmpeg")
                 .args(["-loglevel", "quiet", "-ss", &format!("{start:.2}"), "-i"])
                 .arg(&path)
                 .args([
@@ -398,7 +398,7 @@ fn kill_child(slot: &Arc<Mutex<Option<Child>>>) {
 }
 
 fn probe_video(path: &str) -> Option<(u32, u32, f64)> {
-    let out = Command::new("ffprobe")
+    let out = crate::media_io::hidden_command("ffprobe")
         .args([
             "-v",
             "error",

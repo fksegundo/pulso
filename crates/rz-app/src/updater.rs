@@ -1,6 +1,7 @@
 //! Verificação e instalação assistida de atualizações via GitHub Releases.
 //! Nunca baixa nem substitui binários sem permissão explícita do usuário.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -221,6 +222,7 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
                 parent.display()
             )
         })?;
+    #[cfg(unix)]
     let _ = std::fs::set_permissions(tmp_dir.path(), std::fs::Permissions::from_mode(0o700));
 
     let downloaded = tmp_dir.path().join(asset_name);
@@ -233,8 +235,17 @@ pub async fn download_and_install(info: &ReleaseInfo) -> Result<PathBuf, String>
         downloaded
     };
 
+    #[cfg(unix)]
     std::fs::set_permissions(&new_binary, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("erro ajustando permissão executável: {e}"))?;
+
+    // Em Windows, executável em execução pode ser renomeado antes de gravar o novo
+    #[cfg(windows)]
+    {
+        let backup = target.with_extension("old.exe");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&target, &backup);
+    }
 
     // Em Linux, rename no mesmo filesystem sobre o executável/AppImage em execução é atômico
     if let Err(e) = std::fs::rename(&new_binary, &target) {
@@ -363,19 +374,43 @@ pub fn select_asset(
             .find(|(n, _)| ends_with_ci(n, ".appimage") && matches_arch(n))
             .or_else(|| assets.iter().find(|(n, _)| ends_with_ci(n, ".appimage")))
             .cloned(),
-        InstallKind::Binary => assets
-            .iter()
-            .find(|(n, _)| {
-                (ends_with_ci(n, ".tar.gz") || ends_with_ci(n, ".tgz"))
-                    && n.to_lowercase().contains("linux")
-                    && matches_arch(n)
-            })
-            .or_else(|| {
-                assets.iter().find(|(n, _)| {
-                    !ends_with_ci(n, ".appimage") && !ends_with_ci(n, ".sha256") && matches_arch(n)
+        InstallKind::Binary => {
+            if cfg!(windows) {
+                return assets
+                    .iter()
+                    .find(|(n, _)| {
+                        (ends_with_ci(n, "-setup.exe") || ends_with_ci(n, ".exe"))
+                            && matches_arch(n)
+                    })
+                    .or_else(|| assets.iter().find(|(n, _)| ends_with_ci(n, ".exe")))
+                    .cloned();
+            }
+            if cfg!(target_os = "macos") {
+                return assets
+                    .iter()
+                    .find(|(n, _)| {
+                        (ends_with_ci(n, ".dmg") || n.to_lowercase().contains("macos"))
+                            && matches_arch(n)
+                    })
+                    .or_else(|| assets.iter().find(|(n, _)| ends_with_ci(n, ".dmg")))
+                    .cloned();
+            }
+            assets
+                .iter()
+                .find(|(n, _)| {
+                    (ends_with_ci(n, ".tar.gz") || ends_with_ci(n, ".tgz"))
+                        && n.to_lowercase().contains("linux")
+                        && matches_arch(n)
                 })
-            })
-            .cloned(),
+                .or_else(|| {
+                    assets.iter().find(|(n, _)| {
+                        !ends_with_ci(n, ".appimage")
+                            && !ends_with_ci(n, ".sha256")
+                            && matches_arch(n)
+                    })
+                })
+                .cloned()
+        }
     }
 }
 
@@ -404,14 +439,29 @@ mod tests {
                 "pulso-0.2.0-linux-x86_64.tar.gz".to_string(),
                 "https://example/tarball".to_string(),
             ),
+            (
+                "Pulso-0.2.0-x86_64-setup.exe".to_string(),
+                "https://example/setup.exe".to_string(),
+            ),
+            (
+                "Pulso-0.2.0-macos-arm64.dmg".to_string(),
+                "https://example/macos.dmg".to_string(),
+            ),
         ];
         assert_eq!(
             select_asset(&assets, InstallKind::AppImage, "x86_64").map(|(n, _)| n),
             Some("Pulso-0.2.0-x86_64.AppImage".to_string())
         );
+        let (arch, expected_bin) = if cfg!(windows) {
+            ("x86_64", "Pulso-0.2.0-x86_64-setup.exe")
+        } else if cfg!(target_os = "macos") {
+            ("aarch64", "Pulso-0.2.0-macos-arm64.dmg")
+        } else {
+            ("x86_64", "pulso-0.2.0-linux-x86_64.tar.gz")
+        };
         assert_eq!(
-            select_asset(&assets, InstallKind::Binary, "x86_64").map(|(n, _)| n),
-            Some("pulso-0.2.0-linux-x86_64.tar.gz".to_string())
+            select_asset(&assets, InstallKind::Binary, arch).map(|(n, _)| n),
+            Some(expected_bin.to_string())
         );
     }
 }
