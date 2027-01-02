@@ -275,12 +275,7 @@ impl AccountHub {
         chat: &str,
         pinned: bool,
     ) -> Result<()> {
-        let backend = self.backend(account)?;
-        backend.store().chat_set_pinned(chat, pinned)?;
-        if let AccountBackend::Telegram(tg) = backend {
-            let _ = tg.set_chat_pinned(chat, pinned).await;
-        }
-        Ok(())
+        self.backend(account)?.set_chat_pinned(chat, pinned).await
     }
 
     /// Silencia ou reativa notificações de uma conversa (`mute_until` Unix ts;
@@ -291,12 +286,7 @@ impl AccountHub {
         chat: &str,
         mute_until: i64,
     ) -> Result<()> {
-        let backend = self.backend(account)?;
-        backend.store().chat_set_mute(chat, mute_until)?;
-        if let AccountBackend::Telegram(tg) = backend {
-            let _ = tg.set_chat_mute(chat, mute_until).await;
-        }
-        Ok(())
+        self.backend(account)?.set_chat_mute(chat, mute_until).await
     }
 
     /// Mensagens de uma conversa identificada por (conta, chat).
@@ -721,6 +711,33 @@ pub fn translate_wa_event(
             msg_id: target_msg_id,
             emoji,
         },
+        E::Receipt {
+            chat,
+            id,
+            receipt_type,
+        } => AccountEvent::Receipt {
+            account: account.into(),
+            platform,
+            chat,
+            msg_id: id,
+            receipt_type,
+        },
+        E::Presence {
+            chat,
+            sender,
+            state,
+        } => AccountEvent::Presence {
+            account: account.into(),
+            platform,
+            chat,
+            sender,
+            state,
+        },
+        E::PairError(reason) => AccountEvent::PairError {
+            account: account.into(),
+            platform,
+            reason,
+        },
         E::MediaReady { chat, id, path } => AccountEvent::MediaReady {
             account: account.into(),
             platform,
@@ -788,7 +805,9 @@ pub fn translate_tg_event(
                 sender: msg.sender.clone(),
                 ts: msg.ts,
                 from_me: msg.from_me,
-                kind: if msg.has_media {
+                kind: if !msg.kind.is_empty() {
+                    msg.kind
+                } else if msg.has_media {
                     "media".into()
                 } else {
                     "text".into()
@@ -806,6 +825,13 @@ pub fn translate_tg_event(
                 message: Box::new(unified),
             }
         }
+        E::MessageEdited { chat, msg_id, body } => AccountEvent::MessageEdited {
+            account: account.into(),
+            platform,
+            chat,
+            msg_id: msg_id.to_string(),
+            body,
+        },
         E::MessagesDeleted { chat, ids } => AccountEvent::MessagesDeleted {
             account: account.into(),
             platform,

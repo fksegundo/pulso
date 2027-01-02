@@ -209,6 +209,21 @@ async fn process_message(client: &Client, node: &Node) -> Result<()> {
         .filter(|c| c.tag == "enc")
         .collect();
     if enc_children.is_empty() {
+        // Canais do WhatsApp (@newsletter) chegam em <plaintext> sem criptografia E2E
+        if meta.chat.server == "newsletter" {
+            if let Some(pt) = node.get_child("plaintext").and_then(Node::content_bytes) {
+                if let Err(e) = ingest_newsletter_message(
+                    client,
+                    &meta.chat.to_string(),
+                    &meta.id,
+                    meta.timestamp,
+                    pt,
+                    true,
+                ) {
+                    tracing::debug!("falha ao ingerir mensagem de canal {}: {e}", meta.id);
+                }
+            }
+        }
         // mensagem/status sem conteúdo cifrado (unavailable, revogação, etc.):
         // sempre enviar ack para não travar a fila offline do servidor
         tracing::debug!(
@@ -367,6 +382,83 @@ async fn send_message_ack(client: &Client, node: &Node, meta: &MessageMeta) {
         }
     }
     let _ = client.send_node(&ack).await;
+}
+
+/// Ingere uma mensagem de canal do `WhatsApp` (`@newsletter`), recebida em
+/// `<plaintext>` (ao vivo ou via histórico `GetNewsletterMessages`).
+pub(crate) fn ingest_newsletter_message(
+    client: &Client,
+    chat_jid: &str,
+    msg_id: &str,
+    ts: u64,
+    plaintext: &[u8],
+    emit_event: bool,
+) -> Result<bool> {
+    let msg = wa::Message::decode(plaintext)
+        .or_else(|_| {
+            unpad_message(plaintext, 2)
+                .ok()
+                .and_then(|u| wa::Message::decode(u.as_slice()).ok())
+                .ok_or(ClientError::ProtoDecode)
+        })
+        .map_err(|_| ClientError::ProtoDecode)?;
+    let text = extract_text(&msg);
+    let content_type = detect_content_type(&msg);
+    let media = extract_media_info(&msg);
+    if text.is_none() && media.is_none() && matches!(content_type.as_str(), "other" | "text") {
+        return Ok(false);
+    }
+    let raw_bytes = msg.encode_to_vec();
+    let (quoted_id, quoted_body) = extract_quote(&msg);
+    let stored = rz_store::StoredMessage {
+        chat_jid: chat_jid.to_string(),
+        msg_id: msg_id.to_string(),
+        sender: chat_jid.to_string(),
+        ts: ts as i64,
+        from_me: false,
+        kind: content_type.clone(),
+        body: text.clone(),
+        raw: Some(raw_bytes),
+        media_path: None,
+        status: String::new(),
+        quoted_id,
+        quoted_body,
+        reactions: None,
+    };
+    let _ = client.store().insert_message(&stored);
+    let _ = client.store().upsert_chat(chat_jid, None, ts as i64);
+
+    if client.auto_download_media() {
+        if let Some(info) = media {
+            let client2 = client.clone();
+            let id_owned = msg_id.to_string();
+            let chat_owned = chat_jid.to_string();
+            tokio::spawn(async move {
+                if let Ok(path) = download_message_media(&client2, &info, &id_owned).await {
+                    let _ = client2.store().message_set_media_path(&id_owned, &path);
+                    client2.emit(Event::MediaReady {
+                        chat: chat_owned,
+                        id: id_owned,
+                        path,
+                    });
+                }
+            });
+        }
+    }
+
+    if emit_event {
+        client.emit(Event::Message(Box::new(IncomingMessage {
+            chat: chat_jid.to_string(),
+            sender: chat_jid.to_string(),
+            id: msg_id.to_string(),
+            timestamp: ts,
+            from_me: false,
+            text,
+            content_type,
+            raw: msg,
+        })));
+    }
+    Ok(true)
 }
 
 /// Descriptografa o conteúdo e despacha conforme o tipo de mensagem.
@@ -1871,8 +1963,13 @@ async fn send_group_message_inner(
     };
     let skdm_plaintext = skdm.encode_to_vec();
 
-    // devices de todos os participantes
-    let participant_jids: Vec<Jid> = participants.iter().map(rz_binary::Jid::to_non_ad).collect();
+    // devices de todos os participantes (garantindo sempre nossos próprios devices, ex.: celular)
+    let mut participant_jids: Vec<Jid> =
+        participants.iter().map(rz_binary::Jid::to_non_ad).collect();
+    let own_non_ad = sender_lid.to_non_ad();
+    if !participant_jids.iter().any(|p| p.user == own_non_ad.user) {
+        participant_jids.push(own_non_ad);
+    }
     let mut devices = get_user_devices(client, &participant_jids).await?;
     devices.sort();
     devices.dedup();
@@ -2274,45 +2371,37 @@ pub(crate) async fn handle_incoming_retry(client: &Client, node: &Node) {
         .and_then(|s| s.raw.as_deref())
         .and_then(|raw| wa::Message::decode(raw).ok());
 
-    if from.is_group() {
-        // chaves embutidas: reestabelece sessão com quem pediu
-        if let Some(keys) = node.get_child("keys") {
-            if let Some(sender) = node.attr_jid("participant") {
-                if let Err(e) = process_retry_keys(client, &sender, keys).await {
-                    tracing::warn!("falha ao processar keys do retry: {e}");
-                }
-            }
-        }
-        if let Some(msg) = original {
-            tracing::info!("reenviando {msg_id} para {chat} após retry");
-            if let Err(e) = resend_message(client, &from, &msg, &msg_id).await {
-                tracing::warn!("falha no reenvio: {e}");
-            }
-        }
-        return;
-    }
-
     let Some(msg) = original else {
         tracing::info!("retry de {msg_id} sem plaintext guardado — nada a reenviar");
         return;
     };
     if let Err(e) = resend_to_device(client, node, &from, &msg, &msg_id, stored.as_ref()).await {
-        tracing::warn!("falha no reenvio de {msg_id} para {from}: {e}");
+        tracing::warn!("falha no reenvio de {msg_id} para {chat}: {e}");
     }
 }
 
-/// Reenvio 1:1 pós-retry (whatsmeow handleRetryReceipt): só para o device
-/// que pediu, com a sessão recriada quando necessário, `count` no enc e
-/// `device_fanout=false` — um fanout completo com o mesmo id é descartado
-/// como duplicata pelos devices que já tinham a mensagem.
+/// Reenvio 1:1 pós-retry (whatsmeow `handleRetryReceipt`): só para o device
+/// que pediu (em DM é `from`, em grupo é `participant`), com a sessão recriada
+/// quando necessário (`<keys>`, `count >= 2` ou mudança de `<registration>`),
+/// `count` no enc, `device_fanout=false` e — em grupos — `SKDM` embutido junto
+/// da mensagem original para sincronizar a sender key no dispositivo solicitante.
 async fn resend_to_device(
     client: &Client,
     receipt: &Node,
-    sender: &Jid,
+    from: &Jid,
     message: &wa::Message,
     msg_id: &str,
     stored: Option<&rz_store::StoredMessage>,
 ) -> Result<()> {
+    let is_group = from.is_group();
+    let target_device = if is_group {
+        receipt.attr_jid("participant").ok_or_else(|| {
+            ClientError::Internal("retry de grupo sem atributo participant".into())
+        })?
+    } else {
+        from.clone()
+    };
+
     let own = client.device();
     let own_pn_user = own
         .jid
@@ -2320,11 +2409,10 @@ async fn resend_to_device(
         .and_then(|j| j.parse::<Jid>().ok())
         .map(|j| j.user)
         .unwrap_or_default();
-    let own_lid_user = own
-        .lid
-        .as_deref()
-        .and_then(|j| j.parse::<Jid>().ok())
-        .map(|j| j.user)
+    let own_lid_jid: Option<Jid> = own.lid.as_deref().and_then(|j| j.parse::<Jid>().ok());
+    let own_lid_user = own_lid_jid
+        .as_ref()
+        .map(|j| j.user.clone())
         .unwrap_or_default();
     let retry = receipt.get_child("retry");
     let count: u32 = retry
@@ -2334,10 +2422,50 @@ async fn resend_to_device(
     let ts = retry
         .and_then(|r| r.attr_string("t"))
         .unwrap_or_else(|| chrono_now().to_string());
+    let receipt_reg: Option<u32> = receipt
+        .get_child("registration")
+        .and_then(Node::content_bytes)
+        .filter(|b| b.len() <= 4 && !b.is_empty())
+        .map(|b| {
+            let mut buf = [0u8; 4];
+            buf[4 - b.len()..].copy_from_slice(b);
+            u32::from_be_bytes(buf)
+        });
 
-    // receipt vindo de um device nosso: o conteúdo é a cópia DSM
-    let from_me = sender.user == own_pn_user || sender.user == own_lid_user;
-    let plaintext = if from_me {
+    let from_me = target_device.user == own_pn_user || target_device.user == own_lid_user;
+    let plaintext = if is_group {
+        // Em grupos, anexamos nossa SenderKeyDistributionMessage atual junto à
+        // mensagem original para que o celular sincronize a chave do grupo e
+        // já descriptografe esta e as próximas mensagens.
+        let group_id = from.to_string();
+        let sender_lid = own_lid_jid
+            .clone()
+            .or_else(|| own.jid.as_deref().and_then(|j| j.parse::<Jid>().ok()));
+        let mut group_msg = message.clone();
+        if let Some(slid) = sender_lid {
+            let sender_addr = slid.signal_address();
+            let lock = client.session_lock(&format!("skself:{group_id}"));
+            let dist_bytes = {
+                let _guard = lock.lock().await;
+                let mut record = client
+                    .store()
+                    .sender_key(&group_id, &sender_addr)?
+                    .unwrap_or_default();
+                let dist = record.create_distribution();
+                client
+                    .store()
+                    .save_sender_key(&group_id, &sender_addr, &record)?;
+                dist
+            };
+            group_msg.sender_key_distribution_message =
+                Some(wa::message::SenderKeyDistributionMessage {
+                    group_id: Some(group_id),
+                    axolotl_sender_key_distribution_message: Some(dist_bytes),
+                });
+        }
+        group_msg.encode_to_vec()
+    } else if from_me {
+        // receipt DM vindo de um device nosso: o conteúdo é a cópia DSM
         let destination = receipt
             .attr_string("recipient")
             .or_else(|| stored.map(|s| s.chat_jid.clone()))
@@ -2357,29 +2485,34 @@ async fn resend_to_device(
     };
 
     // identidade de criptografia: PN vira LID quando mapeado
-    let mut enc_jid = sender.clone();
-    if sender.server == rz_binary::SERVER_USER {
-        if let Ok(Some(lid)) = client.store().lid_for_pn(&sender.user) {
+    let mut enc_jid = target_device.clone();
+    if target_device.server == rz_binary::SERVER_USER {
+        if let Ok(Some(lid)) = client.store().lid_for_pn(&target_device.user) {
             if let Ok(mut lid_jid) = format!("{lid}@lid").parse::<Jid>() {
-                lid_jid.device = sender.device;
+                lid_jid.device = target_device.device;
                 enc_jid = lid_jid;
             }
         }
     }
     let address = enc_jid.signal_address();
-    let has_session = client
-        .store()
-        .session(&address)?
-        .is_some_and(|r| r.current.is_some());
+    let stored_session = client.store().session(&address)?;
+    let current_state = stored_session.as_ref().and_then(|r| r.current.as_ref());
+    let has_session = current_state.is_some();
+    let reg_mismatch = match (receipt_reg, current_state.map(|s| s.remote_registration)) {
+        (Some(r_reg), Some(s_reg)) if r_reg != 0 && s_reg != 0 => r_reg != s_reg,
+        _ => false,
+    };
     if let Some(keys) = receipt.get_child("keys") {
-        process_retry_keys(client, &enc_jid, keys).await?;
+        process_retry_keys(client, &enc_jid, keys, receipt_reg.unwrap_or(0)).await?;
         tracing::info!("retry {msg_id}: sessão com {enc_jid} recriada pelas keys do receipt");
-    } else if !has_session || count >= 2 {
+    } else if !has_session || count >= 2 || reg_mismatch {
         let bundles = fetch_prekeys(client, std::slice::from_ref(&enc_jid)).await?;
         for (jid, bundle) in &bundles {
             process_bundle(client, jid, bundle).await?;
         }
-        tracing::info!("retry {msg_id}: sessão com {enc_jid} recriada via prekeys do servidor");
+        tracing::info!(
+            "retry {msg_id}: sessão com {enc_jid} recriada via prekeys do servidor (count={count}, reg_mismatch={reg_mismatch})"
+        );
     }
 
     let count_str = count.to_string();
@@ -2387,11 +2520,12 @@ async fn resend_to_device(
     if let Some(mt) = media_type_of(message) {
         enc_extra.push(("mediatype", mt));
     }
-    let (enc, is_pk) = encrypt_for_device(client, &plaintext, sender, &enc_jid, &enc_extra).await?;
+    let (enc, is_pk) =
+        encrypt_for_device(client, &plaintext, &target_device, &enc_jid, &enc_extra).await?;
 
     let msg_type = detect_content_type(message);
     let mut node = Node::new("message")
-        .attr("to", NodeValue::Jid(sender.clone()))
+        .attr("to", NodeValue::Jid(from.clone()))
         .attr("type", if msg_type == "text" { "text" } else { "media" })
         .attr("id", msg_id)
         .attr("t", ts)
@@ -2408,12 +2542,17 @@ async fn resend_to_device(
         }
     }
     tracing::info!(
-        "retry {msg_id}: reenviando só para {sender} (count={count}, pkmsg={is_pk}, dsm={from_me})"
+        "retry {msg_id}: reenviando 1:1 para {target_device} em {from} (group={is_group}, count={count}, pkmsg={is_pk}, dsm={from_me})"
     );
     client.send_node(&node.children(children)).await
 }
 
-async fn process_retry_keys(client: &Client, sender: &Jid, keys: &Node) -> Result<()> {
+async fn process_retry_keys(
+    client: &Client,
+    sender: &Jid,
+    keys: &Node,
+    registration_id: u32,
+) -> Result<()> {
     let identity = keys
         .get_child("identity")
         .and_then(|n| n.content_bytes().map(<[u8]>::to_vec))
@@ -2454,7 +2593,7 @@ async fn process_retry_keys(client: &Client, sender: &Jid, keys: &Node) -> Resul
         .and_then(|s| s.try_into().ok())
         .unwrap_or([0u8; 64]);
     let bundle = crate::prekey::PreKeyBundle {
-        registration_id: 0, // vem no irmão registration — o X3DH não depende dele
+        registration_id,
         device_id: sender.device as u32,
         pre_key: match (one_time_id, one_time) {
             (Some(id), Some(pk)) => {
@@ -2473,72 +2612,6 @@ async fn process_retry_keys(client: &Client, sender: &Jid, keys: &Node) -> Resul
             .map_err(|_| ClientError::Internal("identity inválida".into()))?,
     };
     process_bundle(client, sender, &bundle).await
-}
-
-/// Reenvia uma mensagem preservando o id original (fluxo de retry).
-async fn resend_message(client: &Client, to: &Jid, message: &wa::Message, id: &str) -> Result<()> {
-    // a lógica de fanout é a mesma do envio normal; o id precisa ser o
-    // original para o destinatário correlacionar com a mensagem que falhou
-    let own = client.device();
-    let own_jid_str = own.jid.clone().ok_or(ClientError::NotPaired)?;
-    let own_jid: Jid = own_jid_str
-        .parse()
-        .map_err(|_| ClientError::Internal("jid próprio inválido".into()))?;
-    let own_lid_jid: Option<Jid> = own.lid.as_deref().and_then(|l| l.parse().ok());
-    // grupos não usam fanout 1:1 — o reenvio precisa ser por sender keys,
-    // preservando o id para o destinatário correlacionar com a falha
-    if to.is_group() {
-        return send_group_message_inner(
-            client,
-            to,
-            message,
-            &own_jid,
-            own_lid_jid.as_ref(),
-            id,
-            false,
-        )
-        .await
-        .map(|_| ());
-    }
-    let plaintext = prost::Message::encode_to_vec(message);
-    let dsm = wa::Message {
-        device_sent_message: Some(Box::new(wa::message::DeviceSentMessage {
-            destination_jid: Some(to.to_string()),
-            message: Some(Box::new(message.clone())),
-            phash: None,
-        })),
-        ..Default::default()
-    };
-    let dsm_plaintext = dsm.encode_to_vec();
-    let targets = vec![to.to_non_ad(), own_jid.to_non_ad()];
-    let mut devices = get_user_devices(client, &targets).await?;
-    devices.sort();
-    devices.dedup();
-    let enc_extra: &[(&str, &str)] = match media_type_of(message) {
-        Some(mt) => &[("mediatype", mt)],
-        None => &[],
-    };
-    let (participant_nodes, any_pkmsg) = encrypt_fanout(
-        client,
-        &devices,
-        &plaintext,
-        Some(&dsm_plaintext),
-        &own_jid,
-        own_lid_jid.as_ref(),
-        enc_extra,
-    )
-    .await?;
-    let msg_type = detect_content_type(message);
-    let node = Node::new("message")
-        .attr("id", id)
-        .attr("type", if msg_type == "text" { "text" } else { "media" })
-        .attr("to", NodeValue::Jid(to.clone()));
-    let mut children = vec![Node::new("participants").children(participant_nodes)];
-    if any_pkmsg {
-        children.extend(device_identity_node(client));
-    }
-    client.send_node(&node.children(children)).await?;
-    Ok(())
 }
 
 // ---------- extração e download de mídia ----------

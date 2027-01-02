@@ -24,6 +24,9 @@ pub fn event_name(ev: &AccountEvent) -> &'static str {
         AccountEvent::MessageEdited { .. } => "message_edited",
         AccountEvent::MessagesDeleted { .. } => "messages_deleted",
         AccountEvent::Reaction { .. } => "reaction",
+        AccountEvent::Receipt { .. } => "receipt",
+        AccountEvent::Presence { .. } => "presence",
+        AccountEvent::PairError { .. } => "pair_error",
         AccountEvent::ChatInvalidated { .. } => "chat_invalidated",
         AccountEvent::MediaReady { .. } => "media_ready",
         AccountEvent::AvatarReady { .. } => "avatar_ready",
@@ -39,6 +42,8 @@ pub fn event_chat(ev: &AccountEvent) -> Option<&str> {
         AccountEvent::MessageEdited { chat, .. }
         | AccountEvent::MessagesDeleted { chat, .. }
         | AccountEvent::Reaction { chat, .. }
+        | AccountEvent::Receipt { chat, .. }
+        | AccountEvent::Presence { chat, .. }
         | AccountEvent::MediaReady { chat, .. }
         | AccountEvent::AvatarReady { chat, .. } => Some(chat),
         _ => None,
@@ -54,6 +59,9 @@ pub fn event_account(ev: &AccountEvent) -> &str {
         | AccountEvent::MessageEdited { account, .. }
         | AccountEvent::MessagesDeleted { account, .. }
         | AccountEvent::Reaction { account, .. }
+        | AccountEvent::Receipt { account, .. }
+        | AccountEvent::Presence { account, .. }
+        | AccountEvent::PairError { account, .. }
         | AccountEvent::ChatInvalidated { account, .. }
         | AccountEvent::MediaReady { account, .. }
         | AccountEvent::AvatarReady { account, .. }

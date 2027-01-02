@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Pulso — cliente `WhatsApp` & Telegram desktop nativo em Rust + Slint.
 
+mod ai;
 mod media_io;
 mod notifications;
+mod scheduler;
 mod settings;
 mod sticker_anim;
 mod transcribe;
@@ -1105,6 +1107,7 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         app.set_cfg_notifications_enabled(cfg.notifications_enabled);
         app.set_cfg_notifications_preview(cfg.notifications_preview);
+        app.set_cfg_notify_status(cfg.notify_status);
         app.set_cfg_show_delivery_status(cfg.show_delivery_status);
         app.set_cfg_send_read_receipts(cfg.send_read_receipts);
         app.set_cfg_send_typing_indicator(cfg.send_typing_indicator);
@@ -1119,8 +1122,22 @@ fn main() -> anyhow::Result<()> {
         app.set_cfg_stt_api_key(SharedString::from(cfg.stt_api_key.as_str()));
         app.set_cfg_stt_api_model(SharedString::from(cfg.stt_api_model.as_str()));
         app.set_cfg_stt_language(SharedString::from(cfg.stt_language.as_str()));
+        app.set_cfg_stt_hybrid_order(SharedString::from(cfg.stt_hybrid_order.as_str()));
+        app.set_cfg_ai_default_provider(SharedString::from(cfg.ai_default_provider.as_str()));
+        app.set_cfg_ai_default_model(SharedString::from(cfg.ai_default_model.as_str()));
+        app.set_cfg_ai_image_model(SharedString::from(cfg.ai_image_model.as_str()));
+        app.set_cfg_ai_openrouter_key(SharedString::from(cfg.ai_openrouter_key.as_str()));
+        app.set_cfg_ai_gemini_key(SharedString::from(cfg.ai_gemini_key.as_str()));
+        app.set_cfg_ai_openai_key(SharedString::from(cfg.ai_openai_key.as_str()));
+        app.set_cfg_ai_groq_key(SharedString::from(cfg.ai_groq_key.as_str()));
+        app.set_cfg_ai_custom_url(SharedString::from(cfg.ai_custom_url.as_str()));
+        app.set_cfg_ai_custom_key(SharedString::from(cfg.ai_custom_key.as_str()));
+        app.set_ai_image_available(cfg.ai_config().has_image_capable_provider());
         app.global::<I18n>().set_lang(cfg.language);
     }
+    let ai_session: Arc<std::sync::Mutex<AiPanelSession>> =
+        Arc::new(std::sync::Mutex::new(AiPanelSession::default()));
+    let (ai_ui_tx, ai_ui_rx) = std_mpsc::channel::<AiUiEvent>();
     // canal de cliques em notificações desktop (KDE Plasma / Linux)
     let (notif_click_tx, notif_click_rx) = std_mpsc::channel::<notifications::NotificationTarget>();
     // primeiro uso abre no onboarding (idioma → plataforma) em vez de cair
@@ -1343,6 +1360,8 @@ fn main() -> anyhow::Result<()> {
             apply_group_members_to_ui(&app, &gm_sel, &jid_string);
             app.set_current_chat_account(SharedString::from(account.as_str()));
             app.set_current_chat_via(SharedString::from(via_label(&acc_sel, &account)));
+            app.set_current_chat_read_only(store.chat_is_read_only(&jid_string));
+            app.set_slash_palette_open(false);
         }
         // marca como lida: zera contador e atualiza lista + abas de conta imediatamente
         let _ = store.chat_set_unread(&jid_string, 0);
@@ -1373,6 +1392,13 @@ fn main() -> anyhow::Result<()> {
             // membros de grupo e presença granulada são whatsapp-only;
             // download sob demanda de mídias funciona nas duas plataformas
             if let Some(client) = wa {
+                if jid_bg.ends_with("@newsletter") {
+                    if let Ok(loaded) = client.fetch_newsletter_messages(&jid_bg, 50).await {
+                        if loaded > 0 {
+                            let _ = notice_bg.send("reload-chat".to_string());
+                        }
+                    }
+                }
                 // baixa sob demanda mídias de HistorySync (imagens, áudios, figurinhas,
                 // vídeos) visíveis nesta conversa que ainda não estão em disco
                 let recent = store2
@@ -1389,7 +1415,7 @@ fn main() -> anyhow::Result<()> {
                                 .insert(jid_bg.clone(), names);
                             let _ = notice_bg.send("group-members".to_string());
                         }
-                    } else {
+                    } else if chat_jid.server != "newsletter" {
                         let _ = rz_client::subscribe_presence(&client, &chat_jid).await;
                     }
                 }
@@ -1403,13 +1429,17 @@ fn main() -> anyhow::Result<()> {
     });
 
     let cc2 = Arc::clone(&current_chat);
-    let send_tx2 = send_tx;
+    let send_tx2 = send_tx.clone();
     let rt_send = Arc::clone(&reply_target);
     let et_send = Arc::clone(&edit_target);
     let acc_send_edit = Arc::clone(&accounts);
     let rt_edit = rt_handle.clone();
     let notice_edit = notice_tx.clone();
     let weak_send = weak.clone();
+    let cfg_send = Arc::clone(&settings);
+    let ai_sess_send = Arc::clone(&ai_session);
+    let ai_tx_send = ai_ui_tx.clone();
+    let md_send = media_dir.clone();
     app.on_send_message(move |text| {
         let (cur_acc, jid) = cc2
             .lock()
@@ -1417,6 +1447,228 @@ fn main() -> anyhow::Result<()> {
             .clone();
         if jid.is_empty() {
             return;
+        }
+        if let Some(app) = weak_send.upgrade() {
+            app.set_slash_palette_open(false);
+        }
+        let raw_text = text.to_string();
+        // Comandos `/` (estilo Slack) funcionam inclusive em canais somente leitura
+        if let Some(cmd) = ai::parse_slash_command(&raw_text) {
+            match cmd {
+                ai::SlashCommand::Ai {
+                    provider,
+                    model,
+                    prompt,
+                } => {
+                    if prompt.trim().is_empty() {
+                        let _ = notice_edit.send(
+                            "toast:Use /ai <pergunta> (ex.: /ai Resuma as mensagens de hoje)"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                    let ai_cfg = cfg_send
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ai_config();
+                    let chat_ctx = acc_send_edit
+                        .store(&cur_acc)
+                        .map(|st| build_chat_context_for_ai(&st, &jid, 60))
+                        .unwrap_or_default();
+                    let turns = vec![ai::AiTurn {
+                        role: "user".into(),
+                        content: prompt,
+                    }];
+                    {
+                        let mut sess = ai_sess_send
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sess.provider.clone_from(&provider);
+                        sess.model.clone_from(&model);
+                        sess.chat_context.clone_from(&chat_ctx);
+                        sess.turns.clone_from(&turns);
+                        sess.last_text.clear();
+                        sess.last_image_path = None;
+                        sess.is_image_mode = false;
+                    }
+                    let _ = ai_tx_send.send(AiUiEvent::Loading {
+                        label: format!(
+                            "{}/{}",
+                            ai_cfg.resolve_provider(provider.as_deref()),
+                            ai_cfg.resolve_model(
+                                &ai_cfg.resolve_provider(provider.as_deref()),
+                                model.as_deref()
+                            )
+                        ),
+                    });
+                    let ai_tx_bg = ai_tx_send.clone();
+                    let sess_bg = Arc::clone(&ai_sess_send);
+                    rt_edit.spawn(async move {
+                        match ai::chat_completion(
+                            &ai_cfg,
+                            provider.as_deref(),
+                            model.as_deref(),
+                            &turns,
+                            &chat_ctx,
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                {
+                                    let mut s = sess_bg
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    s.turns.push(ai::AiTurn {
+                                        role: "assistant".into(),
+                                        content: res.text.clone(),
+                                    });
+                                    s.last_text.clone_from(&res.text);
+                                    s.provider = Some(res.provider.clone());
+                                    s.model = Some(res.model.clone());
+                                }
+                                let _ = ai_tx_bg.send(AiUiEvent::TextReady {
+                                    label: format!("{}/{}", res.provider, res.model),
+                                    text: res.text,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = ai_tx_bg.send(AiUiEvent::Error(e));
+                            }
+                        }
+                    });
+                }
+                ai::SlashCommand::AiImage {
+                    provider,
+                    model,
+                    prompt,
+                } => {
+                    if prompt.trim().is_empty() {
+                        let _ = notice_edit
+                            .send("toast:Use /ai-image-create <descrição da imagem>".to_string());
+                        return;
+                    }
+                    let ai_cfg = cfg_send
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ai_config();
+                    {
+                        let mut sess = ai_sess_send
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        sess.provider.clone_from(&provider);
+                        sess.model.clone_from(&model);
+                        sess.turns = vec![ai::AiTurn {
+                            role: "user".into(),
+                            content: prompt.clone(),
+                        }];
+                        sess.last_text.clear();
+                        sess.last_image_path = None;
+                        sess.is_image_mode = true;
+                    }
+                    let _ = ai_tx_send.send(AiUiEvent::Loading {
+                        label: "gerando imagem…".into(),
+                    });
+                    let ai_tx_bg = ai_tx_send.clone();
+                    let sess_bg = Arc::clone(&ai_sess_send);
+                    let out_dir = md_send.join("ai_generated");
+                    rt_edit.spawn(async move {
+                        match ai::generate_image(
+                            &ai_cfg,
+                            provider.as_deref(),
+                            model.as_deref(),
+                            &prompt,
+                            &out_dir,
+                        )
+                        .await
+                        {
+                            Ok(img) => {
+                                {
+                                    let mut s = sess_bg
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    s.last_image_path = Some(img.path.clone());
+                                    s.last_text.clone_from(&img.caption);
+                                    s.provider = Some(img.provider.clone());
+                                    s.model = Some(img.model.clone());
+                                }
+                                let _ = ai_tx_bg.send(AiUiEvent::ImageReady {
+                                    label: format!("{}/{}", img.provider, img.model),
+                                    path: img.path,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = ai_tx_bg.send(AiUiEvent::Error(e));
+                            }
+                        }
+                    });
+                }
+                ai::SlashCommand::Schedule { interval, prompt } => {
+                    if let Some(app) = weak_send.upgrade() {
+                        if let Some(st) = acc_send_edit.store(&cur_acc) {
+                            let ro = st.chat_is_read_only(&jid);
+                            app.set_sched_job_read_chats(SharedString::from(jid.as_str()));
+                            app.set_sched_job_write_chats(SharedString::from(if ro {
+                                ""
+                            } else {
+                                jid.as_str()
+                            }));
+                            if let Some(iv) = interval {
+                                app.set_sched_job_interval(SharedString::from(iv));
+                            }
+                            if let Some(pr) = prompt {
+                                app.set_sched_job_prompt(SharedString::from(pr));
+                            }
+                            app.set_sched_job_feedback(SharedString::from(""));
+                            reload_scheduled_jobs_ui(&app, &st);
+                            app.set_scheduler_modal_open(true);
+                        }
+                    }
+                }
+                ai::SlashCommand::ScheduleMessage { when, body } => {
+                    if let Some(st) = acc_send_edit.store(&cur_acc) {
+                        if st.chat_is_read_only(&jid) {
+                            let _ = notice_edit.send(
+                                "toast:Canal somente leitura — não é possível agendar envio aqui"
+                                    .to_string(),
+                            );
+                            return;
+                        }
+                        if when.is_empty() || body.is_empty() {
+                            if let Some(app) = weak_send.upgrade() {
+                                app.set_sched_msg_body(SharedString::from(body));
+                                app.set_sched_msg_error(SharedString::from(""));
+                                reload_scheduled_msgs_ui(&app, &st);
+                                app.set_sched_msg_modal_open(true);
+                            }
+                            return;
+                        }
+                        let now = now_ts();
+                        match scheduler::parse_schedule_datetime(&when, now) {
+                            Ok(ts) => {
+                                let _ = st.schedule_message_add(&cur_acc, &jid, &body, ts, now);
+                                let _ = notice_edit.send(format!(
+                                    "toast:Mensagem agendada para {}",
+                                    scheduler::format_local_ts(ts)
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = notice_edit.send(format!("toast:{e}"));
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // Bloqueia envio normal em canais somente leitura (sem permissão de escrita)
+        if let Some(st) = acc_send_edit.store(&cur_acc) {
+            if st.chat_is_read_only(&jid) {
+                let _ = notice_edit.send(
+                    "toast:Canal somente leitura — use /ai para resumir ou buscar ofertas"
+                        .to_string(),
+                );
+                return;
+            }
         }
         // modo edição: o envio altera a mensagem original em vez de criar outra
         let taken_mid = et_send
@@ -1428,7 +1680,7 @@ fn main() -> anyhow::Result<()> {
                 app.set_reply_text(SharedString::from(""));
                 app.set_is_editing(false);
             }
-            let text = text.to_string();
+            let text = raw_text;
             if text.trim().is_empty() {
                 return;
             }
@@ -1455,8 +1707,753 @@ fn main() -> anyhow::Result<()> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let _ = send_tx2.try_send((cur_acc, jid, text.to_string(), reply));
+        let _ = send_tx2.try_send((cur_acc, jid, raw_text, reply));
     });
+
+    // Paleta de comandos `/` (estilo Slack) atualizada ao digitar no compositor
+    let weak_draft = weak.clone();
+    let cfg_draft = Arc::clone(&settings);
+    app.on_draft_edited(move |text| {
+        let Some(app) = weak_draft.upgrade() else {
+            return;
+        };
+        let s = text.as_str();
+        if !s.starts_with('/') || s.contains(' ') {
+            app.set_slash_palette_open(false);
+            return;
+        }
+        let q = s.to_ascii_lowercase();
+        let cfg = cfg_draft
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let def_badge = format!("{}/{}", cfg.ai_default_provider, cfg.ai_default_model);
+        let has_img = cfg.ai_config().has_image_capable_provider();
+        drop(cfg);
+        let mut all = vec![
+            SlashCmdItem {
+                command: SharedString::from("/ai"),
+                template: SharedString::from("/ai "),
+                description: SharedString::from("Perguntar à IA usando o padrão configurado"),
+                badge: SharedString::from(def_badge),
+            },
+            SlashCmdItem {
+                command: SharedString::from("/ai-model:<modelo>"),
+                template: SharedString::from("/ai-model:gemini-2.5-flash "),
+                description: SharedString::from("Escolher modelo específico na hora"),
+                badge: SharedString::from("modelo"),
+            },
+            SlashCmdItem {
+                command: SharedString::from("/ai-provider:<prov>"),
+                template: SharedString::from("/ai-provider:gemini "),
+                description: SharedString::from(
+                    "Escolher provedor (openrouter, gemini, openai, groq)",
+                ),
+                badge: SharedString::from("provedor"),
+            },
+        ];
+        if has_img {
+            all.push(SlashCmdItem {
+                command: SharedString::from("/ai-image-create"),
+                template: SharedString::from("/ai-image-create "),
+                description: SharedString::from(
+                    "Gerar imagem com IA (pré-visualização antes de enviar)",
+                ),
+                badge: SharedString::from("imagem"),
+            });
+        }
+        all.push(SlashCmdItem {
+            command: SharedString::from("/schedule"),
+            template: SharedString::from("/schedule "),
+            description: SharedString::from("Agendar tarefa/resumo recorrente com permissões"),
+            badge: SharedString::from("scheduler"),
+        });
+        if !app.get_current_chat_read_only() {
+            all.push(SlashCmdItem {
+                command: SharedString::from("/agendar"),
+                template: SharedString::from("/agendar +30m "),
+                description: SharedString::from("Agendar mensagem para horário específico"),
+                badge: SharedString::from("horário"),
+            });
+        }
+        let filtered: Vec<SlashCmdItem> = all
+            .into_iter()
+            .filter(|c| q == "/" || c.command.to_ascii_lowercase().starts_with(&q))
+            .collect();
+        app.set_slash_palette_open(!filtered.is_empty());
+        app.set_slash_commands(ModelRc::new(VecModel::from(filtered)));
+    });
+
+    // Painel efêmero de IA: continuar/refinar, enviar aqui, enviar para outro chat, copiar, descartar
+    let ai_sess_ref = Arc::clone(&ai_session);
+    let ai_tx_ref = ai_ui_tx.clone();
+    let cfg_ref = Arc::clone(&settings);
+    let rt_ref = rt_handle.clone();
+    let md_ref = media_dir.clone();
+    app.on_ai_refine(move |follow_up| {
+        let follow = follow_up.trim().to_string();
+        if follow.is_empty() {
+            return;
+        }
+        let ai_cfg = cfg_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ai_config();
+        let (is_img, provider, model, turns, ctx) = {
+            let mut s = ai_sess_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.turns.push(ai::AiTurn {
+                role: "user".into(),
+                content: follow,
+            });
+            (
+                s.is_image_mode,
+                s.provider.clone(),
+                s.model.clone(),
+                s.turns.clone(),
+                s.chat_context.clone(),
+            )
+        };
+        let _ = ai_tx_ref.send(AiUiEvent::Loading {
+            label: "refinando…".into(),
+        });
+        let tx = ai_tx_ref.clone();
+        let sess_bg = Arc::clone(&ai_sess_ref);
+        let out_dir = md_ref.join("ai_generated");
+        rt_ref.spawn(async move {
+            if is_img {
+                let combined_prompt = turns
+                    .iter()
+                    .map(|t| t.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join(". Ajuste: ");
+                match ai::generate_image(
+                    &ai_cfg,
+                    provider.as_deref(),
+                    model.as_deref(),
+                    &combined_prompt,
+                    &out_dir,
+                )
+                .await
+                {
+                    Ok(img) => {
+                        {
+                            let mut s = sess_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            s.last_image_path = Some(img.path.clone());
+                            s.last_text.clone_from(&img.caption);
+                        }
+                        let _ = tx.send(AiUiEvent::ImageReady {
+                            label: format!("{}/{}", img.provider, img.model),
+                            path: img.path,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AiUiEvent::Error(e));
+                    }
+                }
+            } else {
+                match ai::chat_completion(
+                    &ai_cfg,
+                    provider.as_deref(),
+                    model.as_deref(),
+                    &turns,
+                    &ctx,
+                )
+                .await
+                {
+                    Ok(res) => {
+                        {
+                            let mut s = sess_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            s.turns.push(ai::AiTurn {
+                                role: "assistant".into(),
+                                content: res.text.clone(),
+                            });
+                            s.last_text.clone_from(&res.text);
+                        }
+                        let _ = tx.send(AiUiEvent::TextReady {
+                            label: format!("{}/{}", res.provider, res.model),
+                            text: res.text,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AiUiEvent::Error(e));
+                    }
+                }
+            }
+        });
+    });
+
+    let ai_sess_sh = Arc::clone(&ai_session);
+    let cc_aish = Arc::clone(&current_chat);
+    let acc_aish = Arc::clone(&accounts);
+    let send_tx_ai = send_tx.clone();
+    let rt_aish = rt_handle.clone();
+    let notice_aish = notice_tx.clone();
+    let weak_aish = weak.clone();
+    app.on_ai_send_here(move || {
+        let (acc, jid) = cc_aish
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if jid.is_empty() {
+            return;
+        }
+        if let Some(st) = acc_aish.store(&acc) {
+            if st.chat_is_read_only(&jid) {
+                let _ = notice_aish.send("toast:Canal somente leitura".to_string());
+                return;
+            }
+        }
+        let (img_path, text) = {
+            let s = ai_sess_sh
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.last_image_path.clone(), s.last_text.clone())
+        };
+        dispatch_ai_payload_to_chat(
+            &acc_aish,
+            &send_tx_ai,
+            &rt_aish,
+            &notice_aish,
+            acc,
+            jid,
+            img_path,
+            text,
+        );
+        if let Some(app) = weak_aish.upgrade() {
+            app.set_ai_panel_open(false);
+        }
+    });
+
+    let weak_aiso = weak.clone();
+    let acc_aiso = Arc::clone(&accounts);
+    app.on_ai_open_send_other(move || {
+        let Some(app) = weak_aiso.upgrade() else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for entry in acc_aiso.entries() {
+            if let Some(st) = acc_aiso.store(&entry.id) {
+                if let Ok(chats) = st.chats_with_meta() {
+                    for c in chats {
+                        if c.jid == "status@broadcast" || st.chat_is_read_only(&c.jid) {
+                            continue;
+                        }
+                        let name = chat_display_name(&st, &c.jid);
+                        targets.push(AiTargetChatItem {
+                            account: SharedString::from(entry.id.as_str()),
+                            jid: SharedString::from(c.jid.as_str()),
+                            name: SharedString::from(format!("[{}] {}", entry.label, name)),
+                        });
+                    }
+                }
+            }
+        }
+        app.set_ai_target_chats(ModelRc::new(VecModel::from(targets)));
+        app.set_ai_target_modal_open(true);
+    });
+
+    let ai_sess_stc = Arc::clone(&ai_session);
+    let acc_aistc = Arc::clone(&accounts);
+    let send_tx_aistc = send_tx;
+    let rt_aistc = rt_handle.clone();
+    let notice_aistc = notice_tx.clone();
+    let weak_aistc = weak.clone();
+    app.on_ai_send_to_chat(move |acc, jid| {
+        let (img_path, text) = {
+            let s = ai_sess_stc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (s.last_image_path.clone(), s.last_text.clone())
+        };
+        dispatch_ai_payload_to_chat(
+            &acc_aistc,
+            &send_tx_aistc,
+            &rt_aistc,
+            &notice_aistc,
+            acc.to_string(),
+            jid.to_string(),
+            img_path,
+            text,
+        );
+        if let Some(app) = weak_aistc.upgrade() {
+            app.set_ai_panel_open(false);
+        }
+    });
+
+    let ai_sess_cp = Arc::clone(&ai_session);
+    let notice_aicp = notice_tx.clone();
+    app.on_ai_copy_result(move || {
+        let text = ai_sess_cp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_text
+            .clone();
+        if !text.is_empty() {
+            copy_to_clipboard(&text);
+            let _ = notice_aicp.send("toast:Resposta da IA copiada".to_string());
+        }
+    });
+
+    let weak_aid = weak.clone();
+    app.on_ai_dismiss(move || {
+        if let Some(app) = weak_aid.upgrade() {
+            app.set_ai_panel_open(false);
+        }
+    });
+
+    // Mídia recente clicável no painel lateral + Galeria de mídia da conversa
+    let weak_pm = weak.clone();
+    app.on_open_profile_media(move |kind, path| {
+        let p = PathBuf::from(path.as_str());
+        if !p.exists() {
+            return;
+        }
+        if matches!(kind.as_str(), "image" | "sticker") {
+            if let (Some(app), Ok(img)) = (weak_pm.upgrade(), slint::Image::load_from_path(&p)) {
+                app.set_lightbox_image(img);
+                app.set_lightbox_open(true);
+            }
+        } else {
+            media_io::open_with_os(path.as_str());
+        }
+    });
+
+    let weak_gal = weak.clone();
+    let cc_gal = Arc::clone(&current_chat);
+    let acc_gal = Arc::clone(&accounts);
+    app.on_open_media_gallery(move || {
+        let Some(app) = weak_gal.upgrade() else {
+            return;
+        };
+        let (acc, jid) = cc_gal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(st) = acc_gal.store(&acc) {
+            app.set_media_gallery_filter(SharedString::from(""));
+            app.set_media_gallery_query(SharedString::from(""));
+            load_media_gallery_into(&app, &st, &jid, "", "");
+            app.set_media_gallery_open(true);
+        }
+    });
+
+    let weak_galf = weak.clone();
+    let cc_galf = Arc::clone(&current_chat);
+    let acc_galf = Arc::clone(&accounts);
+    app.on_filter_media_gallery(move |kind, query| {
+        let Some(app) = weak_galf.upgrade() else {
+            return;
+        };
+        let (acc, jid) = cc_galf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(st) = acc_galf.store(&acc) {
+            load_media_gallery_into(&app, &st, &jid, kind.as_str(), query.as_str());
+        }
+    });
+
+    let weak_galo = weak.clone();
+    let cc_galo = Arc::clone(&current_chat);
+    let acc_galo = Arc::clone(&accounts);
+    let rt_galo = rt_handle.clone();
+    let notice_galo = notice_tx.clone();
+    app.on_gallery_open_item(move |msg_id, kind, path| {
+        let p = PathBuf::from(path.as_str());
+        if p.exists() {
+            if matches!(kind.as_str(), "image" | "sticker") {
+                if let (Some(app), Ok(img)) =
+                    (weak_galo.upgrade(), slint::Image::load_from_path(&p))
+                {
+                    app.set_lightbox_image(img);
+                    app.set_lightbox_open(true);
+                }
+            } else {
+                media_io::open_with_os(path.as_str());
+            }
+            return;
+        }
+        // baixa sob demanda se ainda não está no disco
+        let (acc, jid) = cc_galo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let backend = acc_galo.backend(&acc);
+        let mid = msg_id.to_string();
+        let notice = notice_galo.clone();
+        rt_galo.spawn(async move {
+            if let Some(b) = backend {
+                match b.download_media(&jid, &mid).await {
+                    Ok(dl) => {
+                        media_io::open_with_os(&dl);
+                        let _ = notice.send("toast:Mídia baixada".to_string());
+                    }
+                    Err(e) => {
+                        let _ = notice.send(format!("toast:Falha ao baixar mídia: {e}"));
+                    }
+                }
+            }
+        });
+    });
+
+    let cc_gals = Arc::clone(&current_chat);
+    let acc_gals = Arc::clone(&accounts);
+    let rt_gals = rt_handle.clone();
+    let notice_gals = notice_tx.clone();
+    app.on_gallery_save_item(move |msg_id, kind, path| {
+        let (acc, jid) = cc_gals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let p = PathBuf::from(path.as_str());
+        let backend = acc_gals.backend(&acc);
+        let mid = msg_id.to_string();
+        let kind_s = kind.to_string();
+        let notice = notice_gals.clone();
+        rt_gals.spawn(async move {
+            let src = if p.exists() {
+                p
+            } else if let Some(b) = backend {
+                match b.download_media(&jid, &mid).await {
+                    Ok(dl) => PathBuf::from(dl),
+                    Err(e) => {
+                        let _ = notice.send(format!("toast:Falha ao baixar: {e}"));
+                        return;
+                    }
+                }
+            } else {
+                let _ = notice.send("toast:Arquivo não disponível localmente".to_string());
+                return;
+            };
+            let fname = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| format!("pulso_{kind_s}"), str::to_string);
+            let saved = tokio::task::spawn_blocking(move || {
+                let dest = rfd::FileDialog::new().set_file_name(&fname).save_file()?;
+                std::fs::copy(&src, &dest).ok().map(|_| dest)
+            })
+            .await
+            .ok()
+            .flatten();
+            if saved.is_some() {
+                let _ = notice.send("toast:Mídia salva com sucesso".to_string());
+            }
+        });
+    });
+
+    // Mensagens agendadas (modal + criação + cancelamento)
+    let weak_sm = weak.clone();
+    let cc_sm = Arc::clone(&current_chat);
+    let acc_sm = Arc::clone(&accounts);
+    app.on_open_sched_msg_modal(move || {
+        let Some(app) = weak_sm.upgrade() else {
+            return;
+        };
+        let (acc, _jid) = cc_sm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(st) = acc_sm.store(&acc) {
+            let draft = app.get_draft_text();
+            if !draft.is_empty() {
+                app.set_sched_msg_body(draft);
+            }
+            app.set_sched_msg_error(SharedString::from(""));
+            reload_scheduled_msgs_ui(&app, &st);
+            app.set_sched_msg_modal_open(true);
+        }
+    });
+
+    let weak_smc = weak.clone();
+    let cc_smc = Arc::clone(&current_chat);
+    let acc_smc = Arc::clone(&accounts);
+    let notice_smc = notice_tx.clone();
+    app.on_create_sched_msg(move |when, body| {
+        let Some(app) = weak_smc.upgrade() else {
+            return;
+        };
+        let (acc, jid) = cc_smc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(st) = acc_smc.store(&acc) else {
+            return;
+        };
+        if st.chat_is_read_only(&jid) {
+            app.set_sched_msg_error(SharedString::from("Canal somente leitura"));
+            return;
+        }
+        let body_s = body.trim().to_string();
+        if body_s.is_empty() {
+            app.set_sched_msg_error(SharedString::from("Digite a mensagem a agendar"));
+            return;
+        }
+        let now = now_ts();
+        match scheduler::parse_schedule_datetime(when.as_str(), now) {
+            Ok(ts) => {
+                let _ = st.schedule_message_add(&acc, &jid, &body_s, ts, now);
+                app.set_sched_msg_body(SharedString::from(""));
+                app.set_draft_text(SharedString::from(""));
+                app.set_sched_msg_error(SharedString::from(""));
+                reload_scheduled_msgs_ui(&app, &st);
+                let _ = notice_smc.send(format!(
+                    "toast:Agendada para {}",
+                    scheduler::format_local_ts(ts)
+                ));
+            }
+            Err(e) => {
+                app.set_sched_msg_error(SharedString::from(e));
+            }
+        }
+    });
+
+    let weak_smd = weak.clone();
+    let cc_smd = Arc::clone(&current_chat);
+    let acc_smd = Arc::clone(&accounts);
+    app.on_cancel_sched_msg(move |id| {
+        let (acc, _) = cc_smd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let (Some(app), Some(st)) = (weak_smd.upgrade(), acc_smd.store(&acc)) {
+            let _ = st.scheduled_message_delete(i64::from(id));
+            reload_scheduled_msgs_ui(&app, &st);
+        }
+    });
+
+    // Scheduler de automações de IA (com permissões explícitas de leitura/escrita)
+    let weak_sj = weak.clone();
+    let cc_sj = Arc::clone(&current_chat);
+    let acc_sj = Arc::clone(&accounts);
+    let store_sj_def = Arc::clone(&store);
+    app.on_open_scheduler_modal(move || {
+        let Some(app) = weak_sj.upgrade() else {
+            return;
+        };
+        let (acc, jid) = cc_sj
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let st = acc_sj
+            .store(&acc)
+            .unwrap_or_else(|| Arc::clone(&store_sj_def));
+        if !jid.is_empty() && app.get_sched_job_read_chats().is_empty() {
+            app.set_sched_job_read_chats(SharedString::from(jid.as_str()));
+            if !st.chat_is_read_only(&jid) {
+                app.set_sched_job_write_chats(SharedString::from(jid.as_str()));
+            }
+        }
+        app.set_sched_job_feedback(SharedString::from(""));
+        reload_scheduled_jobs_ui(&app, &st);
+        app.set_scheduler_modal_open(true);
+    });
+
+    let weak_sjc = weak.clone();
+    let cc_sjc = Arc::clone(&current_chat);
+    let acc_sjc = Arc::clone(&accounts);
+    let store_sjc_def = Arc::clone(&store);
+    app.on_create_scheduled_job(
+        move |name, interval, prompt, provider, model, read_csv, write_csv| {
+            let Some(app) = weak_sjc.upgrade() else {
+                return;
+            };
+            let (acc, _) = cc_sjc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let st = acc_sjc
+                .store(&acc)
+                .unwrap_or_else(|| Arc::clone(&store_sjc_def));
+            let prompt_s = prompt.trim().to_string();
+            if prompt_s.is_empty() {
+                app.set_sched_job_feedback(SharedString::from("Informe o prompt da tarefa"));
+                return;
+            }
+            let (sched_label, interval_secs) =
+                match scheduler::parse_interval_secs(interval.as_str()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        app.set_sched_job_feedback(SharedString::from(e));
+                        return;
+                    }
+                };
+            let read_chats: Vec<String> = read_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let write_chats: Vec<String> = write_csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let job_name = if name.trim().is_empty() {
+                "Automação IA".to_string()
+            } else {
+                name.trim().to_string()
+            };
+            let next_run = now_ts() + interval_secs;
+            if let Err(e) = st.scheduled_job_add(
+                &job_name,
+                &sched_label,
+                interval_secs,
+                next_run,
+                &prompt_s,
+                provider.trim(),
+                model.trim(),
+                &read_chats,
+                &write_chats,
+            ) {
+                app.set_sched_job_feedback(SharedString::from(format!("Erro: {e}")));
+                return;
+            }
+            app.set_sched_job_name(SharedString::from(""));
+            app.set_sched_job_prompt(SharedString::from(""));
+            app.set_sched_job_feedback(SharedString::from("Tarefa agendada criada"));
+            reload_scheduled_jobs_ui(&app, &st);
+        },
+    );
+
+    let weak_sjt = weak.clone();
+    let cc_sjt = Arc::clone(&current_chat);
+    let acc_sjt = Arc::clone(&accounts);
+    let store_sjt_def = Arc::clone(&store);
+    app.on_toggle_scheduled_job(move |id, enabled| {
+        let (acc, _) = cc_sjt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let st = acc_sjt
+            .store(&acc)
+            .unwrap_or_else(|| Arc::clone(&store_sjt_def));
+        let _ = st.scheduled_job_set_enabled(i64::from(id), enabled);
+        if let Some(app) = weak_sjt.upgrade() {
+            reload_scheduled_jobs_ui(&app, &st);
+        }
+    });
+
+    let weak_sjd = weak.clone();
+    let cc_sjd = Arc::clone(&current_chat);
+    let acc_sjd = Arc::clone(&accounts);
+    let store_sjd_def = Arc::clone(&store);
+    app.on_delete_scheduled_job(move |id| {
+        let (acc, _) = cc_sjd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let st = acc_sjd
+            .store(&acc)
+            .unwrap_or_else(|| Arc::clone(&store_sjd_def));
+        let _ = st.scheduled_job_delete(i64::from(id));
+        if let Some(app) = weak_sjd.upgrade() {
+            reload_scheduled_jobs_ui(&app, &st);
+        }
+    });
+
+    let cc_sjr = Arc::clone(&current_chat);
+    let acc_sjr = Arc::clone(&accounts);
+    let store_sjr_def = Arc::clone(&store);
+    let cfg_sjr = Arc::clone(&settings);
+    let rt_sjr = rt_handle.clone();
+    let notice_sjr = notice_tx.clone();
+    let ai_tx_sjr = ai_ui_tx.clone();
+    app.on_run_scheduled_job_now(move |id| {
+        let (acc, _) = cc_sjr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let st = acc_sjr
+            .store(&acc)
+            .unwrap_or_else(|| Arc::clone(&store_sjr_def));
+        let jobs = st.scheduled_jobs_list().unwrap_or_default();
+        let Some(job) = jobs.into_iter().find(|j| j.id == i64::from(id)) else {
+            return;
+        };
+        let ai_cfg = cfg_sjr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ai_config();
+        let acc_bg = Arc::clone(&acc_sjr);
+        let notice = notice_sjr.clone();
+        let ai_tx = ai_tx_sjr.clone();
+        rt_sjr.spawn(async move {
+            execute_scheduled_job(&acc_bg, &acc, &st, &ai_cfg, &job, &notice).await;
+            let _ = ai_tx.send(AiUiEvent::RefreshScheduler);
+        });
+    });
+
+    // Loop em segundo plano (a cada 15s) para disparar mensagens agendadas e tarefas do scheduler
+    {
+        let acc_bg = Arc::clone(&accounts);
+        let cfg_bg = Arc::clone(&settings);
+        let notice_bg = notice_tx.clone();
+        let ai_tx_bg = ai_ui_tx;
+        rt_handle.spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let now = now_ts();
+                let ai_cfg = cfg_bg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ai_config();
+                for entry in acc_bg.entries() {
+                    let Some(st) = acc_bg.store(&entry.id) else {
+                        continue;
+                    };
+                    // 1) Mensagens agendadas vencidas
+                    if let Ok(due_msgs) = st.scheduled_messages_due(now) {
+                        for sm in due_msgs {
+                            if st.chat_is_read_only(&sm.chat_jid) {
+                                let _ = st.scheduled_message_set_status(
+                                    sm.id,
+                                    "failed",
+                                    Some("canal somente leitura"),
+                                );
+                                continue;
+                            }
+                            if let Some(backend) = acc_bg.backend(&sm.account) {
+                                match backend.send_text(&sm.chat_jid, &sm.body).await {
+                                    Ok(_) => {
+                                        let _ =
+                                            st.scheduled_message_set_status(sm.id, "sent", None);
+                                        let _ = notice_bg.send("reload-chat".to_string());
+                                        let _ = notice_bg
+                                            .send("toast:Mensagem agendada enviada".to_string());
+                                    }
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        let _ = st.scheduled_message_set_status(
+                                            sm.id,
+                                            "failed",
+                                            Some(&msg),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // 2) Tarefas recorrentes do scheduler vencidas
+                    if let Ok(due_jobs) = st.scheduled_jobs_due(now) {
+                        for job in due_jobs {
+                            execute_scheduled_job(
+                                &acc_bg, &entry.id, &st, &ai_cfg, &job, &notice_bg,
+                            )
+                            .await;
+                            let _ = ai_tx_bg.send(AiUiEvent::RefreshScheduler);
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // menu de ações da bolha: responder / encaminhar / fixar / reagir / copiar / editar / apagar
     let weak_bc = weak.clone();
@@ -1957,71 +2954,94 @@ fn main() -> anyhow::Result<()> {
         rt_tr.spawn(async move {
             let mut resolved: Option<String> = None;
             let mut last_err: Option<String> = None;
+            let mut audio_path = PathBuf::from(&path_str);
+            let mut downloaded_checked = false;
 
-            // 1. Modo híbrido no Telegram: tenta RPC nativo `messages.transcribeAudio`
-            if stt_cfg.mode == 0 {
-                if let Some(AccountBackend::Telegram(ref tg)) = backend {
-                    if let Ok(num_id) = mid.parse::<i32>() {
-                        match tg.transcribe_audio(&chat_jid, num_id).await {
-                            Ok(Some(text)) => {
-                                if !text.trim().is_empty() {
-                                    resolved = Some(text);
+            let steps: Vec<&'static str> = match stt_cfg.mode {
+                1 => vec!["local"],
+                2 => vec!["api"],
+                _ => stt_cfg.hybrid_steps(),
+            };
+
+            for step in steps {
+                if resolved.is_some() {
+                    break;
+                }
+                match step {
+                    "telegram" => {
+                        if let Some(AccountBackend::Telegram(ref tg)) = backend {
+                            if let Ok(num_id) = mid.parse::<i32>() {
+                                match tg.transcribe_audio(&chat_jid, num_id).await {
+                                    Ok(Some(text)) if !text.trim().is_empty() => {
+                                        resolved = Some(text);
+                                    }
+                                    Ok(_) => {
+                                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                        if let Ok(Some(t)) =
+                                            store_t.get_transcription(&chat_jid, &mid)
+                                        {
+                                            resolved = Some(t);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            "TG transcribeAudio indisponível, usando fallback: {e}"
+                                        );
+                                    }
                                 }
                             }
-                            Ok(None) => {
-                                // pendente — aguarda breve updateTranscribedAudio
-                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                                if let Ok(Some(t)) = store_t.get_transcription(&chat_jid, &mid) {
-                                    resolved = Some(t);
+                        }
+                    }
+                    "api" => {
+                        if stt_cfg.mode == 0 && stt_cfg.effective_api_key().is_empty() {
+                            continue;
+                        }
+                        if !downloaded_checked && !audio_path.exists() {
+                            downloaded_checked = true;
+                            if let Some(ref b) = backend {
+                                if let Ok(dl) = b.download_media(&chat_jid, &mid).await {
+                                    audio_path = PathBuf::from(dl);
                                 }
                             }
-                            Err(e) => {
-                                tracing::debug!(
-                                    "TG transcribeAudio indisponível, usando fallback: {e}"
-                                );
+                        }
+                        if audio_path.exists() {
+                            match transcribe::transcribe_via_api(&audio_path, &stt_cfg).await {
+                                Ok(t) => resolved = Some(t),
+                                Err(e) => last_err = Some(e),
+                            }
+                        } else {
+                            last_err = Some("arquivo de áudio ainda não baixado".into());
+                        }
+                    }
+                    "local" => {
+                        if !downloaded_checked && !audio_path.exists() {
+                            downloaded_checked = true;
+                            if let Some(ref b) = backend {
+                                if let Ok(dl) = b.download_media(&chat_jid, &mid).await {
+                                    audio_path = PathBuf::from(dl);
+                                }
                             }
                         }
-                    }
-                }
-            }
-
-            // 2. Garante o arquivo de áudio em disco (baixando sob demanda sem reproduzir)
-            if resolved.is_none() {
-                let mut audio_path = PathBuf::from(&path_str);
-                if !audio_path.exists() {
-                    if let Some(ref b) = backend {
-                        if let Ok(downloaded) = b.download_media(&chat_jid, &mid).await {
-                            audio_path = PathBuf::from(downloaded);
+                        if audio_path.exists() {
+                            let notice_s = notice.clone();
+                            match transcribe::transcribe_local_whisper(
+                                &audio_path,
+                                &models_dir(),
+                                &stt_cfg.language,
+                                move |status| {
+                                    let _ = notice_s.send(format!("toast:{status}"));
+                                },
+                            )
+                            .await
+                            {
+                                Ok(t) => resolved = Some(t),
+                                Err(e) => last_err = Some(e),
+                            }
+                        } else {
+                            last_err = Some("arquivo de áudio ainda não baixado".into());
                         }
                     }
-                }
-                if audio_path.exists() {
-                    let use_api = stt_cfg.mode == 2
-                        || (stt_cfg.mode == 0 && !stt_cfg.effective_api_key().is_empty());
-                    if use_api {
-                        match transcribe::transcribe_via_api(&audio_path, &stt_cfg).await {
-                            Ok(t) => resolved = Some(t),
-                            Err(e) => last_err = Some(e),
-                        }
-                    }
-                    if resolved.is_none() && stt_cfg.mode != 2 {
-                        let notice_s = notice.clone();
-                        match transcribe::transcribe_local_whisper(
-                            &audio_path,
-                            &models_dir(),
-                            &stt_cfg.language,
-                            move |status| {
-                                let _ = notice_s.send(format!("toast:{status}"));
-                            },
-                        )
-                        .await
-                        {
-                            Ok(t) => resolved = Some(t),
-                            Err(e) => last_err = Some(e),
-                        }
-                    }
-                } else {
-                    last_err = Some("arquivo de áudio ainda não baixado".into());
+                    _ => {}
                 }
             }
 
@@ -2770,6 +3790,48 @@ fn main() -> anyhow::Result<()> {
             );
         let _ = notice_stt.send("toast:Configurações de transcrição salvas".to_string());
     });
+
+    let cfg_stt_ord = Arc::clone(&settings);
+    let store_stt_ord = Arc::clone(&store);
+    let notice_stt_ord = notice_tx.clone();
+    app.on_setting_stt_hybrid_order_changed(move |order| {
+        cfg_stt_ord
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_stt_hybrid_order(&store_stt_ord, order.as_str());
+        let _ = notice_stt_ord.send("toast:Ordem do modo híbrido atualizada".to_string());
+    });
+
+    let cfg_ai_sv = Arc::clone(&settings);
+    let store_ai_sv = Arc::clone(&store);
+    let notice_ai_sv = notice_tx.clone();
+    let weak_ai_sv = weak.clone();
+    app.on_setting_ai_saved(
+        move |prov, model, img_model, or_k, gem_k, oai_k, groq_k, cust_u, cust_k| {
+            let has_img = {
+                let mut cfg = cfg_ai_sv
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cfg.set_ai_config(
+                    &store_ai_sv,
+                    prov.as_str(),
+                    model.as_str(),
+                    img_model.as_str(),
+                    or_k.as_str(),
+                    gem_k.as_str(),
+                    oai_k.as_str(),
+                    groq_k.as_str(),
+                    cust_u.as_str(),
+                    cust_k.as_str(),
+                );
+                cfg.ai_config().has_image_capable_provider()
+            };
+            if let Some(app) = weak_ai_sv.upgrade() {
+                app.set_ai_image_available(has_img);
+            }
+            let _ = notice_ai_sv.send("toast:Configurações de IA salvas".to_string());
+        },
+    );
 
     // atualizador via GitHub Releases (sempre pede permissão antes de baixar/instalar)
     let pending_release: Arc<std::sync::Mutex<Option<updater::ReleaseInfo>>> =
@@ -4969,6 +6031,59 @@ fn main() -> anyhow::Result<()> {
                     app.set_toast_text(SharedString::from(""));
                 }
             }
+            while let Ok(ev) = ai_ui_rx.try_recv() {
+                match ev {
+                    AiUiEvent::Loading { label } => {
+                        app.set_ai_panel_open(true);
+                        app.set_ai_loading(true);
+                        app.set_ai_provider_label(SharedString::from(label));
+                        app.set_ai_result_error(SharedString::from(""));
+                    }
+                    AiUiEvent::TextReady { label, text } => {
+                        app.set_ai_panel_open(true);
+                        app.set_ai_loading(false);
+                        app.set_ai_provider_label(SharedString::from(label));
+                        app.set_ai_result_text(SharedString::from(text));
+                        app.set_ai_result_has_image(false);
+                        app.set_ai_result_error(SharedString::from(""));
+                    }
+                    AiUiEvent::ImageReady { label, path } => {
+                        app.set_ai_panel_open(true);
+                        app.set_ai_loading(false);
+                        app.set_ai_provider_label(SharedString::from(label));
+                        app.set_ai_result_text(SharedString::from(""));
+                        app.set_ai_result_error(SharedString::from(""));
+                        if let Ok(img) = slint::Image::load_from_path(&path) {
+                            app.set_ai_result_image(img);
+                            app.set_ai_result_has_image(true);
+                        } else {
+                            app.set_ai_result_has_image(false);
+                            app.set_ai_result_error(SharedString::from(
+                                "Imagem gerada mas não foi possível carregar preview",
+                            ));
+                        }
+                    }
+                    AiUiEvent::Error(err) => {
+                        app.set_ai_panel_open(true);
+                        app.set_ai_loading(false);
+                        app.set_ai_result_error(SharedString::from(err));
+                    }
+                    AiUiEvent::RefreshScheduler => {
+                        let (cur_acc, _) = current_chat
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(st) = acc_timer.store(&cur_acc) {
+                            if app.get_scheduler_modal_open() {
+                                reload_scheduled_jobs_ui(&app, &st);
+                            }
+                            if app.get_sched_msg_modal_open() {
+                                reload_scheduled_msgs_ui(&app, &st);
+                            }
+                        }
+                    }
+                }
+            }
             while let Ok(note) = notice_rx.try_recv() {
                 if note == "reload-chat" {
                     // envio confirmado: mostra a mensagem na hora em vez de
@@ -5152,7 +6267,9 @@ fn main() -> anyhow::Result<()> {
                             T::ChatInvalidated => {
                                 dirty_chats = true;
                             }
-                            T::MessagesDeleted { .. } | T::AvatarReady { .. } => {
+                            T::MessageEdited { .. }
+                            | T::MessagesDeleted { .. }
+                            | T::AvatarReady { .. } => {
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && !cur.is_empty() {
                                     if let (Some(st), Some(md)) =
@@ -5252,8 +6369,14 @@ fn main() -> anyhow::Result<()> {
                                     }
                                 }
                                 // notificação desktop só faz sentido para outras
-                                // conversas — a aberta já está na tela do usuário
-                                if !msg.from_me && !open_here && cfg_snap.notifications_enabled {
+                                // conversas — e Status só notifica se explicitamente habilitado
+                                let status_allowed =
+                                    msg.chat != "status@broadcast" || cfg_snap.notify_status;
+                                if !msg.from_me
+                                    && !open_here
+                                    && cfg_snap.notifications_enabled
+                                    && status_allowed
+                                {
                                     let label = acc_timer
                                         .entry(&account)
                                         .map(|e| e.label)
@@ -7049,12 +8172,20 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
         .iter()
         .filter(|m| m.kind != "text" && m.kind != "revoked")
         .count() as i32;
-    let recent_media: Vec<slint::Image> = msgs
+    let recent_media: Vec<ProfileMediaItem> = msgs
         .iter()
         .rev()
         .filter(|m| m.kind == "image" || m.kind == "sticker")
-        .filter_map(|m| m.media_path.as_deref())
-        .filter_map(|p| slint::Image::load_from_path(std::path::Path::new(p)).ok())
+        .filter_map(|m| {
+            let p = m.media_path.as_deref()?;
+            let thumb = slint::Image::load_from_path(std::path::Path::new(p)).ok()?;
+            Some(ProfileMediaItem {
+                thumb,
+                path: SharedString::from(p),
+                caption: SharedString::from(m.body.as_deref().unwrap_or("")),
+                kind: SharedString::from(m.kind.as_str()),
+            })
+        })
         .take(8)
         .collect();
     app.set_profile_msg_count(msg_count);
@@ -7729,6 +8860,266 @@ fn suggest_document_filename(suggested: &str, local_path: &str) -> String {
         format!("{raw}.{disk_ext}")
     } else {
         raw
+    }
+}
+
+#[derive(Default)]
+struct AiPanelSession {
+    provider: Option<String>,
+    model: Option<String>,
+    chat_context: String,
+    turns: Vec<ai::AiTurn>,
+    last_text: String,
+    last_image_path: Option<PathBuf>,
+    is_image_mode: bool,
+}
+
+enum AiUiEvent {
+    Loading { label: String },
+    TextReady { label: String, text: String },
+    ImageReady { label: String, path: PathBuf },
+    Error(String),
+    RefreshScheduler,
+}
+
+/// Constrói um contexto compacto das mensagens recentes de uma conversa para `/ai` e scheduler.
+fn build_chat_context_for_ai(store: &Store, chat_jid: &str, limit: u32) -> String {
+    let mut msgs = store
+        .messages_for_chat(chat_jid, limit, None)
+        .unwrap_or_default();
+    msgs.reverse();
+    let chat_name = chat_display_name(store, chat_jid);
+    let mut lines = Vec::with_capacity(msgs.len() + 1);
+    lines.push(format!("Conversa: {chat_name} ({chat_jid})"));
+    for m in msgs {
+        let Some(body) = m.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let who = if m.from_me {
+            "Você".to_string()
+        } else {
+            let user = m.sender.split('@').next().unwrap_or(&m.sender);
+            store
+                .pushname(user)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| user.to_string())
+        };
+        let ts_s = scheduler::format_local_ts(m.ts);
+        lines.push(format!("[{ts_s}] {who}: {body}"));
+    }
+    lines.join("\n")
+}
+
+type OutgoingTextTx = tokio::sync::mpsc::Sender<(String, String, String, Option<(String, String)>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_ai_payload_to_chat(
+    accounts: &Arc<Accounts>,
+    send_tx: &OutgoingTextTx,
+    rt: &tokio::runtime::Handle,
+    notice_tx: &std_mpsc::Sender<String>,
+    account: String,
+    jid: String,
+    img_path: Option<PathBuf>,
+    text: String,
+) {
+    if let Some(path) = img_path {
+        let backend = accounts.backend(&account);
+        let notice = notice_tx.clone();
+        rt.spawn(async move {
+            let Ok(bytes) = tokio::fs::read(&path).await else {
+                let _ = notice.send("toast:Imagem gerada não encontrada em disco".to_string());
+                return;
+            };
+            if let Some(b) = backend {
+                match b
+                    .send_media(
+                        &jid,
+                        rz_hub::MediaKind::Image,
+                        &bytes,
+                        &text,
+                        "image/png",
+                        "ai_image.png",
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = notice.send("reload-chat".to_string());
+                        let _ = notice.send("toast:Imagem gerada enviada".to_string());
+                    }
+                    Err(e) => {
+                        let _ = notice.send(format!("toast:Falha ao enviar imagem: {e}"));
+                    }
+                }
+            }
+        });
+    } else if !text.trim().is_empty() {
+        let _ = send_tx.try_send((account, jid, text, None));
+    }
+}
+
+fn load_media_gallery_into(
+    app: &AppWindow,
+    store: &Store,
+    chat_jid: &str,
+    kind_filter: &str,
+    query: &str,
+) {
+    let kind_opt = if kind_filter.trim().is_empty() {
+        None
+    } else {
+        Some(kind_filter.trim())
+    };
+    let q_opt = if query.trim().is_empty() {
+        None
+    } else {
+        Some(query.trim())
+    };
+    let rows = store
+        .chat_media_messages(chat_jid, kind_opt, q_opt, 120, 0)
+        .unwrap_or_default();
+    let items: Vec<GalleryMediaItem> = rows
+        .into_iter()
+        .map(|m| {
+            let path = m.media_path.unwrap_or_default();
+            let (thumb, has_thumb) =
+                if !path.is_empty() && matches!(m.kind.as_str(), "image" | "sticker") {
+                    slint::Image::load_from_path(std::path::Path::new(&path))
+                        .map_or_else(|_| (slint::Image::default(), false), |im| (im, true))
+                } else {
+                    (slint::Image::default(), false)
+                };
+            GalleryMediaItem {
+                msg_id: SharedString::from(m.msg_id),
+                kind: SharedString::from(m.kind),
+                caption: SharedString::from(m.body.unwrap_or_default()),
+                date_label: SharedString::from(scheduler::format_local_ts(m.ts)),
+                path: SharedString::from(path),
+                thumb,
+                has_thumb,
+            }
+        })
+        .collect();
+    app.set_media_gallery_items(ModelRc::new(VecModel::from(items)));
+}
+
+fn reload_scheduled_msgs_ui(app: &AppWindow, store: &Store) {
+    let rows = store.scheduled_messages_list(None).unwrap_or_default();
+    let items: Vec<ScheduledMsgItem> = rows
+        .into_iter()
+        .map(|m| ScheduledMsgItem {
+            id: m.id as i32,
+            chat_name: SharedString::from(chat_display_name(store, &m.chat_jid)),
+            body: SharedString::from(m.body),
+            send_at_label: SharedString::from(scheduler::format_local_ts(m.send_at)),
+            status: SharedString::from(m.status),
+        })
+        .collect();
+    app.set_sched_msg_items(ModelRc::new(VecModel::from(items)));
+}
+
+fn reload_scheduled_jobs_ui(app: &AppWindow, store: &Store) {
+    let rows = store.scheduled_jobs_list().unwrap_or_default();
+    let items: Vec<ScheduledJobItem> = rows
+        .into_iter()
+        .map(|j| {
+            let read_label = if j.read_chats.is_empty() {
+                "nenhum".into()
+            } else {
+                j.read_chats
+                    .iter()
+                    .map(|c| chat_display_name(store, c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let write_label = if j.write_chats.is_empty() {
+                "nenhum".into()
+            } else {
+                j.write_chats
+                    .iter()
+                    .map(|c| chat_display_name(store, c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            ScheduledJobItem {
+                id: j.id as i32,
+                name: SharedString::from(j.name),
+                schedule: SharedString::from(j.schedule),
+                prompt: SharedString::from(j.prompt),
+                read_label: SharedString::from(read_label),
+                write_label: SharedString::from(write_label),
+                next_run_label: SharedString::from(scheduler::format_local_ts(j.next_run_ts)),
+                last_status: SharedString::from(j.last_status),
+                enabled: j.enabled,
+            }
+        })
+        .collect();
+    app.set_scheduler_jobs(ModelRc::new(VecModel::from(items)));
+}
+
+async fn execute_scheduled_job(
+    accounts: &Arc<Accounts>,
+    account_id: &str,
+    store: &Store,
+    ai_cfg: &ai::AiConfig,
+    job: &rz_store::ScheduledJob,
+    notice_tx: &std_mpsc::Sender<String>,
+) {
+    let now = now_ts();
+    let next_run = now + job.interval_secs.max(60);
+    // Lê EXCLUSIVAMENTE os chats permitidos em job.read_chats
+    let mut ctx_parts = Vec::new();
+    for rchat in &job.read_chats {
+        ctx_parts.push(build_chat_context_for_ai(store, rchat, 40));
+    }
+    let full_ctx = ctx_parts.join("\n\n---\n\n");
+    let prov = if job.provider.trim().is_empty() {
+        None
+    } else {
+        Some(job.provider.as_str())
+    };
+    let model = if job.model.trim().is_empty() {
+        None
+    } else {
+        Some(job.model.as_str())
+    };
+    let turns = vec![ai::AiTurn {
+        role: "user".into(),
+        content: job.prompt.clone(),
+    }];
+    match ai::chat_completion(ai_cfg, prov, model, &turns, &full_ctx).await {
+        Ok(res) => {
+            let mut sent = 0usize;
+            let mut skipped_ro = 0usize;
+            if let Some(backend) = accounts.backend(account_id) {
+                for wchat in &job.write_chats {
+                    // Nunca escreve em canais somente leitura mesmo se listados
+                    if store.chat_is_read_only(wchat) {
+                        skipped_ro += 1;
+                        continue;
+                    }
+                    if backend.send_text(wchat, &res.text).await.is_ok() {
+                        sent += 1;
+                    }
+                }
+            }
+            let status = if skipped_ro > 0 {
+                format!("enviado: {sent}, bloqueado (somente leitura): {skipped_ro}")
+            } else {
+                format!("ok ({sent} envio(s))")
+            };
+            let _ = store.scheduled_job_update_run(job.id, next_run, now, &status);
+            let _ = notice_tx.send(format!(
+                "toast:Scheduler '{}' concluído ({status})",
+                job.name
+            ));
+        }
+        Err(e) => {
+            let _ = store.scheduled_job_update_run(job.id, next_run, now, &format!("erro: {e}"));
+            let _ = notice_tx.send(format!("toast:Scheduler '{}' falhou: {e}", job.name));
+        }
     }
 }
 

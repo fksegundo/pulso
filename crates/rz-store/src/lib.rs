@@ -167,6 +167,32 @@ CREATE TABLE IF NOT EXISTS message_transcriptions (
     updated_ts INTEGER NOT NULL,
     PRIMARY KEY (chat_jid, msg_id)
 );
+CREATE TABLE IF NOT EXISTS scheduled_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    body TEXT NOT NULL,
+    send_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_ts INTEGER NOT NULL,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_messages_due ON scheduled_messages(status, send_at);
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    schedule TEXT NOT NULL,
+    interval_secs INTEGER NOT NULL DEFAULT 86400,
+    next_run_ts INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    prompt TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    read_chats_json TEXT NOT NULL DEFAULT '[]',
+    write_chats_json TEXT NOT NULL DEFAULT '[]',
+    last_run_ts INTEGER NOT NULL DEFAULT 0,
+    last_status TEXT NOT NULL DEFAULT ''
+);
 UPDATE chats
    SET last_ts = COALESCE((SELECT MAX(ts) FROM messages WHERE messages.chat_jid = chats.jid), 0)
  WHERE last_ts = 0
@@ -1799,6 +1825,351 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Marca se um canal/conversa é somente leitura (ex.: canal `WhatsApp` sem permissão de admin).
+    pub fn set_chat_read_only(&self, chat_jid: &str, read_only: bool) -> Result<()> {
+        self.kv_set(
+            &format!("channel:readonly:{chat_jid}"),
+            if read_only { b"1" } else { b"0" },
+        )
+    }
+
+    /// Retorna verdadeiro quando o usuário não tem permissão de envio na conversa/canal.
+    pub fn chat_is_read_only(&self, chat_jid: &str) -> bool {
+        if let Ok(Some(bytes)) = self.kv_get(&format!("channel:readonly:{chat_jid}")) {
+            return bytes.as_slice() == b"1";
+        }
+        chat_jid.ends_with("@newsletter")
+    }
+
+    /// Lista mídias de uma conversa com filtro por tipo (`image`, `video`, `audio`, `document`, `sticker`)
+    /// e busca textual opcional em legenda/nome do arquivo.
+    pub fn chat_media_messages(
+        &self,
+        chat_jid: &str,
+        kind_filter: Option<&str>,
+        query: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<StoredMessage>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kind_clean = kind_filter.map(str::trim).filter(|s| !s.is_empty());
+        let query_clean = query.map(str::trim).filter(|s| !s.is_empty());
+        let like_pattern = query_clean.map(|q| format!("%{}%", q.to_lowercase()));
+        let mut stmt = conn.prepare(
+            "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
+             FROM messages
+             WHERE chat_jid = ?1
+               AND type NOT IN ('text', 'revoked', 'hidden', 'reaction')
+               AND (?2 IS NULL OR type = ?2 OR (?2 = 'audio' AND type IN ('audio', 'ptt')))
+               AND (?3 IS NULL OR LOWER(COALESCE(body, '')) LIKE ?3 OR LOWER(COALESCE(media_path, '')) LIKE ?3)
+             ORDER BY ts DESC
+             LIMIT ?4 OFFSET ?5",
+        )?;
+        let rows = stmt.query_map(
+            params![chat_jid, kind_clean, like_pattern, limit, offset],
+            |row| {
+                Ok(StoredMessage {
+                    chat_jid: row.get(0)?,
+                    msg_id: row.get(1)?,
+                    sender: row.get(2)?,
+                    ts: row.get(3)?,
+                    from_me: row.get::<_, i64>(4)? != 0,
+                    kind: row.get(5)?,
+                    body: row.get(6)?,
+                    raw: row.get(7)?,
+                    media_path: row.get(8)?,
+                    status: row.get(9)?,
+                    quoted_id: row.get(10).ok().flatten(),
+                    quoted_body: row.get(11).ok().flatten(),
+                    reactions: row.get(12).ok().flatten(),
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Agenda uma mensagem para envio futuro.
+    pub fn schedule_message_add(
+        &self,
+        account: &str,
+        chat_jid: &str,
+        body: &str,
+        send_at: i64,
+        created_ts: i64,
+    ) -> Result<i64> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "INSERT INTO scheduled_messages (account, chat_jid, body, send_at, status, created_ts)
+             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+            params![account, chat_jid, body, send_at, created_ts],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Lista mensagens agendadas (opcionalmente filtradas por conversa).
+    pub fn scheduled_messages_list(&self, chat_jid: Option<&str>) -> Result<Vec<ScheduledMessage>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, account, chat_jid, body, send_at, status, created_ts, error
+             FROM scheduled_messages
+             WHERE (?1 IS NULL OR chat_jid = ?1)
+             ORDER BY send_at ASC",
+        )?;
+        let rows = stmt.query_map(params![chat_jid], scheduled_message_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Retorna mensagens agendadas pendentes cujo horário de envio já venceu.
+    pub fn scheduled_messages_due(&self, now_ts: i64) -> Result<Vec<ScheduledMessage>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, account, chat_jid, body, send_at, status, created_ts, error
+             FROM scheduled_messages
+             WHERE status = 'pending' AND send_at <= ?1
+             ORDER BY send_at ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ts], scheduled_message_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Atualiza status de uma mensagem agendada (`sent`, `failed`, `cancelled`).
+    pub fn scheduled_message_set_status(
+        &self,
+        id: i64,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE scheduled_messages SET status = ?2, error = ?3 WHERE id = ?1",
+            params![id, status, error],
+        )?;
+        Ok(())
+    }
+
+    /// Remove uma mensagem agendada.
+    pub fn scheduled_message_delete(&self, id: i64) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM scheduled_messages WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Cria uma tarefa recorrente (scheduler com permissões explícitas de leitura/escrita).
+    #[allow(clippy::too_many_arguments)]
+    pub fn scheduled_job_add(
+        &self,
+        name: &str,
+        schedule: &str,
+        interval_secs: i64,
+        next_run_ts: i64,
+        prompt: &str,
+        provider: &str,
+        model: &str,
+        read_chats: &[String],
+        write_chats: &[String],
+    ) -> Result<i64> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read_json = serde_json::to_string(read_chats).unwrap_or_else(|_| "[]".into());
+        let write_json = serde_json::to_string(write_chats).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO scheduled_jobs
+             (name, schedule, interval_secs, next_run_ts, enabled, prompt, provider, model, read_chats_json, write_chats_json)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                name,
+                schedule,
+                interval_secs.max(60),
+                next_run_ts,
+                prompt,
+                provider,
+                model,
+                read_json,
+                write_json
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Lista todas as tarefas do scheduler.
+    pub fn scheduled_jobs_list(&self) -> Result<Vec<ScheduledJob>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, schedule, interval_secs, next_run_ts, enabled, prompt,
+                    provider, model, read_chats_json, write_chats_json, last_run_ts, last_status
+             FROM scheduled_jobs
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], scheduled_job_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Retorna tarefas ativas prontas para execução.
+    pub fn scheduled_jobs_due(&self, now_ts: i64) -> Result<Vec<ScheduledJob>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare(
+            "SELECT id, name, schedule, interval_secs, next_run_ts, enabled, prompt,
+                    provider, model, read_chats_json, write_chats_json, last_run_ts, last_status
+             FROM scheduled_jobs
+             WHERE enabled = 1 AND next_run_ts <= ?1
+             ORDER BY next_run_ts ASC",
+        )?;
+        let rows = stmt.query_map(params![now_ts], scheduled_job_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Atualiza resultado da última execução e agenda a próxima.
+    pub fn scheduled_job_update_run(
+        &self,
+        id: i64,
+        next_run_ts: i64,
+        last_run_ts: i64,
+        last_status: &str,
+    ) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE scheduled_jobs SET next_run_ts = ?2, last_run_ts = ?3, last_status = ?4 WHERE id = ?1",
+            params![id, next_run_ts, last_run_ts, last_status],
+        )?;
+        Ok(())
+    }
+
+    /// Ativa ou pausa uma tarefa do scheduler.
+    pub fn scheduled_job_set_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "UPDATE scheduled_jobs SET enabled = ?2 WHERE id = ?1",
+            params![id, i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
+    /// Exclui uma tarefa do scheduler.
+    pub fn scheduled_job_delete(&self, id: i64) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM scheduled_jobs WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+/// Mensagem agendada para envio futuro.
+#[derive(Clone, Debug)]
+pub struct ScheduledMessage {
+    pub id: i64,
+    pub account: String,
+    pub chat_jid: String,
+    pub body: String,
+    pub send_at: i64,
+    pub status: String,
+    pub created_ts: i64,
+    pub error: Option<String>,
+}
+
+fn scheduled_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledMessage> {
+    Ok(ScheduledMessage {
+        id: row.get(0)?,
+        account: row.get(1)?,
+        chat_jid: row.get(2)?,
+        body: row.get(3)?,
+        send_at: row.get(4)?,
+        status: row.get(5)?,
+        created_ts: row.get(6)?,
+        error: row.get(7)?,
+    })
+}
+
+/// Tarefa recorrente de automação/IA com permissões explícitas de leitura e escrita.
+#[derive(Clone, Debug)]
+pub struct ScheduledJob {
+    pub id: i64,
+    pub name: String,
+    pub schedule: String,
+    pub interval_secs: i64,
+    pub next_run_ts: i64,
+    pub enabled: bool,
+    pub prompt: String,
+    pub provider: String,
+    pub model: String,
+    pub read_chats: Vec<String>,
+    pub write_chats: Vec<String>,
+    pub last_run_ts: i64,
+    pub last_status: String,
+}
+
+fn scheduled_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledJob> {
+    let read_json: String = row.get(9)?;
+    let write_json: String = row.get(10)?;
+    Ok(ScheduledJob {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        schedule: row.get(2)?,
+        interval_secs: row.get(3)?,
+        next_run_ts: row.get(4)?,
+        enabled: row.get::<_, i64>(5)? != 0,
+        prompt: row.get(6)?,
+        provider: row.get(7)?,
+        model: row.get(8)?,
+        read_chats: serde_json::from_str(&read_json).unwrap_or_default(),
+        write_chats: serde_json::from_str(&write_json).unwrap_or_default(),
+        last_run_ts: row.get(11)?,
+        last_status: row.get(12)?,
+    })
 }
 
 fn tg_peer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TgPeer> {

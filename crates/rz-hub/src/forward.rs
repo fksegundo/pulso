@@ -32,7 +32,7 @@ impl AccountHub {
     ) -> Result<Vec<ForwardOutcome>> {
         let source = self.live_or_err(from_account)?;
         let dest = self.live_or_err(to_account)?;
-        let mut outcomes = Vec::with_capacity(msg_ids.len());
+        let mut outcomes = Vec::with_capacity(msg_ids.len().min(64));
         for id in msg_ids {
             let result = self.forward_one(&source, &dest, id, to_chat).await;
             outcomes.push(match result {
@@ -76,10 +76,28 @@ pub async fn forward_between(
     msg_id: &str,
     to_chat: &str,
 ) -> Result<String> {
-    let msg = source
-        .store()
-        .message_by_id(msg_id)?
-        .ok_or_else(|| HubError::InvalidInput(format!("mensagem não encontrada: {msg_id}")))?;
+    forward_between_in_chat(source, dest, None, msg_id, to_chat).await
+}
+
+/// Variante de [`forward_between`] que restringe a busca da mensagem de origem
+/// a `from_chat` — essencial no Telegram onde `msg_id` numérico se repete entre chats.
+pub async fn forward_between_in_chat(
+    source: &crate::backend::AccountBackend,
+    dest: &crate::backend::AccountBackend,
+    from_chat: Option<&str>,
+    msg_id: &str,
+    to_chat: &str,
+) -> Result<String> {
+    if dest.store().chat_is_read_only(to_chat) {
+        return Err(HubError::InvalidInput(
+            "canal de destino é somente leitura".into(),
+        ));
+    }
+    let msg = match from_chat.filter(|c| !c.is_empty()) {
+        Some(chat) => source.store().message_by_chat_and_id(chat, msg_id)?,
+        None => source.store().message_by_id(msg_id)?,
+    }
+    .ok_or_else(|| HubError::InvalidInput(format!("mensagem não encontrada: {msg_id}")))?;
     let kind = msg.kind.as_str();
     if matches!(kind, "revoked" | "hidden") {
         return Err(HubError::InvalidInput(format!(

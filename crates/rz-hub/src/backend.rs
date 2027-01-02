@@ -322,17 +322,49 @@ impl AccountBackend {
         }
     }
 
-    /// Baixa a mídia de uma mensagem para o `media_dir` da conta.
+    /// Fixa ou desafixa uma conversa (local + sync remoto quando suportado).
+    pub async fn set_chat_pinned(&self, chat: &str, pinned: bool) -> Result<()> {
+        self.store().chat_set_pinned(chat, pinned)?;
+        if let Self::Telegram(tg) = self {
+            let _ = tg.set_chat_pinned(chat, pinned).await;
+        }
+        Ok(())
+    }
+
+    /// Silencia ou reativa notificações de uma conversa (`mute_until` Unix ts;
+    /// `0` reativa, `i64::MAX` silencia indefinidamente).
+    pub async fn set_chat_mute(&self, chat: &str, mute_until: i64) -> Result<()> {
+        self.store().chat_set_mute(chat, mute_until)?;
+        if let Self::Telegram(tg) = self {
+            let _ = tg.set_chat_mute(chat, mute_until).await;
+        }
+        Ok(())
+    }
+
+    /// Baixa a mídia de uma mensagem para o `media_dir` da conta e persiste o caminho.
     pub async fn download_media(&self, chat: &str, msg_id: &str) -> Result<String> {
         match self {
             Self::WhatsApp(c) => {
-                let raw = c
-                    .store()
-                    .message_raw(msg_id)?
-                    .ok_or_else(|| HubError::Internal("mensagem sem dados de mídia".into()))?;
-                rz_client::debug_download_media(c, &raw, msg_id)
+                let raw = if chat.is_empty() {
+                    None
+                } else {
+                    c.store()
+                        .message_by_chat_and_id(chat, msg_id)?
+                        .and_then(|m| m.raw)
+                }
+                .or_else(|| c.store().message_raw(msg_id).ok().flatten())
+                .ok_or_else(|| HubError::Internal("mensagem sem dados de mídia".into()))?;
+                let path = rz_client::debug_download_media(c, &raw, msg_id)
                     .await
-                    .map_err(HubError::WhatsApp)
+                    .map_err(HubError::WhatsApp)?;
+                if chat.is_empty() {
+                    let _ = c.store().message_set_media_path(msg_id, &path);
+                } else {
+                    let _ = c
+                        .store()
+                        .message_set_media_path_in_chat(chat, msg_id, &path);
+                }
+                Ok(path)
             }
             Self::Telegram(c) => {
                 let id: i32 = msg_id
@@ -347,11 +379,16 @@ impl AccountBackend {
     // Busca/backfill e contatos
     // ------------------------------------------------------------------
 
-    /// Backfill sob demanda da nuvem — `WhatsApp` usa a âncora no chat;
-    /// Telegram pagina `messages.getHistory`. Devolve mensagens novas.
+    /// Backfill sob demanda da nuvem — `WhatsApp` busca canais `@newsletter`
+    /// diretamente (DMs/grupos usam fluxo assíncrono com âncora); Telegram
+    /// pagina `messages.getHistory` a partir da mensagem local mais antiga.
     pub async fn backfill(&self, chat: &str, count: u32) -> Result<u32> {
         match self {
-            Self::WhatsApp(_c) => {
+            Self::WhatsApp(c) => {
+                if chat.ends_with("@newsletter") {
+                    let n = c.fetch_newsletter_messages(chat, count).await?;
+                    return Ok(n as u32);
+                }
                 // o pedido de history sync é disparado pelo rz-client em
                 // fluxo próprio (on-demand com âncora); respostas chegam
                 // assíncronas — não há contagem síncrona confiável
@@ -360,7 +397,18 @@ impl AccountBackend {
                 ))
             }
             Self::Telegram(c) => {
-                let n = c.backfill(chat, count as i32, 0).await?;
+                let offset_id = c
+                    .store()
+                    .messages_for_chat(chat, 500, None)
+                    .ok()
+                    .and_then(|ms| {
+                        ms.iter()
+                            .filter_map(|m| m.msg_id.parse::<i32>().ok())
+                            .filter(|&id| id > 0)
+                            .min()
+                    })
+                    .unwrap_or(0);
+                let n = c.backfill(chat, count as i32, offset_id).await?;
                 Ok(n)
             }
         }
