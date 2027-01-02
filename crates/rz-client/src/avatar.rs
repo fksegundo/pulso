@@ -72,6 +72,10 @@ pub async fn profile_picture(client: &Client, jid: &Jid) -> Result<Option<String
         return Ok(None);
     };
     let bytes = crate::media::http_get(&url).await?;
+    if !is_valid_image_bytes(&bytes) {
+        tracing::debug!("avatar ignorado para {jid}: resposta não é imagem válida");
+        return Ok(None);
+    }
     let dir = client.media_dir().join("avatars");
     let _ = std::fs::create_dir_all(&dir);
     #[cfg(unix)]
@@ -212,4 +216,16 @@ pub fn fetch_profile_picture_bg(client: &Client, jid_str: &str) {
     });
     // evita disparo duplo enquanto o fetch anterior está em voo
     let _ = client.store().kv_set(&none_key, b"pendente");
+}
+
+/// Valida assinatura de magic bytes para evitar gravar páginas HTML/404 como `.jpg`.
+fn is_valid_image_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let is_jpeg = bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    let is_png = &bytes[0..8] == b"\x89PNG\r\n\x1a\n";
+    let is_webp = &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_gif = &bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a";
+    is_jpeg || is_png || is_webp || is_gif
 }

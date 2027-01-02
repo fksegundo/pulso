@@ -41,7 +41,11 @@ pub fn open_with_os(target: &str) {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open").arg(target).spawn();
+        if let Ok(mut child) = Command::new("xdg-open").arg(target).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -106,6 +110,7 @@ impl CameraStream {
                 Ok(mut child) => {
                     let Some(mut stdout) = child.stdout.take() else {
                         let _ = child.kill();
+                        let _ = child.wait();
                         continue;
                     };
                     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -558,96 +563,58 @@ fn gif_cache_dir() -> PathBuf {
     dir
 }
 
-/// Busca GIFs via API JSON pública do Tenor (com fallback para HTML atualizado).
-pub async fn search_gifs(query: &str) -> Result<Vec<GifResult>, String> {
-    let client = reqwest::Client::builder()
+static SHARED_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(12))
+        .connect_timeout(std::time::Duration::from_secs(10))
         .build()
-        .map_err(|e| format!("http: {e}"))?;
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+/// Busca GIFs via Tenor HTML (rápido e sem exigir chave privada) baixando miniaturas em paralelo.
+pub async fn search_gifs(query: &str) -> Result<Vec<GifResult>, String> {
+    let client = SHARED_HTTP.clone();
 
     let trimmed = query.trim();
     let mut candidates: Vec<(String, String, String)> = Vec::new(); // (title, mp4_url, thumb_url)
 
-    // 1) API JSON pública do Tenor (v1) — retorna MP4 + tinygif confiáveis
-    let api_url = if trimmed.is_empty() {
-        "https://g.tenor.com/v1/trending?key=LIVDSRZULELA&limit=16&media_filter=basic&locale=pt_BR"
-            .to_string()
+    let html_url = if trimmed.is_empty() {
+        "https://tenor.com/".to_string()
     } else {
-        let encoded = url_encode_query(trimmed);
-        format!(
-            "https://g.tenor.com/v1/search?q={encoded}&key=LIVDSRZULELA&limit=16&media_filter=basic&locale=pt_BR"
-        )
+        let slug: String = trimmed
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("https://tenor.com/search/{slug}-gifs")
     };
-    if let Ok(resp) = client.get(&api_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(arr) = json.get("results").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        let title = item
-                            .get("content_description")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| item.get("title").and_then(|v| v.as_str()))
-                            .unwrap_or("GIF")
-                            .to_string();
-                        let media0 = item.get("media").and_then(|m| m.get(0));
-                        let mp4 = media0
-                            .and_then(|m| m.get("tinymp4").or_else(|| m.get("mp4")))
-                            .and_then(|x| x.get("url"))
-                            .and_then(|u| u.as_str());
-                        let thumb = media0
-                            .and_then(|m| {
-                                m.get("tinygif")
-                                    .or_else(|| m.get("nanogif"))
-                                    .or_else(|| m.get("gif"))
-                            })
-                            .and_then(|x| x.get("url"))
-                            .and_then(|u| u.as_str());
-                        if let (Some(mp4_u), Some(thumb_u)) = (mp4, thumb) {
-                            candidates.push((title, mp4_u.to_string(), thumb_u.to_string()));
-                        }
+    if let Ok(resp) = client
+        .get(&html_url)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+    {
+        if let Ok(html) = resp.text().await {
+            let mut seen = HashSet::new();
+            for host in ["https://media1.tenor.com/", "https://media.tenor.com/"] {
+                for part in html.split(host).skip(1) {
+                    let end = part
+                        .find(['"', '\'', '\\', '<', '>', ' ', '\n', '\r'])
+                        .unwrap_or(part.len());
+                    let rel = &part[..end];
+                    if !rel.contains('/') {
+                        continue;
                     }
-                }
-            }
-        }
-    }
-
-    // 2) Fallback: HTML do Tenor (suporta media.tenor.com e media1.tenor.com)
-    if candidates.is_empty() {
-        let html_url = if trimmed.is_empty() {
-            "https://tenor.com/".to_string()
-        } else {
-            let slug: String = trimmed
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                .collect();
-            format!("https://tenor.com/search/{slug}-gifs")
-        };
-        if let Ok(resp) = client.get(&html_url).send().await {
-            if let Ok(html) = resp.text().await {
-                let mut seen = HashSet::new();
-                for host in ["https://media1.tenor.com/", "https://media.tenor.com/"] {
-                    for part in html.split(host).skip(1) {
-                        let end = part
-                            .find(['"', '\'', '\\', '<', '>', ' ', '\n', '\r'])
-                            .unwrap_or(part.len());
-                        let rel = &part[..end];
-                        if !rel.contains('/') {
-                            continue;
-                        }
-                        if std::path::Path::new(rel)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
-                        {
-                            let full = format!("{host}{rel}");
-                            let stem = rel
-                                .rsplit_once('/')
-                                .map_or("gif", |(_, f)| f.trim_end_matches(".gif"));
-                            if seen.insert(stem.to_string()) {
-                                candidates.push((stem.replace('-', " "), full.clone(), full));
-                            }
+                    if std::path::Path::new(rel)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+                    {
+                        let full = format!("{host}{rel}");
+                        let stem = rel
+                            .rsplit_once('/')
+                            .map_or("gif", |(_, f)| f.trim_end_matches(".gif"));
+                        if seen.insert(stem.to_string()) {
+                            candidates.push((stem.replace('-', " "), full.clone(), full));
                         }
                     }
                 }
@@ -656,69 +623,65 @@ pub async fn search_gifs(query: &str) -> Result<Vec<GifResult>, String> {
     }
 
     let cache = gif_cache_dir();
-    let mut results = Vec::new();
+    let mut handles = Vec::new();
     for (idx, (title, mp4_url, thumb_url)) in candidates.into_iter().take(16).enumerate() {
-        let safe_name: String = title
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-            .take(28)
-            .collect();
-        let ext = if thumb_url.contains(".png") {
-            "png"
-        } else if thumb_url.contains(".jpg") || thumb_url.contains(".jpeg") {
-            "jpg"
-        } else {
-            "gif"
-        };
-        let thumb_path = cache.join(format!("gif_{idx}_{safe_name}.{ext}"));
-        if !thumb_path.exists() {
-            if let Ok(resp) = client.get(&thumb_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        if !bytes.is_empty() {
-                            let _ = std::fs::write(&thumb_path, &bytes);
+        let client_c = client.clone();
+        let cache_c = cache.clone();
+        handles.push(tokio::spawn(async move {
+            let safe_name: String = title
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .take(28)
+                .collect();
+            let ext = if thumb_url.contains(".png") {
+                "png"
+            } else if thumb_url.contains(".jpg") || thumb_url.contains(".jpeg") {
+                "jpg"
+            } else {
+                "gif"
+            };
+            let thumb_path = cache_c.join(format!("gif_{idx}_{safe_name}.{ext}"));
+            if !thumb_path.exists() {
+                if let Ok(resp) = client_c
+                    .get(&thumb_url)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(bytes) = resp.bytes().await {
+                            if !bytes.is_empty() {
+                                let _ = tokio::fs::write(&thumb_path, &bytes).await;
+                            }
                         }
                     }
                 }
             }
-        }
-        if thumb_path.exists() {
-            results.push(GifResult {
-                mp4_url,
-                thumb_path,
-                title,
-            });
+            if thumb_path.exists() {
+                Some(GifResult {
+                    mp4_url,
+                    thumb_path,
+                    title,
+                })
+            } else {
+                None
+            }
+        }));
+    }
+    let mut results = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.await {
+            results.push(item);
         }
     }
     Ok(results)
 }
 
-fn url_encode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                use std::fmt::Write;
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
-}
-
 /// Baixa os bytes MP4 de um GIF selecionado para envio via `WhatsApp`.
 pub async fn download_gif_mp4(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64)")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http: {e}"))?;
-    client
+    SHARED_HTTP
         .get(url)
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("download GIF: {e}"))?

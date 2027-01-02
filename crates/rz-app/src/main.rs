@@ -481,18 +481,13 @@ fn load_chats_one(
                     continue;
                 }
             }
-            let last_msg = store
-                .messages_for_chat(&jid, 1, None)
-                .ok()
-                .and_then(|m| m.into_iter().next());
-            let (preview, last_from_me, last_status) = match last_msg {
-                Some(m) => (
-                    preview_text(&m.kind, m.body.as_deref()),
-                    m.from_me,
-                    m.status,
-                ),
-                None => (String::new(), false, String::new()),
-            };
+            let (preview, last_from_me, last_status) =
+                match store.last_message_preview(&jid).ok().flatten() {
+                    Some((kind, body, from_me, status)) => {
+                        (preview_text(&kind, body.as_deref()), from_me, status)
+                    }
+                    None => (String::new(), false, String::new()),
+                };
             let clean_preview: String = preview
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -1204,7 +1199,9 @@ fn main() -> anyhow::Result<()> {
             .minimize_to_tray
             && tray_close.is_active();
         if to_tray {
+            WINDOW_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(app) = weak_close.upgrade() {
+                app.invoke_story_video_stop();
                 let _ = app.hide();
                 return;
             }
@@ -1213,13 +1210,19 @@ fn main() -> anyhow::Result<()> {
     });
     let cfg_close_req = Arc::clone(&settings);
     let tray_close_req = tray_handle.clone();
+    let weak_close_req = weak.clone();
     app.window().on_close_requested(move || {
         let to_tray = cfg_close_req
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .minimize_to_tray
             && tray_close_req.is_active();
-        if !to_tray {
+        if to_tray {
+            WINDOW_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(app) = weak_close_req.upgrade() {
+                app.invoke_story_video_stop();
+            }
+        } else {
             let _ = slint::quit_event_loop();
         }
         slint::CloseRequestResponse::HideWindow
@@ -1328,7 +1331,7 @@ fn main() -> anyhow::Result<()> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        MSG_PAGE_LIMIT.store(80, std::sync::atomic::Ordering::Relaxed);
+        MSG_PAGE_LIMIT.store(35, std::sync::atomic::Ordering::Relaxed);
         if let Some(app) = weak2.upgrade() {
             app.set_chat_loading_older(false);
             app.set_reply_text(SharedString::from(""));
@@ -1340,6 +1343,16 @@ fn main() -> anyhow::Result<()> {
             app.set_chat_search_count(SharedString::from(""));
             app.set_highlighted_msg_id(SharedString::from(""));
             app.set_group_feedback(SharedString::from(""));
+            // Limpa resultado de IA da conversa anterior para não ficar preso ao trocar de chat
+            app.set_ai_panel_open(false);
+            app.set_ai_loading(false);
+            app.set_ai_result_text(SharedString::from(""));
+            app.set_ai_result_has_image(false);
+            app.set_ai_result_error(SharedString::from(""));
+            app.set_ai_security_warning(SharedString::from(""));
+            app.set_ai_assistant_prompt(SharedString::from(""));
+            app.set_ai_assistant_caption(SharedString::from(""));
+            app.set_ai_provider_label(SharedString::from(""));
         }
         let account = account.to_string();
         let jid_string = jid.to_string();
@@ -1363,14 +1376,26 @@ fn main() -> anyhow::Result<()> {
             app.set_current_chat_read_only(store.chat_is_read_only(&jid_string));
             app.set_slash_palette_open(false);
         }
-        // marca como lida: zera contador e atualiza lista + abas de conta imediatamente
-        let _ = store.chat_set_unread(&jid_string, 0);
+        // só recarrega lista de conversas/abas se havia não-lidas nesta conversa
+        let had_unread = store
+            .chats_with_meta()
+            .ok()
+            .and_then(|list| list.into_iter().find(|c| c.jid == jid_string))
+            .is_some_and(|c| c.unread > 0);
+        if had_unread {
+            let _ = store.chat_set_unread(&jid_string, 0);
+            if let Some(app) = weak2.upgrade() {
+                let active = app.get_active_account().to_string();
+                reload_chats(&app, &acc_sel, &active, &ui_filter());
+                reload_account_tabs(&app, &acc_sel);
+            }
+        }
+        // só calcula cruzamento com outras contas se o painel lateral de perfil estiver aberto
         if let Some(app) = weak2.upgrade() {
-            let active = app.get_active_account().to_string();
-            reload_chats(&app, &acc_sel, &active, &ui_filter());
-            reload_account_tabs(&app, &acc_sel);
-            let cur_name = chat_display_name(&store, &jid);
-            populate_profile_other_accounts(&app, &acc_sel, &account, &jid, &cur_name);
+            if app.get_profile_panel_open() {
+                let cur_name = chat_display_name(&store, &jid);
+                populate_profile_other_accounts(&app, &acc_sel, &account, &jid, &cur_name);
+            }
         }
         let send_receipts = settings::AppSettings::load(&store).send_read_receipts;
         let backend = acc_sel.backend(&account);
@@ -1452,6 +1477,14 @@ fn main() -> anyhow::Result<()> {
             app.set_slash_palette_open(false);
         }
         let raw_text = text.to_string();
+        // Bloqueia comandos `/` desconhecidos para nunca vazar erro de digitação (ex.: `/ia`) na conversa
+        if raw_text.trim().starts_with('/') && ai::parse_slash_command(&raw_text).is_none() {
+            let _ = notice_edit.send(
+                "toast:Comando desconhecido — use o botão ✦ IA ou /ai, /ai-image-create, /agendar, /schedule"
+                    .to_string(),
+            );
+            return;
+        }
         // Comandos `/` (estilo Slack) funcionam inclusive em canais somente leitura
         if let Some(cmd) = ai::parse_slash_command(&raw_text) {
             match cmd {
@@ -1462,10 +1495,12 @@ fn main() -> anyhow::Result<()> {
                 } => {
                     if prompt.trim().is_empty() {
                         let _ = notice_edit.send(
-                            "toast:Use /ai <pergunta> (ex.: /ai Resuma as mensagens de hoje)"
-                                .to_string(),
+                            "toast:Use /ai <pergunta> (ou clique no botão ✦ IA)".to_string(),
                         );
                         return;
+                    }
+                    if let Some(app) = weak_send.upgrade() {
+                        app.set_draft_text(SharedString::from(""));
                     }
                     let ai_cfg = cfg_send
                         .lock()
@@ -1477,21 +1512,26 @@ fn main() -> anyhow::Result<()> {
                         .unwrap_or_default();
                     let turns = vec![ai::AiTurn {
                         role: "user".into(),
-                        content: prompt,
+                        content: prompt.clone(),
                     }];
-                    {
+                    let req_id = {
                         let mut sess = ai_sess_send
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let rid = sess.begin_request();
                         sess.provider.clone_from(&provider);
                         sess.model.clone_from(&model);
                         sess.chat_context.clone_from(&chat_ctx);
                         sess.turns.clone_from(&turns);
+                        sess.last_prompt = prompt;
+                        sess.use_context = true;
                         sess.last_text.clear();
                         sess.last_image_path = None;
                         sess.is_image_mode = false;
-                    }
+                        rid
+                    };
                     let _ = ai_tx_send.send(AiUiEvent::Loading {
+                        req_id,
                         label: format!(
                             "{}/{}",
                             ai_cfg.resolve_provider(provider.as_deref()),
@@ -1500,10 +1540,11 @@ fn main() -> anyhow::Result<()> {
                                 model.as_deref()
                             )
                         ),
+                        open_inline_panel: true,
                     });
                     let ai_tx_bg = ai_tx_send.clone();
                     let sess_bg = Arc::clone(&ai_sess_send);
-                    rt_edit.spawn(async move {
+                    let jh = rt_edit.spawn(async move {
                         match ai::chat_completion(
                             &ai_cfg,
                             provider.as_deref(),
@@ -1518,6 +1559,9 @@ fn main() -> anyhow::Result<()> {
                                     let mut s = sess_bg
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if s.request_id != req_id {
+                                        return;
+                                    }
                                     s.turns.push(ai::AiTurn {
                                         role: "assistant".into(),
                                         content: res.text.clone(),
@@ -1527,15 +1571,26 @@ fn main() -> anyhow::Result<()> {
                                     s.model = Some(res.model.clone());
                                 }
                                 let _ = ai_tx_bg.send(AiUiEvent::TextReady {
+                                    req_id,
                                     label: format!("{}/{}", res.provider, res.model),
                                     text: res.text,
+                                    warning: res.injection_warning,
+                                    open_inline_panel: true,
                                 });
                             }
                             Err(e) => {
-                                let _ = ai_tx_bg.send(AiUiEvent::Error(e));
+                                let _ = ai_tx_bg.send(AiUiEvent::Error {
+                                    req_id,
+                                    message: e,
+                                    open_inline_panel: true,
+                                });
                             }
                         }
                     });
+                    ai_sess_send
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .abort_handle = Some(jh.abort_handle());
                 }
                 ai::SlashCommand::AiImage {
                     provider,
@@ -1547,31 +1602,39 @@ fn main() -> anyhow::Result<()> {
                             .send("toast:Use /ai-image-create <descrição da imagem>".to_string());
                         return;
                     }
+                    if let Some(app) = weak_send.upgrade() {
+                        app.set_draft_text(SharedString::from(""));
+                    }
                     let ai_cfg = cfg_send
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .ai_config();
-                    {
+                    let req_id = {
                         let mut sess = ai_sess_send
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let rid = sess.begin_request();
                         sess.provider.clone_from(&provider);
                         sess.model.clone_from(&model);
                         sess.turns = vec![ai::AiTurn {
                             role: "user".into(),
                             content: prompt.clone(),
                         }];
+                        sess.last_prompt.clone_from(&prompt);
                         sess.last_text.clear();
                         sess.last_image_path = None;
                         sess.is_image_mode = true;
-                    }
+                        rid
+                    };
                     let _ = ai_tx_send.send(AiUiEvent::Loading {
+                        req_id,
                         label: "gerando imagem…".into(),
+                        open_inline_panel: true,
                     });
                     let ai_tx_bg = ai_tx_send.clone();
                     let sess_bg = Arc::clone(&ai_sess_send);
                     let out_dir = md_send.join("ai_generated");
-                    rt_edit.spawn(async move {
+                    let jh = rt_edit.spawn(async move {
                         match ai::generate_image(
                             &ai_cfg,
                             provider.as_deref(),
@@ -1586,21 +1649,34 @@ fn main() -> anyhow::Result<()> {
                                     let mut s = sess_bg
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if s.request_id != req_id {
+                                        return;
+                                    }
                                     s.last_image_path = Some(img.path.clone());
                                     s.last_text.clone_from(&img.caption);
                                     s.provider = Some(img.provider.clone());
                                     s.model = Some(img.model.clone());
                                 }
                                 let _ = ai_tx_bg.send(AiUiEvent::ImageReady {
+                                    req_id,
                                     label: format!("{}/{}", img.provider, img.model),
                                     path: img.path,
+                                    open_inline_panel: true,
                                 });
                             }
                             Err(e) => {
-                                let _ = ai_tx_bg.send(AiUiEvent::Error(e));
+                                let _ = ai_tx_bg.send(AiUiEvent::Error {
+                                    req_id,
+                                    message: e,
+                                    open_inline_panel: true,
+                                });
                             }
                         }
                     });
+                    ai_sess_send
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .abort_handle = Some(jh.abort_handle());
                 }
                 ai::SlashCommand::Schedule { interval, prompt } => {
                     if let Some(app) = weak_send.upgrade() {
@@ -1679,6 +1755,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(app) = weak_send.upgrade() {
                 app.set_reply_text(SharedString::from(""));
                 app.set_is_editing(false);
+                app.set_draft_text(SharedString::from(""));
             }
             let text = raw_text;
             if text.trim().is_empty() {
@@ -1702,6 +1779,9 @@ fn main() -> anyhow::Result<()> {
                 }
             });
             return;
+        }
+        if let Some(app) = weak_send.upgrade() {
+            app.set_draft_text(SharedString::from(""));
         }
         let reply = rt_send
             .lock()
@@ -1798,15 +1878,17 @@ fn main() -> anyhow::Result<()> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ai_config();
-        let (is_img, provider, model, turns, ctx) = {
+        let (req_id, is_img, provider, model, turns, ctx) = {
             let mut s = ai_sess_ref
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rid = s.begin_request();
             s.turns.push(ai::AiTurn {
                 role: "user".into(),
                 content: follow,
             });
             (
+                rid,
                 s.is_image_mode,
                 s.provider.clone(),
                 s.model.clone(),
@@ -1815,12 +1897,14 @@ fn main() -> anyhow::Result<()> {
             )
         };
         let _ = ai_tx_ref.send(AiUiEvent::Loading {
+            req_id,
             label: "refinando…".into(),
+            open_inline_panel: true,
         });
         let tx = ai_tx_ref.clone();
         let sess_bg = Arc::clone(&ai_sess_ref);
         let out_dir = md_ref.join("ai_generated");
-        rt_ref.spawn(async move {
+        let jh = rt_ref.spawn(async move {
             if is_img {
                 let combined_prompt = turns
                     .iter()
@@ -1841,16 +1925,33 @@ fn main() -> anyhow::Result<()> {
                             let mut s = sess_bg
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if s.request_id != req_id {
+                                return;
+                            }
                             s.last_image_path = Some(img.path.clone());
                             s.last_text.clone_from(&img.caption);
                         }
                         let _ = tx.send(AiUiEvent::ImageReady {
+                            req_id,
                             label: format!("{}/{}", img.provider, img.model),
                             path: img.path,
+                            open_inline_panel: true,
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(AiUiEvent::Error(e));
+                        {
+                            let mut s = sess_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if s.request_id == req_id {
+                                let _ = s.turns.pop();
+                            }
+                        }
+                        let _ = tx.send(AiUiEvent::Error {
+                            req_id,
+                            message: e,
+                            open_inline_panel: true,
+                        });
                     }
                 }
             } else {
@@ -1868,6 +1969,9 @@ fn main() -> anyhow::Result<()> {
                             let mut s = sess_bg
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if s.request_id != req_id {
+                                return;
+                            }
                             s.turns.push(ai::AiTurn {
                                 role: "assistant".into(),
                                 content: res.text.clone(),
@@ -1875,16 +1979,35 @@ fn main() -> anyhow::Result<()> {
                             s.last_text.clone_from(&res.text);
                         }
                         let _ = tx.send(AiUiEvent::TextReady {
+                            req_id,
                             label: format!("{}/{}", res.provider, res.model),
                             text: res.text,
+                            warning: res.injection_warning,
+                            open_inline_panel: true,
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(AiUiEvent::Error(e));
+                        {
+                            let mut s = sess_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if s.request_id == req_id {
+                                let _ = s.turns.pop();
+                            }
+                        }
+                        let _ = tx.send(AiUiEvent::Error {
+                            req_id,
+                            message: e,
+                            open_inline_panel: true,
+                        });
                     }
                 }
             }
         });
+        ai_sess_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_handle = Some(jh.abort_handle());
     });
 
     let ai_sess_sh = Arc::clone(&ai_session);
@@ -1908,12 +2031,17 @@ fn main() -> anyhow::Result<()> {
                 return;
             }
         }
-        let (img_path, text) = {
+        let (img_path, mut text) = {
             let s = ai_sess_sh
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (s.last_image_path.clone(), s.last_text.clone())
         };
+        if img_path.is_some() {
+            if let Some(app) = weak_aish.upgrade() {
+                text = app.get_ai_assistant_caption().to_string();
+            }
+        }
         dispatch_ai_payload_to_chat(
             &acc_aish,
             &send_tx_ai,
@@ -2000,11 +2128,342 @@ fn main() -> anyhow::Result<()> {
     });
 
     let weak_aid = weak.clone();
+    let ai_sess_dis = Arc::clone(&ai_session);
     app.on_ai_dismiss(move || {
+        ai_sess_dis
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_request();
         if let Some(app) = weak_aid.upgrade() {
+            app.set_ai_panel_open(false);
+            app.set_ai_loading(false);
+        }
+    });
+
+    // Cancelamento de consulta de IA em voo
+    let weak_aic = weak.clone();
+    let ai_sess_can = Arc::clone(&ai_session);
+    app.on_ai_cancel(move || {
+        ai_sess_can
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_request();
+        if let Some(app) = weak_aic.upgrade() {
+            app.set_ai_loading(false);
+            app.set_ai_result_error(SharedString::from("Consulta cancelada."));
+        }
+    });
+
+    // Limpar completamente o estado do Modal/Painel Assistente de IA
+    let weak_aiclr = weak.clone();
+    let ai_sess_clr = Arc::clone(&ai_session);
+    app.on_ai_clear(move || {
+        {
+            let mut s = ai_sess_clr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.cancel_request();
+            s.turns.clear();
+            s.last_prompt.clear();
+            s.last_text.clear();
+            s.last_image_path = None;
+            s.chat_context.clear();
+        }
+        if let Some(app) = weak_aiclr.upgrade() {
+            app.set_ai_loading(false);
+            app.set_ai_assistant_prompt(SharedString::from(""));
+            app.set_ai_assistant_caption(SharedString::from(""));
+            app.set_ai_result_text(SharedString::from(""));
+            app.set_ai_result_has_image(false);
+            app.set_ai_result_error(SharedString::from(""));
+            app.set_ai_security_warning(SharedString::from(""));
+            app.set_ai_provider_label(SharedString::from(""));
             app.set_ai_panel_open(false);
         }
     });
+
+    // Inserir resposta da IA no compositor para revisão antes de enviar
+    let weak_aiins = weak.clone();
+    let ai_sess_ins = Arc::clone(&ai_session);
+    app.on_ai_insert_composer(move || {
+        let text = ai_sess_ins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_text
+            .clone();
+        if !text.is_empty() {
+            if let Some(app) = weak_aiins.upgrade() {
+                app.set_draft_text(SharedString::from(text));
+                app.set_ai_panel_open(false);
+                app.set_ai_assistant_modal_open(false);
+                app.set_focus_composer_seq(app.get_focus_composer_seq().wrapping_add(1));
+            }
+        }
+    });
+
+    // Modal Assistente de IA (fluxo amigável para texto e imagem)
+    let ai_sess_run = Arc::clone(&ai_session);
+    let ai_tx_run = ai_ui_tx.clone();
+    let cfg_run = Arc::clone(&settings);
+    let cc_run = Arc::clone(&current_chat);
+    let acc_run = Arc::clone(&accounts);
+    let rt_run = rt_handle.clone();
+    let md_run = media_dir.clone();
+    app.on_ai_assistant_run(move |mode, use_context, prompt| {
+        let prompt_s = prompt.trim().to_string();
+        if prompt_s.is_empty() {
+            return;
+        }
+        let ai_cfg = cfg_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ai_config();
+        let (cur_acc, jid) = cc_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let chat_ctx = if mode == 0 && use_context && !jid.is_empty() {
+            acc_run
+                .store(&cur_acc)
+                .map(|st| build_chat_context_for_ai(&st, &jid, 60))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let is_img = mode == 1;
+        let turns = vec![ai::AiTurn {
+            role: "user".into(),
+            content: prompt_s.clone(),
+        }];
+        let req_id = {
+            let mut s = ai_sess_run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rid = s.begin_request();
+            s.provider = None;
+            s.model = None;
+            s.chat_context.clone_from(&chat_ctx);
+            s.turns.clone_from(&turns);
+            s.last_prompt.clone_from(&prompt_s);
+            s.use_context = use_context;
+            s.last_text.clear();
+            s.last_image_path = None;
+            s.is_image_mode = is_img;
+            rid
+        };
+        let prov_eff = ai_cfg.resolve_provider(None);
+        let model_eff = if is_img {
+            ai_cfg.resolve_image_model(&prov_eff, None)
+        } else {
+            ai_cfg.resolve_model(&prov_eff, None)
+        };
+        let _ = ai_tx_run.send(AiUiEvent::Loading {
+            req_id,
+            label: format!("{prov_eff}/{model_eff}"),
+            open_inline_panel: false,
+        });
+        let tx = ai_tx_run.clone();
+        let sess_bg = Arc::clone(&ai_sess_run);
+        let out_dir = md_run.join("ai_generated");
+        let jh = rt_run.spawn(async move {
+            if is_img {
+                match ai::generate_image(&ai_cfg, None, None, &prompt_s, &out_dir).await {
+                    Ok(img) => {
+                        {
+                            let mut s = sess_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if s.request_id != req_id {
+                                return;
+                            }
+                            s.last_image_path = Some(img.path.clone());
+                            s.last_text.clone_from(&img.caption);
+                            s.provider = Some(img.provider.clone());
+                            s.model = Some(img.model.clone());
+                        }
+                        let _ = tx.send(AiUiEvent::ImageReady {
+                            req_id,
+                            label: format!("{}/{}", img.provider, img.model),
+                            path: img.path,
+                            open_inline_panel: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AiUiEvent::Error {
+                            req_id,
+                            message: e,
+                            open_inline_panel: false,
+                        });
+                    }
+                }
+            } else {
+                match ai::chat_completion(&ai_cfg, None, None, &turns, &chat_ctx).await {
+                    Ok(res) => {
+                        {
+                            let mut s = sess_bg
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if s.request_id != req_id {
+                                return;
+                            }
+                            s.turns.push(ai::AiTurn {
+                                role: "assistant".into(),
+                                content: res.text.clone(),
+                            });
+                            s.last_text.clone_from(&res.text);
+                            s.provider = Some(res.provider.clone());
+                            s.model = Some(res.model.clone());
+                        }
+                        let _ = tx.send(AiUiEvent::TextReady {
+                            req_id,
+                            label: format!("{}/{}", res.provider, res.model),
+                            text: res.text,
+                            warning: res.injection_warning,
+                            open_inline_panel: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AiUiEvent::Error {
+                            req_id,
+                            message: e,
+                            open_inline_panel: false,
+                        });
+                    }
+                }
+            }
+        });
+        ai_sess_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .abort_handle = Some(jh.abort_handle());
+    });
+
+    // Tentar novamente a última consulta de IA
+    let weak_airet = weak.clone();
+    let ai_sess_ret = Arc::clone(&ai_session);
+    app.on_ai_retry(move || {
+        let (mode, use_ctx, prompt) = {
+            let s = ai_sess_ret
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                i32::from(s.is_image_mode),
+                s.use_context,
+                s.last_prompt.clone(),
+            )
+        };
+        if !prompt.is_empty() {
+            if let Some(app) = weak_airet.upgrade() {
+                app.invoke_ai_assistant_run(mode, use_ctx, SharedString::from(prompt));
+            }
+        }
+    });
+
+    // Carregar dinamicamente modelos disponíveis da API do provedor
+    let weak_aifm = weak.clone();
+    let ai_tx_fm = ai_ui_tx.clone();
+    let rt_fm = rt_handle.clone();
+    app.on_ai_fetch_models(move |prov, or_k, gem_k, oai_k, groq_k, cust_u, cust_k| {
+        if let Some(app) = weak_aifm.upgrade() {
+            app.set_ai_models_loading(true);
+            app.set_ai_models_status(SharedString::from("Consultando modelos na API…"));
+        }
+        let cfg = ai::AiConfig {
+            default_provider: ai::normalize_provider(prov.as_str()),
+            default_model: String::new(),
+            image_model: String::new(),
+            openrouter_key: or_k.to_string(),
+            gemini_key: gem_k.to_string(),
+            openai_key: oai_k.to_string(),
+            groq_key: groq_k.to_string(),
+            custom_url: cust_u.to_string(),
+            custom_key: cust_k.to_string(),
+        };
+        let prov_s = prov.to_string();
+        let tx = ai_tx_fm.clone();
+        rt_fm.spawn(async move {
+            match ai::list_models(&cfg, Some(&prov_s)).await {
+                Ok(all) => {
+                    let mut text_models = Vec::new();
+                    let mut image_models = Vec::new();
+                    for m in all {
+                        if m.is_image {
+                            image_models.push(m);
+                        } else {
+                            text_models.push(m);
+                        }
+                    }
+                    let status = format!(
+                        "{} modelos de texto e {} modelos de imagem carregados de '{}'.",
+                        text_models.len(),
+                        image_models.len(),
+                        prov_s
+                    );
+                    let _ = tx.send(AiUiEvent::ModelsLoaded {
+                        text_models,
+                        image_models,
+                        status,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AiUiEvent::ModelsLoaded {
+                        text_models: Vec::new(),
+                        image_models: Vec::new(),
+                        status: format!("Erro ao carregar modelos: {e}"),
+                    });
+                }
+            }
+        });
+    });
+
+    // Testar conexão com provedor/modelo nas Configurações
+    let weak_aitc = weak.clone();
+    let ai_tx_tc = ai_ui_tx.clone();
+    let rt_tc = rt_handle.clone();
+    app.on_ai_test_connection(
+        move |prov, model, or_k, gem_k, oai_k, groq_k, cust_u, cust_k| {
+            if let Some(app) = weak_aitc.upgrade() {
+                app.set_ai_testing_conn(true);
+                app.set_cfg_ai_feedback(SharedString::from("Testando conexão…"));
+                app.set_cfg_ai_feedback_is_error(false);
+            }
+            let cfg = ai::AiConfig {
+                default_provider: ai::normalize_provider(prov.as_str()),
+                default_model: model.to_string(),
+                image_model: String::new(),
+                openrouter_key: or_k.to_string(),
+                gemini_key: gem_k.to_string(),
+                openai_key: oai_k.to_string(),
+                groq_key: groq_k.to_string(),
+                custom_url: cust_u.to_string(),
+                custom_key: cust_k.to_string(),
+            };
+            let prov_s = prov.to_string();
+            let model_s = model.to_string();
+            let tx = ai_tx_tc.clone();
+            rt_tc.spawn(async move {
+                let m_opt = if model_s.trim().is_empty() {
+                    None
+                } else {
+                    Some(model_s.as_str())
+                };
+                match ai::test_connection(&cfg, Some(&prov_s), m_opt).await {
+                    Ok(msg) => {
+                        let _ = tx.send(AiUiEvent::TestConnResult {
+                            ok: true,
+                            message: msg,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AiUiEvent::TestConnResult {
+                            ok: false,
+                            message: e,
+                        });
+                    }
+                }
+            });
+        },
+    );
 
     // Mídia recente clicável no painel lateral + Galeria de mídia da conversa
     let weak_pm = weak.clone();
@@ -2440,14 +2899,22 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    // 2) Tarefas recorrentes do scheduler vencidas
+                    // 2) Tarefas recorrentes do scheduler vencidas (em paralelo para não bloquear o loop)
                     if let Ok(due_jobs) = st.scheduled_jobs_due(now) {
                         for job in due_jobs {
-                            execute_scheduled_job(
-                                &acc_bg, &entry.id, &st, &ai_cfg, &job, &notice_bg,
-                            )
-                            .await;
-                            let _ = ai_tx_bg.send(AiUiEvent::RefreshScheduler);
+                            let acc_j = Arc::clone(&acc_bg);
+                            let entry_id = entry.id.clone();
+                            let st_j = Arc::clone(&st);
+                            let cfg_j = ai_cfg.clone();
+                            let notice_j = notice_bg.clone();
+                            let ai_tx_j = ai_tx_bg.clone();
+                            tokio::spawn(async move {
+                                execute_scheduled_job(
+                                    &acc_j, &entry_id, &st_j, &cfg_j, &job, &notice_j,
+                                )
+                                .await;
+                                let _ = ai_tx_j.send(AiUiEvent::RefreshScheduler);
+                            });
                         }
                     }
                 }
@@ -3777,6 +4244,8 @@ fn main() -> anyhow::Result<()> {
     let store_stt_a = Arc::clone(&store);
     let cfg_stt_a = Arc::clone(&settings);
     let notice_stt = notice_tx.clone();
+    let weak_stt_a = weak.clone();
+    app.set_cfg_whisper_installed(transcribe::local_whisper_installed(&models_dir()));
     app.on_setting_stt_api_saved(move |url, key, model, lang| {
         cfg_stt_a
             .lock()
@@ -3788,6 +4257,9 @@ fn main() -> anyhow::Result<()> {
                 model.as_str(),
                 lang.as_str(),
             );
+        if let Some(app) = weak_stt_a.upgrade() {
+            app.set_cfg_stt_feedback(SharedString::from("Configurações de transcrição salvas!"));
+        }
         let _ = notice_stt.send("toast:Configurações de transcrição salvas".to_string());
     });
 
@@ -3828,6 +4300,10 @@ fn main() -> anyhow::Result<()> {
             };
             if let Some(app) = weak_ai_sv.upgrade() {
                 app.set_ai_image_available(has_img);
+                app.set_cfg_ai_feedback(SharedString::from(
+                    "Configurações de IA salvas com sucesso!",
+                ));
+                app.set_cfg_ai_feedback_is_error(false);
             }
             let _ = notice_ai_sv.send("toast:Configurações de IA salvas".to_string());
         },
@@ -3943,6 +4419,7 @@ fn main() -> anyhow::Result<()> {
     let cc_av = Arc::clone(&current_chat);
     let acc_av = Arc::clone(&accounts);
     let rt_av = rt_handle.clone();
+    let weak_av = weak.clone();
     app.on_refresh_contact_avatar(move || {
         let (cur_acc, jid) = cc_av
             .lock()
@@ -3950,6 +4427,10 @@ fn main() -> anyhow::Result<()> {
             .clone();
         if jid.is_empty() {
             return;
+        }
+        if let (Some(app), Some(st)) = (weak_av.upgrade(), acc_av.store(&cur_acc)) {
+            let cur_name = chat_display_name(&st, &jid);
+            populate_profile_other_accounts(&app, &acc_av, &cur_acc, &jid, &cur_name);
         }
         if let Some(client) = acc_av.wa(&cur_acc) {
             rt_av.spawn(async move {
@@ -5922,16 +6403,20 @@ fn main() -> anyhow::Result<()> {
     let cc_init = Arc::clone(&current_chat);
     let mut is_connected = false;
 
-    // Timer rápido (~15 fps): atualiza viewfinder da câmera ao vivo e animação da onda de áudio
+    // Timer rápido (~15 fps): atualiza viewfinder da câmera ao vivo, áudio e stickers animados
+    // Ignora imediatamente quando a janela está escondida na bandeja para economizar CPU/bateria.
     let weak_fast = weak;
     fast_timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(66),
         move || {
+            if WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             let Some(app) = weak_fast.upgrade() else {
                 return;
             };
-            if let Ok(guard) = cam_timer.lock() {
+            if let Ok(guard) = cam_timer.try_lock() {
                 if let Some(stream) = guard.as_ref() {
                     if let Some(img) = stream.latest_image() {
                         app.set_camera_preview_image(img);
@@ -5939,7 +6424,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            if let Ok(mut mp) = mp_timer.lock() {
+            if let Ok(mut mp) = mp_timer.try_lock() {
                 if mp.is_playing() {
                     if let Some((progress, label)) = mp.poll_state() {
                         app.set_playing_progress(progress);
@@ -5958,14 +6443,25 @@ fn main() -> anyhow::Result<()> {
         },
     );
 
+    let mut avatar_dispatched: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut whisper_evict_ticks: u32 = 0;
+
     timer.start(
         slint::TimerMode::Repeated,
         std::time::Duration::from_millis(400),
         move || {
             let Some(app) = weak3.upgrade() else { return };
+            let mut dirty_messages = false;
+            whisper_evict_ticks = whisper_evict_ticks.wrapping_add(1);
+            if whisper_evict_ticks % 150 == 0 {
+                // libera ~290 MB do Whisper local da RAM após 10 min ocioso
+                transcribe::evict_idle_local_whisper(std::time::Duration::from_secs(600));
+            }
             while let Ok(cmd) = tray_rx.try_recv() {
                 match cmd {
                     tray::TrayCommand::Show => {
+                        WINDOW_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
                         let _ = app.show();
                         app.window().with_winit_window(|w| {
                             w.set_minimized(false);
@@ -5981,6 +6477,7 @@ fn main() -> anyhow::Result<()> {
             // Cliques em notificações desktop (KDE Plasma / Freedesktop):
             // traz janela à frente, abre a conversa e rola direto até a mensagem
             while let Ok(target) = notif_click_rx.try_recv() {
+                WINDOW_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
                 let _ = app.show();
                 app.window().with_winit_window(|w| {
                     w.set_minimized(false);
@@ -6032,41 +6529,125 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             while let Ok(ev) = ai_ui_rx.try_recv() {
+                let current_req_id = ai_session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .request_id;
                 match ev {
-                    AiUiEvent::Loading { label } => {
-                        app.set_ai_panel_open(true);
+                    AiUiEvent::Loading {
+                        req_id,
+                        label,
+                        open_inline_panel,
+                    } => {
+                        if req_id != current_req_id {
+                            continue;
+                        }
+                        if open_inline_panel {
+                            app.set_ai_panel_open(true);
+                        }
                         app.set_ai_loading(true);
                         app.set_ai_provider_label(SharedString::from(label));
+                        app.set_ai_result_text(SharedString::from(""));
+                        app.set_ai_result_has_image(false);
                         app.set_ai_result_error(SharedString::from(""));
+                        app.set_ai_security_warning(SharedString::from(""));
                     }
-                    AiUiEvent::TextReady { label, text } => {
-                        app.set_ai_panel_open(true);
+                    AiUiEvent::TextReady {
+                        req_id,
+                        label,
+                        text,
+                        warning,
+                        open_inline_panel,
+                    } => {
+                        if req_id != current_req_id {
+                            continue;
+                        }
+                        if open_inline_panel {
+                            app.set_ai_panel_open(true);
+                        }
                         app.set_ai_loading(false);
                         app.set_ai_provider_label(SharedString::from(label));
                         app.set_ai_result_text(SharedString::from(text));
                         app.set_ai_result_has_image(false);
                         app.set_ai_result_error(SharedString::from(""));
+                        app.set_ai_security_warning(SharedString::from(
+                            warning.unwrap_or_default(),
+                        ));
                     }
-                    AiUiEvent::ImageReady { label, path } => {
-                        app.set_ai_panel_open(true);
+                    AiUiEvent::ImageReady {
+                        req_id,
+                        label,
+                        path,
+                        open_inline_panel,
+                    } => {
+                        if req_id != current_req_id {
+                            continue;
+                        }
+                        if open_inline_panel {
+                            app.set_ai_panel_open(true);
+                        }
                         app.set_ai_loading(false);
                         app.set_ai_provider_label(SharedString::from(label));
                         app.set_ai_result_text(SharedString::from(""));
                         app.set_ai_result_error(SharedString::from(""));
-                        if let Ok(img) = slint::Image::load_from_path(&path) {
+                        app.set_ai_security_warning(SharedString::from(""));
+                        app.set_ai_assistant_caption(SharedString::from(""));
+                        if let Some(img) = decode_downscaled_image(&path, 960) {
                             app.set_ai_result_image(img);
                             app.set_ai_result_has_image(true);
                         } else {
                             app.set_ai_result_has_image(false);
                             app.set_ai_result_error(SharedString::from(
-                                "Imagem gerada mas não foi possível carregar preview",
+                                "Imagem gerada mas não foi possível decodificar a prévia",
                             ));
                         }
                     }
-                    AiUiEvent::Error(err) => {
-                        app.set_ai_panel_open(true);
+                    AiUiEvent::Error {
+                        req_id,
+                        message,
+                        open_inline_panel,
+                    } => {
+                        if req_id != current_req_id {
+                            continue;
+                        }
+                        if open_inline_panel {
+                            app.set_ai_panel_open(true);
+                        }
                         app.set_ai_loading(false);
-                        app.set_ai_result_error(SharedString::from(err));
+                        app.set_ai_result_error(SharedString::from(message));
+                    }
+                    AiUiEvent::ModelsLoaded {
+                        text_models,
+                        image_models,
+                        status,
+                    } => {
+                        app.set_ai_models_loading(false);
+                        app.set_ai_models_status(SharedString::from(status));
+                        let tm: Vec<AiModelOption> = text_models
+                            .into_iter()
+                            .map(|m| AiModelOption {
+                                id: SharedString::from(m.id),
+                                label: SharedString::from(m.label),
+                                is_image: m.is_image,
+                                is_free: m.is_free,
+                            })
+                            .collect();
+                        let im: Vec<AiModelOption> = image_models
+                            .into_iter()
+                            .map(|m| AiModelOption {
+                                id: SharedString::from(m.id),
+                                label: SharedString::from(m.label),
+                                is_image: m.is_image,
+                                is_free: m.is_free,
+                            })
+                            .collect();
+                        app.set_ai_text_models(ModelRc::new(VecModel::from(tm)));
+                        app.set_ai_image_models(ModelRc::new(VecModel::from(im)));
+                    }
+                    AiUiEvent::TestConnResult { ok, message } => {
+                        app.set_ai_testing_conn(false);
+                        app.set_cfg_ai_feedback(SharedString::from(message));
+                        app.set_cfg_ai_feedback_is_error(!ok);
                     }
                     AiUiEvent::RefreshScheduler => {
                         let (cur_acc, _) = current_chat
@@ -6112,8 +6693,10 @@ fn main() -> anyhow::Result<()> {
                                 let items: Vec<GifItem> = list
                                     .into_iter()
                                     .filter_map(|g| {
-                                        let thumb =
-                                            slint::Image::load_from_path(&g.thumb_path).ok()?;
+                                        let thumb = load_cached_image(
+                                            &g.thumb_path.to_string_lossy(),
+                                            160,
+                                        )?;
                                         Some(GifItem {
                                             mp4_url: SharedString::from(g.mp4_url),
                                             thumb,
@@ -6226,12 +6809,11 @@ fn main() -> anyhow::Result<()> {
                             T::Message(msg) => {
                                 dirty_chats = true;
                                 let Some(st) = acc_timer.store(&account) else { continue };
-                                let md = acc_timer.media_dir(&account).unwrap_or_default();
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 let cfg_snap = cfg_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 let open_here = cur_acc == account && cur == msg.chat;
                                 if open_here {
-                                    load_messages_into(&app, &st, &md, &cur);
+                                    dirty_messages = true;
                                     if !msg.from_me {
                                         let _ = st.chat_set_unread(&cur, 0);
                                     }
@@ -6272,11 +6854,7 @@ fn main() -> anyhow::Result<()> {
                             | T::AvatarReady { .. } => {
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && !cur.is_empty() {
-                                    if let (Some(st), Some(md)) =
-                                        (acc_timer.store(&account), acc_timer.media_dir(&account))
-                                    {
-                                        load_messages_into(&app, &st, &md, &cur);
-                                    }
+                                    dirty_messages = true;
                                 }
                                 dirty_chats = true;
                             }
@@ -6292,7 +6870,6 @@ fn main() -> anyhow::Result<()> {
                         let Some(store_ev) = acc_timer.store(&account) else {
                             continue;
                         };
-                        let md_ev = acc_timer.media_dir(&account).unwrap_or_default();
                         match wa_ev {
                             Event::QrCode(qr) => {
                                 route_qr_to_ui(&app, &account, &qr, &pending_add, &acc_timer);
@@ -6348,7 +6925,7 @@ fn main() -> anyhow::Result<()> {
                                 let cfg_snap = cfg_timer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 let open_here = cur_acc == account && cur == msg.chat;
                                 if open_here {
-                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                    dirty_messages = true;
                                     // conversa aberta: não vira badge e já sai lida (se habilitado)
                                     if !msg.from_me {
                                         let _ = store_ev.chat_set_unread(&cur, 0);
@@ -6413,7 +6990,7 @@ fn main() -> anyhow::Result<()> {
                             Event::MediaReady { chat, .. } => {
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && cur == chat {
-                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                    dirty_messages = true;
                                 }
                             }
                             Event::AvatarReady { chat, .. } => {
@@ -6438,7 +7015,7 @@ fn main() -> anyhow::Result<()> {
                                 dirty_chats = true;
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && !cur.is_empty() {
-                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                    dirty_messages = true;
                                 }
                             }
                             Event::Presence { chat, state, .. } => {
@@ -6467,12 +7044,24 @@ fn main() -> anyhow::Result<()> {
                             | Event::MessageEdited { chat, .. } => {
                                 let (cur_acc, cur) = current_chat.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                                 if cur_acc == account && cur == chat {
-                                    load_messages_into(&app, &store_ev, &md_ev, &cur);
+                                    dirty_messages = true;
                                 }
                                 dirty_chats = true;
                             }
                             _ => {}
                         }
+                    }
+                }
+            }
+            if dirty_messages {
+                let (cur_acc, cur) = current_chat
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if !cur.is_empty() {
+                    if let Some(st) = acc_timer.store(&cur_acc) {
+                        let md = acc_timer.media_dir(&cur_acc).unwrap_or_default();
+                        load_messages_into(&app, &st, &md, &cur);
                     }
                 }
             }
@@ -6482,8 +7071,7 @@ fn main() -> anyhow::Result<()> {
                 reload_chats(&app, &acc_timer, &active, &ui_filter());
                 reload_account_tabs(&app, &acc_timer);
                 tray_timer.set_unread(app.get_total_unread());
-                // avatares faltando: fetch em background, uma vez por chat e
-                // por conta whatsapp — telegram baixa sob demanda no backend
+                // avatares faltando: dispara no máximo uma vez por (conta, chat) na sessão
                 if is_connected {
                     for entry in acc_timer.entries() {
                         if entry.platform != rz_hub::Platform::WhatsApp {
@@ -6499,6 +7087,9 @@ fn main() -> anyhow::Result<()> {
                             chats.retain(|(j, _, ts, _)| j != "status@broadcast" && *ts > 0);
                             chats.sort_by_key(|(_, _, ts, _)| std::cmp::Reverse(*ts));
                             for (jid, _, _, _) in chats.into_iter().take(50) {
+                                if !avatar_dispatched.insert((entry.id.clone(), jid.clone())) {
+                                    continue;
+                                }
                                 let client = client.clone();
                                 rt_timer.spawn(async move {
                                     rz_client::avatar::fetch_profile_picture_bg(&client, &jid);
@@ -6683,23 +7274,93 @@ fn notify(
     );
 }
 
-fn load_cached_avatar_path(path: &str) -> Option<slint::Image> {
-    thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<String, slint::Image>> =
-            std::cell::RefCell::new(std::collections::HashMap::new());
+static WINDOW_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Carrega e redimensiona uma imagem com cache LRU + negative cache (invalidado por mtime/tamanho).
+/// Evita re-decodificar arquivos ausentes/corrompidos e reduz drasticamente o consumo de RAM.
+fn load_cached_image(path: &str, max_dim: u32) -> Option<slint::Image> {
+    use std::collections::{HashMap, VecDeque};
+    const MAX_ENTRIES: usize = 320;
+
+    #[derive(Clone, Hash, PartialEq, Eq)]
+    struct CacheKey {
+        path: String,
+        max_dim: u32,
+        len: u64,
+        mtime: u64,
     }
-    CACHE.with(|c| {
-        if let Some(img) = c.borrow().get(path) {
-            return Some(img.clone());
+
+    struct LruImageCache {
+        map: HashMap<CacheKey, Option<slint::Image>>,
+        order: VecDeque<CacheKey>,
+    }
+
+    thread_local! {
+        static IMG_CACHE: std::cell::RefCell<LruImageCache> =
+            std::cell::RefCell::new(LruImageCache {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            });
+    }
+
+    if path.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok();
+    let (len, mtime) = meta.map_or((0, 0), |m| {
+        let mt = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        (m.len(), mt)
+    });
+    let key = CacheKey {
+        path: path.to_string(),
+        max_dim,
+        len,
+        mtime,
+    };
+
+    IMG_CACHE.with(|c| {
+        if let Some(cached) = c.borrow().map.get(&key) {
+            return cached.clone();
         }
-        let img = slint::Image::load_from_path(std::path::Path::new(path)).ok()?;
-        let mut map = c.borrow_mut();
-        if map.len() > 400 {
-            map.clear();
+        let decoded = if len == 0 {
+            None
+        } else {
+            decode_downscaled_image(std::path::Path::new(path), max_dim)
+        };
+        let mut cache = c.borrow_mut();
+        while cache.order.len() >= MAX_ENTRIES {
+            if let Some(old) = cache.order.pop_front() {
+                cache.map.remove(&old);
+            }
         }
-        map.insert(path.to_string(), img.clone());
-        Some(img)
+        cache.order.push_back(key.clone());
+        cache.map.insert(key, decoded.clone());
+        decoded
     })
+}
+
+fn decode_downscaled_image(path: &std::path::Path, max_dim: u32) -> Option<slint::Image> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    let rgba = if max_dim > 0 && (w > max_dim || h > max_dim) {
+        let resized = img.resize(max_dim, max_dim, image::imageops::FilterType::Nearest);
+        resized.to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (rw, rh) = rgba.dimensions();
+    let mut pb = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(rw, rh);
+    pb.make_mut_bytes().copy_from_slice(rgba.as_raw());
+    Some(slint::Image::from_rgba8(pb))
+}
+
+fn load_cached_avatar_path(path: &str) -> Option<slint::Image> {
+    load_cached_image(path, 96)
 }
 
 fn is_webp_path(path: &str) -> bool {
@@ -7947,9 +8608,9 @@ fn build_status_tooltip(store: &Store, m: &rz_store::StoredMessage) -> String {
 static TRANSCRIBING_MSGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-type AnimSlotList = Vec<(usize, Arc<sticker_anim::AnimatedSticker>)>;
+type AnimSlotList = Vec<(usize, Arc<sticker_anim::AnimatedSticker>, usize)>;
 
-/// Slots de figurinhas animadas visíveis no chat aberto: `(row_index, anim)`.
+/// Slots de figurinhas animadas visíveis no chat aberto: `(row_index, anim, last_frame_idx)`.
 static ANIMATED_STICKER_SLOTS: std::sync::LazyLock<std::sync::Mutex<AnimSlotList>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
@@ -7957,22 +8618,28 @@ static ANIM_EPOCH: std::sync::LazyLock<std::time::Instant> =
     std::sync::LazyLock::new(std::time::Instant::now);
 
 fn tick_animated_stickers(app: &AppWindow) {
-    let slots = ANIMATED_STICKER_SLOTS
+    let mut guard = ANIMATED_STICKER_SLOTS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if slots.is_empty() {
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_empty() {
         return;
     }
     let elapsed_ms = ANIM_EPOCH.elapsed().as_millis() as u64;
     let model = app.get_messages();
-    for (row_idx, anim) in slots {
-        if let Some(mut item) = model.row_data(row_idx) {
+    for (row_idx, anim, last_idx) in guard.iter_mut() {
+        let Some(next_idx) = anim.frame_index_at(elapsed_ms) else {
+            continue;
+        };
+        if next_idx == *last_idx {
+            continue;
+        }
+        *last_idx = next_idx;
+        if let Some(mut item) = model.row_data(*row_idx) {
             if item.kind == "sticker" {
-                if let Some(img) = anim.image_at(elapsed_ms) {
+                if let Some(img) = anim.image_for_frame(next_idx) {
                     item.media = img;
                     item.has_media = true;
-                    model.set_row_data(row_idx, item);
+                    model.set_row_data(*row_idx, item);
                 }
             }
         }
@@ -8159,7 +8826,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
         .clear();
     let limit = MSG_PAGE_LIMIT
         .load(std::sync::atomic::Ordering::Relaxed)
-        .max(80) as u32;
+        .max(35) as u32;
     let mut msgs = store
         .messages_for_chat(chat_jid, limit, None)
         .unwrap_or_default();
@@ -8178,7 +8845,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
         .filter(|m| m.kind == "image" || m.kind == "sticker")
         .filter_map(|m| {
             let p = m.media_path.as_deref()?;
-            let thumb = slint::Image::load_from_path(std::path::Path::new(p)).ok()?;
+            let thumb = load_cached_image(p, 128)?;
             Some(ProfileMediaItem {
                 thumb,
                 path: SharedString::from(p),
@@ -8275,7 +8942,7 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
         let load_static_img = || {
             image_source
                 .as_ref()
-                .and_then(|p| slint::Image::load_from_path(std::path::Path::new(p)).ok())
+                .and_then(|p| load_cached_image(p, 480))
                 .map(|img| (img, true))
                 .unwrap_or_default()
         };
@@ -8299,11 +8966,13 @@ fn load_messages_into(app: &AppWindow, store: &Store, media_dir: &std::path::Pat
                         }
                     },
                     |anim| {
-                        let first = anim.image_at(ANIM_EPOCH.elapsed().as_millis() as u64);
+                        let elapsed = ANIM_EPOCH.elapsed().as_millis() as u64;
+                        let init_idx = anim.frame_index_at(elapsed).unwrap_or(0);
+                        let first = anim.image_for_frame(init_idx);
                         ANIMATED_STICKER_SLOTS
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push((i, anim));
+                            .push((i, anim, init_idx));
                         first.map(|img| (img, true)).unwrap_or_default()
                     },
                 )
@@ -8865,51 +9534,162 @@ fn suggest_document_filename(suggested: &str, local_path: &str) -> String {
 
 #[derive(Default)]
 struct AiPanelSession {
+    request_id: u64,
+    abort_handle: Option<tokio::task::AbortHandle>,
     provider: Option<String>,
     model: Option<String>,
     chat_context: String,
     turns: Vec<ai::AiTurn>,
+    last_prompt: String,
+    use_context: bool,
     last_text: String,
     last_image_path: Option<PathBuf>,
     is_image_mode: bool,
 }
 
+impl AiPanelSession {
+    fn begin_request(&mut self) -> u64 {
+        if let Some(h) = self.abort_handle.take() {
+            h.abort();
+        }
+        self.request_id = self.request_id.wrapping_add(1);
+        self.request_id
+    }
+
+    fn cancel_request(&mut self) {
+        if let Some(h) = self.abort_handle.take() {
+            h.abort();
+        }
+        self.request_id = self.request_id.wrapping_add(1);
+    }
+}
+
 enum AiUiEvent {
-    Loading { label: String },
-    TextReady { label: String, text: String },
-    ImageReady { label: String, path: PathBuf },
-    Error(String),
+    Loading {
+        req_id: u64,
+        label: String,
+        open_inline_panel: bool,
+    },
+    TextReady {
+        req_id: u64,
+        label: String,
+        text: String,
+        warning: Option<String>,
+        open_inline_panel: bool,
+    },
+    ImageReady {
+        req_id: u64,
+        label: String,
+        path: PathBuf,
+        open_inline_panel: bool,
+    },
+    Error {
+        req_id: u64,
+        message: String,
+        open_inline_panel: bool,
+    },
+    ModelsLoaded {
+        text_models: Vec<ai::AiModelInfo>,
+        image_models: Vec<ai::AiModelInfo>,
+        status: String,
+    },
+    TestConnResult {
+        ok: bool,
+        message: String,
+    },
     RefreshScheduler,
 }
 
-/// Constrói um contexto compacto das mensagens recentes de uma conversa para `/ai` e scheduler.
+/// Constrói um contexto rico e limitado em caracteres das mensagens recentes de uma conversa,
+/// incluindo transcrições de áudio, marcadores de mídia e trechos de respostas.
 fn build_chat_context_for_ai(store: &Store, chat_jid: &str, limit: u32) -> String {
+    const MAX_CONTEXT_CHARS: usize = 14_000;
     let mut msgs = store
         .messages_for_chat(chat_jid, limit, None)
         .unwrap_or_default();
     msgs.reverse();
     let chat_name = chat_display_name(store, chat_jid);
-    let mut lines = Vec::with_capacity(msgs.len() + 1);
-    lines.push(format!("Conversa: {chat_name} ({chat_jid})"));
+    let header = format!("Conversa: {chat_name} ({chat_jid})");
+    let mut entries = Vec::with_capacity(msgs.len());
     for m in msgs {
-        let Some(body) = m.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
+        let mut content = m.body.as_deref().map_or("", str::trim).to_string();
+        // Inclui transcrição salva para áudios/PTT
+        if matches!(m.kind.as_str(), "audio" | "ptt") {
+            if let Ok(Some(tr)) = store.get_transcription(chat_jid, &m.msg_id) {
+                let tr_t = tr.trim();
+                if !tr_t.is_empty() {
+                    content = format!("[Áudio transcrito]: {tr_t}");
+                }
+            }
+        }
+        if content.is_empty() {
+            content = match m.kind.as_str() {
+                "image" => "[Imagem]".into(),
+                "video" => "[Vídeo]".into(),
+                "audio" | "ptt" => "[Áudio]".into(),
+                "document" => "[Documento]".into(),
+                "sticker" => "[Figurinha]".into(),
+                _ => continue,
+            };
+        }
         let who = if m.from_me {
             "Você".to_string()
         } else {
-            let user = m.sender.split('@').next().unwrap_or(&m.sender);
+            let (user_part, server) = m
+                .sender
+                .split_once('@')
+                .map_or((m.sender.as_str(), ""), |(u, s)| {
+                    (u.split(':').next().unwrap_or(u), s)
+                });
+            let pn_opt = if server == "lid" {
+                store.pn_for_lid(user_part).ok().flatten()
+            } else {
+                None
+            };
+            let lookup = pn_opt.as_deref().unwrap_or(user_part);
             store
-                .pushname(user)
+                .pushname(lookup)
                 .ok()
                 .flatten()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| user.to_string())
+                .or_else(|| {
+                    store
+                        .pushname(user_part)
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| lookup.to_string())
         };
         let ts_s = scheduler::format_local_ts(m.ts);
-        lines.push(format!("[{ts_s}] {who}: {body}"));
+        let quote_prefix = m
+            .quoted_body
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| {
+                let short: String = q.chars().take(60).collect();
+                format!("(respondendo a \"{short}\") ")
+            })
+            .unwrap_or_default();
+        entries.push(format!("[{ts_s}] {who}: {quote_prefix}{content}"));
     }
-    lines.join("\n")
+    // Mantém as mensagens mais recentes dentro do orçamento de caracteres
+    let mut kept = Vec::new();
+    let mut used = header.len();
+    for line in entries.into_iter().rev() {
+        let add = line.len() + 1;
+        if used + add > MAX_CONTEXT_CHARS {
+            break;
+        }
+        used += add;
+        kept.push(line);
+    }
+    kept.reverse();
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    out.push(header);
+    out.extend(kept);
+    out.join("\n")
 }
 
 type OutgoingTextTx = tokio::sync::mpsc::Sender<(String, String, String, Option<(String, String)>)>;
@@ -8986,8 +9766,8 @@ fn load_media_gallery_into(
             let path = m.media_path.unwrap_or_default();
             let (thumb, has_thumb) =
                 if !path.is_empty() && matches!(m.kind.as_str(), "image" | "sticker") {
-                    slint::Image::load_from_path(std::path::Path::new(&path))
-                        .map_or_else(|_| (slint::Image::default(), false), |im| (im, true))
+                    load_cached_image(&path, 160)
+                        .map_or_else(|| (slint::Image::default(), false), |im| (im, true))
                 } else {
                     (slint::Image::default(), false)
                 };
@@ -9104,6 +9884,9 @@ async fn execute_scheduled_job(
                         sent += 1;
                     }
                 }
+            }
+            if sent > 0 {
+                let _ = notice_tx.send("reload-chat".to_string());
             }
             let status = if skipped_ro > 0 {
                 format!("enviado: {sent}, bloqueado (somente leitura): {skipped_ro}")

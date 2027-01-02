@@ -57,6 +57,10 @@ large_futures = "allow"
 # arquitetura (Slint callbacks / stanzas); dividir por dividir não agrega
 too_many_lines = "allow"
 
+# Acelera decodificação/redimensionamento de imagens em builds de desenvolvimento
+[profile.dev.package.image]
+opt-level = 2
+
 
 [profile.dev.package."*"]
 opt-level = 2

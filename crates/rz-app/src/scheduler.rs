@@ -22,7 +22,8 @@ pub fn parse_schedule_datetime(raw: &str, now_ts: i64) -> Result<i64, String> {
     }
     if let Some((hh, mm)) = parse_hhmm(s) {
         let tm = crate::local_tm(now_ts);
-        let cur_secs = i64::from(tm.tm_hour) * 3600 + i64::from(tm.tm_min) * 60;
+        let cur_secs =
+            i64::from(tm.tm_hour) * 3600 + i64::from(tm.tm_min) * 60 + now_ts.rem_euclid(60);
         let target_secs = i64::from(hh) * 3600 + i64::from(mm) * 60;
         let mut delta = target_secs - cur_secs;
         if delta <= 0 {
@@ -41,9 +42,16 @@ pub fn parse_schedule_datetime(raw: &str, now_ts: i64) -> Result<i64, String> {
                     i64::from(tm.tm_mon) + 1,
                     i64::from(tm.tm_mday),
                 );
-                let cur_secs = i64::from(tm.tm_hour) * 3600 + i64::from(tm.tm_min) * 60;
+                let cur_secs = i64::from(tm.tm_hour) * 3600
+                    + i64::from(tm.tm_min) * 60
+                    + now_ts.rem_euclid(60);
                 let target_secs = i64::from(hh) * 3600 + i64::from(mm) * 60;
                 let delta = (target_days - now_days) * 86_400 + (target_secs - cur_secs);
+                if delta <= 0 {
+                    return Err(
+                        "O horário escolhido já passou. Informe uma data/hora futura.".into(),
+                    );
+                }
                 return Ok(now_ts + delta);
             }
         }
