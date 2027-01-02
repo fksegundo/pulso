@@ -41,7 +41,11 @@ pub fn open_with_os(target: &str) {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = Command::new("xdg-open").arg(target).spawn();
+        if let Ok(mut child) = Command::new("xdg-open").arg(target).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -106,6 +110,7 @@ impl CameraStream {
                 Ok(mut child) => {
                     let Some(mut stdout) = child.stdout.take() else {
                         let _ = child.kill();
+                        let _ = child.wait();
                         continue;
                     };
                     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -558,13 +563,17 @@ fn gif_cache_dir() -> PathBuf {
     dir
 }
 
+static SHARED_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+});
+
 /// Busca GIFs via API JSON pública do Tenor (com fallback para HTML atualizado).
 pub async fn search_gifs(query: &str) -> Result<Vec<GifResult>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-        .map_err(|e| format!("http: {e}"))?;
+    let client = SHARED_HTTP.clone();
 
     let trimmed = query.trim();
     let mut candidates: Vec<(String, String, String)> = Vec::new(); // (title, mp4_url, thumb_url)
@@ -712,13 +721,9 @@ fn url_encode_query(s: &str) -> String {
 
 /// Baixa os bytes MP4 de um GIF selecionado para envio via `WhatsApp`.
 pub async fn download_gif_mp4(url: &str) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64)")
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http: {e}"))?;
-    client
+    SHARED_HTTP
         .get(url)
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("download GIF: {e}"))?

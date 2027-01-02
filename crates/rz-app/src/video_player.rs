@@ -99,20 +99,10 @@ impl VideoPlayer {
         if path.is_empty() || !std::path::Path::new(&path).exists() {
             return;
         }
-        let Some((src_w, src_h, duration)) = probe_video(&path) else {
-            return;
-        };
-        let (max_w, max_h) = match target {
-            VideoTarget::Story => (STORY_MAX_W, STORY_MAX_H),
-            VideoTarget::Modal => (MODAL_MAX_W, MODAL_MAX_H),
-        };
-        let (w, h) = fit_even_dimensions(src_w, src_h, max_w, max_h);
-        let start = start_secs.clamp(0.0, (duration - 0.1).max(0.0));
-
         let cancel = Arc::new(AtomicBool::new(false));
         let video_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let audio_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let pos_ms = Arc::new(AtomicU64::new((start * 1000.0) as u64));
+        let pos_ms = Arc::new(AtomicU64::new((start_secs.max(0.0) * 1000.0) as u64));
 
         {
             let mut guard = self
@@ -125,45 +115,66 @@ impl VideoPlayer {
                 video_child: Arc::clone(&video_child),
                 audio_child: Arc::clone(&audio_child),
                 path: path.clone(),
-                duration_secs: duration,
+                duration_secs: 0.0,
                 pos_ms: Arc::clone(&pos_ms),
                 muted,
                 paused: false,
             });
         }
 
-        let weak_ui = weak.clone();
-        let dur_label = fmt_mmss(duration);
-        let start_label = fmt_mmss(start);
-        let init_prog = if duration > 0.0 {
-            (start / duration) as f32
-        } else {
-            0.0
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak_ui.upgrade() {
-                let time_s = SharedString::from(format!("{start_label} / {dur_label}"));
-                match target {
-                    VideoTarget::Story => {
-                        app.set_story_video_active(true);
-                        app.set_story_video_muted(muted);
-                        app.set_story_video_paused(false);
-                        app.set_story_video_progress(init_prog);
-                        app.set_story_video_time(time_s);
-                    }
-                    VideoTarget::Modal => {
-                        app.set_video_modal_open(true);
-                        app.set_video_modal_muted(muted);
-                        app.set_video_modal_paused(false);
-                        app.set_video_modal_progress(init_prog);
-                        app.set_video_modal_time(time_s);
+        let player_clone = self.clone();
+        let inner_ref = Arc::clone(&self.inner);
+        std::thread::spawn(move || {
+            let Some((src_w, src_h, duration)) = probe_video(&path) else {
+                return;
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let (max_w, max_h) = match target {
+                VideoTarget::Story => (STORY_MAX_W, STORY_MAX_H),
+                VideoTarget::Modal => (MODAL_MAX_W, MODAL_MAX_H),
+            };
+            let (w, h) = fit_even_dimensions(src_w, src_h, max_w, max_h);
+            let start = start_secs.clamp(0.0, (duration - 0.1).max(0.0));
+            pos_ms.store((start * 1000.0) as u64, Ordering::Relaxed);
+            if let Ok(mut guard) = inner_ref.lock() {
+                if let Some(p) = guard.as_mut() {
+                    if Arc::ptr_eq(&p.cancel, &cancel) {
+                        p.duration_secs = duration;
                     }
                 }
             }
-        });
 
-        let player_clone = self.clone();
-        std::thread::spawn(move || {
+            let weak_ui = weak.clone();
+            let dur_label = fmt_mmss(duration);
+            let start_label = fmt_mmss(start);
+            let init_prog = if duration > 0.0 {
+                (start / duration) as f32
+            } else {
+                0.0
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak_ui.upgrade() {
+                    let time_s = SharedString::from(format!("{start_label} / {dur_label}"));
+                    match target {
+                        VideoTarget::Story => {
+                            app.set_story_video_active(true);
+                            app.set_story_video_muted(muted);
+                            app.set_story_video_paused(false);
+                            app.set_story_video_progress(init_prog);
+                            app.set_story_video_time(time_s);
+                        }
+                        VideoTarget::Modal => {
+                            app.set_video_modal_open(true);
+                            app.set_video_modal_muted(muted);
+                            app.set_video_modal_paused(false);
+                            app.set_video_modal_progress(init_prog);
+                            app.set_video_modal_time(time_s);
+                        }
+                    }
+                }
+            });
             if !muted {
                 if let Ok(ac) = crate::media_io::hidden_command("ffplay")
                     .args([
@@ -210,6 +221,7 @@ impl VideoPlayer {
 
             let Some(mut stdout) = vc.stdout.take() else {
                 let _ = vc.kill();
+                let _ = vc.wait();
                 return;
             };
             *video_child
@@ -221,6 +233,7 @@ impl VideoPlayer {
             let frame_period = Duration::from_secs_f64(1.0 / TARGET_FPS);
             let started_at = Instant::now();
             let mut frame_idx: u64 = 0;
+            let frame_pending = Arc::new(AtomicBool::new(false));
 
             while !cancel.load(Ordering::Relaxed) {
                 if stdout.read_exact(&mut buf).is_err() {
@@ -241,27 +254,35 @@ impl VideoPlayer {
                     fmt_mmss(elapsed.min(duration)),
                     fmt_mmss(duration)
                 );
-                let frame_copy = buf.clone();
-                let weak_frame = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(app) = weak_frame.upgrade() {
-                        let px =
-                            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&frame_copy, w, h);
-                        let img = Image::from_rgba8(px);
-                        match target {
-                            VideoTarget::Story => {
-                                app.set_story_video_frame(img);
-                                app.set_story_video_progress(progress);
-                                app.set_story_video_time(SharedString::from(time_str));
-                            }
-                            VideoTarget::Modal => {
-                                app.set_video_modal_frame(img);
-                                app.set_video_modal_progress(progress);
-                                app.set_video_modal_time(SharedString::from(time_str));
+                // Backpressure: não empilha frames RGBA na fila da UI se o anterior ainda não foi renderizado
+                if !frame_pending.swap(true, Ordering::AcqRel) {
+                    let frame_copy = buf.clone();
+                    let weak_frame = weak.clone();
+                    let pending_flag = Arc::clone(&frame_pending);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        pending_flag.store(false, Ordering::Release);
+                        if let Some(app) = weak_frame.upgrade() {
+                            let px = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                                &frame_copy,
+                                w,
+                                h,
+                            );
+                            let img = Image::from_rgba8(px);
+                            match target {
+                                VideoTarget::Story => {
+                                    app.set_story_video_frame(img);
+                                    app.set_story_video_progress(progress);
+                                    app.set_story_video_time(SharedString::from(time_str));
+                                }
+                                VideoTarget::Modal => {
+                                    app.set_video_modal_frame(img);
+                                    app.set_video_modal_progress(progress);
+                                    app.set_video_modal_time(SharedString::from(time_str));
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                }
 
                 frame_idx += 1;
                 let target_t = frame_period.mul_f64(frame_idx as f64);

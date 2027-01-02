@@ -396,9 +396,30 @@ struct CachedWhisper {
     tokenizer: Tokenizer,
     config: Config,
     mel_filters: Vec<f32>,
+    last_used: std::time::Instant,
 }
 
 static LOCAL_WHISPER: LazyLock<Mutex<Option<CachedWhisper>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Verifica se os arquivos do modelo Whisper local já estão baixados em disco.
+pub fn local_whisper_installed(models_dir: &Path) -> bool {
+    let dir = models_dir.join("whisper-base");
+    MODEL_FILES.iter().all(|(_, local)| {
+        let p = dir.join(local);
+        p.exists() && std::fs::metadata(&p).is_ok_and(|m| m.len() > 256)
+    })
+}
+
+/// Descarrega o modelo Whisper local (~290 MB) da RAM se estiver ocioso há mais de `max_idle`.
+pub fn evict_idle_local_whisper(max_idle: std::time::Duration) {
+    if let Ok(mut guard) = LOCAL_WHISPER.try_lock() {
+        if let Some(ref w) = *guard {
+            if w.last_used.elapsed() >= max_idle {
+                *guard = None;
+            }
+        }
+    }
+}
 
 /// Garante os arquivos do modelo `openai/whisper-base` em `<models_dir>/whisper-base/`,
 /// baixando sob demanda na primeira execução.
@@ -578,11 +599,13 @@ fn run_whisper_blocking(
             tokenizer,
             config,
             mel_filters,
+            last_used: std::time::Instant::now(),
         });
     }
     let Some(engine) = guard.as_mut() else {
         return Err("modelo Whisper indisponível".into());
     };
+    engine.last_used = std::time::Instant::now();
 
     let mel = audio::pcm_to_mel(&engine.config, &pcm, &engine.mel_filters);
     let mel_len = mel.len();

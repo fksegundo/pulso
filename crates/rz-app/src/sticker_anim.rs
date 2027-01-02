@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use image::AnimationDecoder;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
-const MAX_CACHED_ANIM: usize = 32;
+const MAX_CACHED_ANIM: usize = 16;
 const MAX_ANIM_FRAMES: usize = 60;
 const WEBM_STICKER_SIZE: u32 = 184;
 const WEBM_STICKER_FPS: u32 = 15;
@@ -33,27 +33,29 @@ pub struct AnimatedSticker {
 }
 
 impl AnimatedSticker {
-    /// Devolve o `slint::Image` correspondente ao instante `elapsed_ms` (em loop).
-    pub fn image_at(&self, elapsed_ms: u64) -> Option<Image> {
+    /// Devolve o índice do quadro correspondente ao instante `elapsed_ms` (em loop).
+    pub fn frame_index_at(&self, elapsed_ms: u64) -> Option<usize> {
         if self.frames.is_empty() {
             return None;
         }
         let total = u64::from(self.total_ms.max(1));
         let mut cursor = elapsed_ms % total;
-        for f in &self.frames {
+        for (idx, f) in self.frames.iter().enumerate() {
             let d = u64::from(f.delay_ms.max(30));
             if cursor < d {
-                return Some(Image::from_rgba8(
-                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&f.rgba, f.width, f.height),
-                ));
+                return Some(idx);
             }
             cursor -= d;
         }
-        self.frames.first().map(|f| {
-            Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                &f.rgba, f.width, f.height,
-            ))
-        })
+        Some(0)
+    }
+
+    /// Constrói o `slint::Image` para um índice de quadro específico.
+    pub fn image_for_frame(&self, idx: usize) -> Option<Image> {
+        let f = self.frames.get(idx)?;
+        Some(Image::from_rgba8(
+            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&f.rgba, f.width, f.height),
+        ))
     }
 }
 
@@ -173,7 +175,15 @@ fn decode_animated_webp(path: &Path) -> Option<AnimatedSticker> {
         };
         let (num, den) = frame.delay().numer_denom_ms();
         let delay = num.checked_div(den).map_or(80, |d| d.clamp(33, 1000));
-        let rgba = frame.into_buffer();
+        let mut rgba = frame.into_buffer();
+        let (orig_w, orig_h) = rgba.dimensions();
+        if orig_w > WEBM_STICKER_SIZE || orig_h > WEBM_STICKER_SIZE {
+            let scale = (f64::from(WEBM_STICKER_SIZE) / f64::from(orig_w.max(1)))
+                .min(f64::from(WEBM_STICKER_SIZE) / f64::from(orig_h.max(1)));
+            let nw = ((f64::from(orig_w) * scale).round() as u32).max(1);
+            let nh = ((f64::from(orig_h) * scale).round() as u32).max(1);
+            rgba = image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::Triangle);
+        }
         let (width, height) = rgba.dimensions();
         total_ms = total_ms.saturating_add(delay);
         frames.push(AnimFrame {
@@ -276,10 +286,13 @@ pub fn probe_has_audio(path: &str) -> bool {
         ])
         .output()
         .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
-    CACHE
+    let mut cache = CACHE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path.to_string(), has);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(path.to_string(), has);
     has
 }
 

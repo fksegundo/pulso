@@ -123,7 +123,7 @@ impl MediaConn {
 const MAX_MEDIA_DOWNLOAD_BYTES: usize = 100 * 1024 * 1024;
 const MAX_AUX_HTTP_BYTES: usize = 16 * 1024 * 1024;
 
-fn http_client() -> reqwest::Client {
+static HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .connect_timeout(std::time::Duration::from_secs(15))
@@ -131,6 +131,10 @@ fn http_client() -> reqwest::Client {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+});
+
+fn http_client() -> reqwest::Client {
+    HTTP_CLIENT.clone()
 }
 
 async fn read_response_capped(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {

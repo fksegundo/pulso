@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS lid_map (
     pn TEXT PRIMARY KEY,
     lid TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_lid_map_lid ON lid_map(lid);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value BLOB NOT NULL
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS chats (
     pinned INTEGER NOT NULL DEFAULT 0,
     mute_until INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_chats_pinned_ts ON chats(pinned DESC, last_ts DESC);
 CREATE TABLE IF NOT EXISTS messages (
     chat_jid TEXT NOT NULL,
     msg_id TEXT NOT NULL,
@@ -111,6 +113,7 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (chat_jid, msg_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(chat_jid, ts);
+CREATE INDEX IF NOT EXISTS idx_messages_msg_id ON messages(msg_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     body, content='messages', content_rowid='rowid'
 );
@@ -120,7 +123,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
 END;
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF body ON messages BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
     INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
 END;
@@ -193,6 +196,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
     last_run_ts INTEGER NOT NULL DEFAULT 0,
     last_status TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_ts);
 UPDATE chats
    SET last_ts = COALESCE((SELECT MAX(ts) FROM messages WHERE messages.chat_jid = chats.jid), 0)
  WHERE last_ts = 0
@@ -307,7 +311,19 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "journal_size_limit", 67_108_864)?;
+        conn.pragma_update(None, "cache_size", -16_000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.execute_batch(SCHEMA)?;
+        // migra o trigger FTS5 em bancos existentes para disparar somente em UPDATE OF body
+        let _ = conn.execute_batch(
+            "DROP TRIGGER IF EXISTS messages_au;
+             CREATE TRIGGER messages_au AFTER UPDATE OF body ON messages BEGIN
+                 INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+                 INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+             END;",
+        );
         // migrações idempotentes para bancos criados antes das colunas novas
         for migration in [
             "ALTER TABLE messages ADD COLUMN reactions TEXT",
@@ -728,13 +744,8 @@ impl Store {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(conn
-            .query_row(
-                "SELECT pn FROM lid_map WHERE lid = ?1",
-                params![lid],
-                |row| row.get(0),
-            )
-            .optional()?)
+        let mut stmt = conn.prepare_cached("SELECT pn FROM lid_map WHERE lid = ?1")?;
+        Ok(stmt.query_row(params![lid], |row| row.get(0)).optional()?)
     }
 
     pub fn save_lid_mapping(&self, pn: &str, lid: &str) -> Result<()> {
@@ -925,7 +936,7 @@ impl Store {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT jid, name, last_ts, unread, pinned, mute_until FROM chats
              ORDER BY pinned DESC, last_ts DESC",
         )?;
@@ -970,12 +981,11 @@ impl Store {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(conn
-            .query_row(
-                "SELECT transcript FROM message_transcriptions WHERE chat_jid = ?1 AND msg_id = ?2",
-                params![chat_jid, msg_id],
-                |row| row.get(0),
-            )
+        let mut stmt = conn.prepare_cached(
+            "SELECT transcript FROM message_transcriptions WHERE chat_jid = ?1 AND msg_id = ?2",
+        )?;
+        Ok(stmt
+            .query_row(params![chat_jid, msg_id], |row| row.get(0))
             .optional()?)
     }
 
@@ -1298,6 +1308,35 @@ impl Store {
             .optional()?)
     }
 
+    /// Retorna `(type, body, from_me, status)` da última mensagem visível do chat,
+    /// sem ler o BLOB `raw` (otimizado para prévia na lista de conversas).
+    #[allow(clippy::type_complexity)]
+    pub fn last_message_preview(
+        &self,
+        chat_jid: &str,
+    ) -> Result<Option<(String, Option<String>, bool, String)>> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare_cached(
+            "SELECT type, body, from_me, status
+             FROM messages
+             WHERE chat_jid = ?1 AND type != 'hidden'
+             ORDER BY ts DESC LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![chat_jid], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)? != 0,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .optional()?)
+    }
+
     pub fn messages_for_chat(
         &self,
         chat_jid: &str,
@@ -1308,7 +1347,7 @@ impl Store {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT chat_jid, msg_id, sender, ts, from_me, type, body, raw, media_path, status, quoted_id, quoted_body, reactions
              FROM messages
              WHERE chat_jid = ?1 AND ts < ?2 AND type != 'hidden'
@@ -1546,8 +1585,9 @@ impl Store {
             .conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(conn
-            .query_row("SELECT value FROM kv WHERE key = ?1", params![key], |row| {
+        let mut stmt = conn.prepare_cached("SELECT value FROM kv WHERE key = ?1")?;
+        Ok(stmt
+            .query_row(params![key], |row| {
                 // tolera valores gravados como TEXT (edição manual do banco)
                 use rusqlite::types::Value;
                 Ok(match row.get::<_, Value>(0)? {
