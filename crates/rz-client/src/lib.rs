@@ -1311,14 +1311,89 @@ async fn sync_subscribed_newsletters(client: &Client) {
             .and_then(serde_json::Value::as_str)
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(now);
+        let role = item
+            .get("viewer_metadata")
+            .and_then(|m| m.get("role"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("SUBSCRIBER");
+        let read_only = !matches!(role, "OWNER" | "ADMIN");
+        let _ = client.store().set_chat_read_only(id, read_only);
         let _ = client.store().upsert_chat(id, name, ts);
         synced += 1;
+        // Busca as mensagens recentes do canal em background para não abrir zerado
+        let c_hist = client.clone();
+        let id_owned = id.to_string();
+        tokio::spawn(async move {
+            let _ = c_hist.fetch_newsletter_messages(&id_owned, 20).await;
+        });
     }
     if synced > 0 {
         tracing::info!(
             count = synced,
             "canais WhatsApp (@newsletter) sincronizados"
         );
+    }
+}
+
+impl Client {
+    /// Busca mensagens históricas de um canal do `WhatsApp` (`@newsletter`) via
+    /// IQ `xmlns="newsletter"` (`GetNewsletterMessages` do `whatsmeow/newsletter.go`).
+    pub async fn fetch_newsletter_messages(
+        &self,
+        newsletter_jid: &str,
+        count: u32,
+    ) -> Result<usize> {
+        if !newsletter_jid.ends_with("@newsletter") {
+            return Ok(0);
+        }
+        let server = Jid::new("", rz_binary::SERVER_USER);
+        let req = Node::new("messages")
+            .attr("type", "jid")
+            .attr("jid", newsletter_jid)
+            .attr("count", count.clamp(1, 100).to_string());
+        let resp = self
+            .send_iq("newsletter", "get", &server, vec![req])
+            .await?;
+        let Some(messages_node) = resp.get_child("messages") else {
+            return Ok(0);
+        };
+        let mut loaded = 0usize;
+        for msg_node in messages_node.child_nodes() {
+            if msg_node.tag != "message" {
+                continue;
+            }
+            let Some(pt) = msg_node
+                .get_child("plaintext")
+                .and_then(Node::content_bytes)
+            else {
+                continue;
+            };
+            let id = msg_node
+                .attr_string("id")
+                .or_else(|| msg_node.attr_string("server_id"))
+                .unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let ts = msg_node
+                .attr_string("t")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if message::ingest_newsletter_message(self, newsletter_jid, &id, ts, pt, false)
+                .unwrap_or(false)
+            {
+                loaded += 1;
+            }
+        }
+        if loaded > 0 {
+            tracing::info!(
+                channel = newsletter_jid,
+                count = loaded,
+                "mensagens de canal WhatsApp carregadas"
+            );
+            self.emit(Event::AppStateSynced);
+        }
+        Ok(loaded)
     }
 }
 

@@ -25,17 +25,42 @@ pub struct TranscribeConfig {
     pub api_key: String,
     pub api_model: String,
     pub language: String,
+    /// Ordem de execução no modo híbrido (CSV de `telegram`, `api`, `local`).
+    pub hybrid_order: String,
 }
 
 impl TranscribeConfig {
+    /// Retorna os passos do modo híbrido na ordem escolhida pelo usuário.
+    pub fn hybrid_steps(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for tok in self.hybrid_order.split(',') {
+            let step = match tok.trim().to_ascii_lowercase().as_str() {
+                "telegram" | "tg" => "telegram",
+                "api" | "cloud" => "api",
+                "local" | "whisper" => "local",
+                _ => continue,
+            };
+            if !out.contains(&step) {
+                out.push(step);
+            }
+        }
+        for def in ["telegram", "api", "local"] {
+            if !out.contains(&def) {
+                out.push(def);
+            }
+        }
+        out
+    }
+
     /// Resolve a chave de API priorizando a configuração salva e, como fallback,
-    /// variáveis de ambiente `PULSO_STT_API_KEY`, `OPENROUTER_API_KEY`,
-    /// `GROQ_API_KEY` ou `OPENAI_API_KEY`.
+    /// variáveis de ambiente `PULSO_STT_API_KEY`, `GEMINI_API_KEY`,
+    /// `OPENROUTER_API_KEY`, `GROQ_API_KEY` ou `OPENAI_API_KEY`.
     pub fn effective_api_key(&self) -> String {
         if !self.api_key.trim().is_empty() {
             return self.api_key.trim().to_string();
         }
         std::env::var("PULSO_STT_API_KEY")
+            .or_else(|_| std::env::var("GEMINI_API_KEY"))
             .or_else(|_| std::env::var("OPENROUTER_API_KEY"))
             .or_else(|_| std::env::var("GROQ_API_KEY"))
             .or_else(|_| std::env::var("OPENAI_API_KEY"))
@@ -62,6 +87,9 @@ pub async fn transcribe_via_api(
         && !url.starts_with("http://localhost")
     {
         return Err("URL da API de transcrição deve usar HTTPS (ou localhost)".into());
+    }
+    if url.contains("generativelanguage.googleapis.com") {
+        return transcribe_via_gemini(audio_path, &key, cfg).await;
     }
     if url.contains("openrouter.ai") || url.ends_with("/chat/completions") {
         return transcribe_via_openrouter(audio_path, url, &key, cfg).await;
@@ -112,6 +140,84 @@ pub async fn transcribe_via_api(
     let text = json
         .get("text")
         .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Err("nenhuma fala detectada no áudio".into());
+    }
+    Ok(text)
+}
+
+/// Transcreve áudio diretamente via Gemini (Google AI Studio `generateContent`
+/// com `inlineData`).
+async fn transcribe_via_gemini(
+    audio_path: &Path,
+    key: &str,
+    cfg: &TranscribeConfig,
+) -> Result<String, String> {
+    let path_owned = audio_path.to_path_buf();
+    let (bytes, format) =
+        tokio::task::spawn_blocking(move || encode_audio_for_openrouter(&path_owned))
+            .await
+            .map_err(|e| format!("preparar áudio para Gemini: {e}"))??;
+    let mime = match format {
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        _ => "audio/ogg",
+    };
+    let b64 = base64_encode(&bytes);
+    let model = if cfg.api_model.trim().is_empty() {
+        "gemini-2.5-flash"
+    } else {
+        cfg.api_model.trim().trim_start_matches("models/")
+    };
+    let lang = cfg.language.trim();
+    let prompt = if lang.is_empty() {
+        "Transcreva fielmente o áudio a seguir no idioma falado. Retorne apenas o texto transcrito, sem comentários ou formatação extra.".to_string()
+    } else {
+        format!(
+            "Transcreva fielmente o áudio a seguir no idioma '{lang}'. Retorne apenas o texto transcrito, sem comentários ou formatação extra."
+        )
+    };
+    let url =
+        format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
+    let payload = serde_json::json!({
+        "contents": [{
+            "parts": [
+                { "text": prompt },
+                { "inlineData": { "mimeType": mime, "data": b64 } }
+            ]
+        }]
+    });
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|e| format!("cliente http: {e}"))?;
+    let resp = client
+        .post(&url)
+        .header("x-goog-api-key", key)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("falha na API Gemini STT: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        return Err(format!("Gemini STT retornou HTTP {status}"));
+    }
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("resposta JSON inválida do Gemini STT: {e}"))?;
+    let text = json
+        .get("candidates")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.get(0))
+        .and_then(|p| p.get("text"))
+        .and_then(|t| t.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
